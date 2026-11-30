@@ -895,6 +895,12 @@ pub async fn toggle_equip(
     .await;
 
     match result {
+        // No row means they don't own it (or not yet — e.g. a resale still syncing
+        // from chain). Say so, rather than "success" for an equip that never
+        // happened: the client's one-tap Equip rolls back on a non-2xx.
+        Ok(r) if r.rows_affected() == 0 => {
+            HttpResponse::NotFound().json(json!({"error": "Item not in inventory"}))
+        }
         Ok(_) => HttpResponse::Ok().json(json!({"success": true})),
         Err(e) => {
             tracing::error!("Failed to toggle equip: {}", e);

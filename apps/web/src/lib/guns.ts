@@ -132,3 +132,34 @@ export function fieldKitIdFromItemId(itemId: string): FieldKitId | undefined {
 export function ownedFieldKit(inventory: InventoryItem[]): FieldKitId[] {
   return inventory.map((i) => ITEM_ID_TO_KIT[i.item_id]).filter((k): k is FieldKitId => !!k)
 }
+
+/**
+ * What equipping `itemId` means for the rest of the inventory: the items that
+ * must come OFF first so the loadout stays one gun, one ammo, one attachment
+ * per slot — the same rule LoadoutModal applies on deploy.
+ *
+ * Returns null for an item that isn't part of the combat loadout (boosters,
+ * cosmetics, field kit), which has no one-tap equip.
+ */
+export function equipPlan(inventory: InventoryItem[], itemId: string): { off: string[] } | null {
+  const others = inventory.filter((i) => i.equipped && i.item_id !== itemId)
+  if (ITEM_ID_TO_GUN[itemId]) {
+    return { off: others.filter((i) => ITEM_ID_TO_GUN[i.item_id]).map((i) => i.item_id) }
+  }
+  if (ITEM_ID_TO_AMMO[itemId]) {
+    return { off: others.filter((i) => ITEM_ID_TO_AMMO[i.item_id]).map((i) => i.item_id) }
+  }
+  const att = ITEM_ID_TO_ATTACHMENT[itemId]
+  if (att) {
+    const slot = ATTACHMENT_CATALOG[att].slot
+    return {
+      off: others
+        .filter((i) => {
+          const a = ITEM_ID_TO_ATTACHMENT[i.item_id]
+          return a !== undefined && ATTACHMENT_CATALOG[a].slot === slot
+        })
+        .map((i) => i.item_id),
+    }
+  }
+  return null
+}
