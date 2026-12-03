@@ -121,6 +121,8 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ("add_onchain_outbox.sql",    include_str!("../migrations/add_onchain_outbox.sql")),
     ("add_onchain_outbox_grace_refunds.sql", include_str!("../migrations/add_onchain_outbox_grace_refunds.sql")),
     ("add_player_payments.sql",   include_str!("../migrations/add_player_payments.sql")),
+    // After collapse_to_single_chain.sql, which (re)creates the index this drops.
+    ("add_duel_resume_multi.sql", include_str!("../migrations/add_duel_resume_multi.sql")),
 ];
 
 /// Apply every migration not yet recorded, in order, each in its own transaction. Called

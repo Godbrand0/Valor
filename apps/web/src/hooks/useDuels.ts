@@ -54,6 +54,9 @@ export interface MyDuel {
   challenger_score: number | null
   opponent_score: number | null
   mode: DuelMode
+  /** Times each side restarted an unfinished wave-race run (see max_resumes). */
+  challenger_resumes?: number
+  opponent_resumes?: number
 }
 
 export interface DuelsList {
@@ -72,6 +75,12 @@ export interface DuelsList {
   house_cut_bps: number
   /** Share of a staked duel kept when its challenger closes it before anyone accepts. */
   cancel_fee_bps?: number
+  /** Share of each stake kept on a draw, an expired open duel, or one never played. */
+  no_result_fee_bps?: number
+  /** Open duels one player may have at once. */
+  max_open_duels?: number
+  /** Times a player may restart an unfinished wave-race run. */
+  max_resumes?: number
   /** The API accepts free (stake 0) duels. Absent on an older API — the UI then
    *  hides "Free", the same contract check `stake_tiers` already is. */
   free_allowed?: boolean
@@ -337,6 +346,18 @@ export function useDuels(walletAddress: string | undefined) {
     } finally { setPending(false) }
   }, [walletAddress, signStake, authedPost, refresh])
 
+  /** Play your wave-race run in a duel you left before finishing it: a fresh run on a
+   *  new token (the server caps how many times). */
+  const resumeDuel = useCallback(async (id: string): Promise<DuelRun> => {
+    if (!walletAddress) throw new Error('Not signed in')
+    setPending(true)
+    try {
+      const run = await authedPost<DuelRun>(`/duels/${id}/resume`, { wallet: walletAddress })
+      refresh()
+      return run
+    } finally { setPending(false) }
+  }, [walletAddress, authedPost, refresh])
+
   /**
    * Quick Match: take the oldest public Face-Off at this stake whose creator is
    * in the arena right now, or — if nobody is waiting — open one and wait to be
@@ -378,6 +399,6 @@ export function useDuels(walletAddress: string | undefined) {
     error: list.error instanceof Error ? list.error.message : null,
     pending,
     freeAllowed: list.data?.free_allowed === true,
-    createDuel, acceptDuel, quickMatch, submitScore, cancelDuel, refresh,
+    createDuel, acceptDuel, resumeDuel, quickMatch, submitScore, cancelDuel, refresh,
   }
 }

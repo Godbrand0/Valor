@@ -99,6 +99,12 @@ fn default_mode() -> String {
 /// its own duration — we measure from the token we issued.
 const MAX_SCORE_PER_SEC: f64 = 400.0;
 const MIN_RUN_SECS: f64 = 10.0;
+/// Open duels one player may have at once.
+const MAX_OPEN_DUELS: i64 = 5;
+/// Times each side may restart a wave-race run it left unfinished. Each restart is a
+/// fresh run from wave 1 on a new token, so it can't continue a run, only replace one;
+/// the cap keeps it from becoming free retries.
+const MAX_RESUMES: i32 = 2;
 /// A token older than this is stale; the run is abandoned rather than scored.
 const MAX_RUN_SECS: f64 = 2.0 * 3600.0;
 
@@ -387,16 +393,32 @@ async fn record_duel_entry(state: &AppState, duel_id: Uuid, wallet: &str, mode: 
     crate::services::outbox::issue(&state.db, &tx, wallet, json!({"duel_id": duel_id.to_string()})).await;
 }
 
-/// Refund both sides of a drawn duel.
+/// Share Valor keeps from each stake when a duel ends without a winner through no
+/// fault of ours: a draw, a duel nobody accepted before it expired, or one accepted
+/// and never played (basis points). An admin void (a fault on our side) is free.
+fn no_result_fee_bps() -> u64 {
+    std::env::var("DUEL_NO_RESULT_FEE_BPS").ok().and_then(|v| v.parse().ok()).unwrap_or(1000).min(10_000)
+}
+
+/// A stake minus `fee_bps`; the kept part simply stays in the reward pool.
+fn after_fee(stake_g: i64, fee_bps: u64) -> u64 {
+    let stake = stake_g.max(0) as u64;
+    stake - stake * fee_bps / 10_000
+}
+
+/// Refund both sides of a drawn duel, less the no-result fee when `charge_fee`.
 async fn settle_draw(
     state: &AppState,
     duel_id: Uuid,
     challenger: &str,
     opponent: &str,
     stake: i64,
+    charge_fee: bool,
 ) -> Vec<Option<String>> {
-    let a = payout(state, challenger, stake as u64, &format!("duel:{duel_id}:draw:{challenger}"), "duel_refund").await;
-    let b = payout(state, opponent, stake as u64, &format!("duel:{duel_id}:draw:{opponent}"), "duel_refund").await;
+    let back = after_fee(stake, if charge_fee { no_result_fee_bps() } else { 0 });
+    if back == 0 { return vec![None, None]; }
+    let a = payout(state, challenger, back, &format!("duel:{duel_id}:draw:{challenger}"), "duel_refund").await;
+    let b = payout(state, opponent, back, &format!("duel:{duel_id}:draw:{opponent}"), "duel_refund").await;
     vec![a, b]
 }
 
@@ -432,6 +454,8 @@ pub async fn resolve_live_duel(
     state: &AppState,
     duel_id: Uuid,
     winner_wallet: Option<&str>,
+    // false only for an admin void: a fault on our side refunds in full.
+    charge_fee: bool,
 ) -> Result<HttpResponse, HttpResponse> {
     let duel: Option<DuelRow> = sqlx::query_as("SELECT * FROM duels WHERE id = $1")
         .bind(duel_id).fetch_optional(&state.db).await.unwrap_or(None);
@@ -464,7 +488,7 @@ pub async fn resolve_live_duel(
         None => {
             record_duel_entry(state, duel_id, &duel.challenger_wallet, "duel_draw").await;
             record_duel_entry(state, duel_id, &opponent, "duel_draw").await;
-            let txs = settle_draw(state, duel_id, &duel.challenger_wallet, &opponent, duel.stake_g).await;
+            let txs = settle_draw(state, duel_id, &duel.challenger_wallet, &opponent, duel.stake_g, charge_fee).await;
             tracing::info!("face-off duel {} drawn — both refunded", duel_id);
             Ok(HttpResponse::Ok().json(json!({
                 "id": duel_id, "resolved": true, "draw": true, "refund_txs": txs,
@@ -597,16 +621,15 @@ async fn create_duel_inner(
         None => None,
     };
 
-    // Reject a second open duel BEFORE escrowing, so a duplicate request can never
-    // charge a stake it then has nowhere to put (the unique index would reject the
-    // insert and the money would already be gone).
-    let open: Option<(Uuid,)> = sqlx::query_as(
-        "SELECT id FROM duels WHERE challenger_wallet = $1 AND status = 'open'",
+    // Several open duels are fine, up to a cap, checked BEFORE escrowing so a request
+    // over it never takes a stake.
+    let open: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM duels WHERE challenger_wallet = $1 AND status = 'open'",
     )
-    .bind(&wallet).fetch_optional(&state.db).await.unwrap_or(None);
-    if open.is_some() {
+    .bind(&wallet).fetch_one(&state.db).await.unwrap_or(0);
+    if open >= MAX_OPEN_DUELS {
         return HttpResponse::Conflict().json(json!({
-            "error": "You already have an open duel — cancel it or wait for someone to accept",
+            "error": format!("You already have {} open duels — close one or wait for someone to accept", MAX_OPEN_DUELS),
         }));
     }
 
@@ -797,6 +820,73 @@ async fn accept_duel_inner(
     }))
 }
 
+// ── POST /duels/{id}/resume ───────────────────────────────────────────────────
+// Play your wave-race run if you left before finishing it: the challenger of an open
+// or accepted duel, or the opponent of an accepted one, with no score in yet. Issues
+// a fresh run token (the old one stops working) and restarts the clock, at most
+// MAX_RESUMES times per side. Player-authed.
+#[derive(Deserialize)]
+pub struct ResumeRequest {
+    pub wallet: String,
+}
+
+pub async fn resume_duel(
+    state: web::Data<AppState>,
+    req: HttpRequest,
+    path: web::Path<Uuid>,
+    body: web::Json<ResumeRequest>,
+) -> HttpResponse {
+    let id = path.into_inner();
+    if !is_valid_wallet(&body.wallet) {
+        return HttpResponse::BadRequest().json(json!({"error": "Invalid wallet address"}));
+    }
+    let wallet = normalize_wallet(&body.wallet);
+    if let Err(resp) = crate::auth::verify_player_token(&req, &wallet) { return resp; }
+    let duel: Option<DuelRow> = sqlx::query_as("SELECT * FROM duels WHERE id = $1")
+        .bind(id).fetch_optional(&state.db).await.unwrap_or(None);
+    let Some(duel) = duel else {
+        return HttpResponse::NotFound().json(json!({"error": "Duel not found"}));
+    };
+    if duel.mode != "wave_race" {
+        return HttpResponse::BadRequest().json(json!({"error": "Only a wave-race run can be resumed"}));
+    }
+    let is_challenger = duel.challenger_wallet == wallet;
+    let is_opponent = duel.opponent_wallet.as_deref() == Some(wallet.as_str());
+    let (side, score, open_ok) = if is_challenger {
+        ("challenger", duel.challenger_score, true)
+    } else if is_opponent {
+        ("opponent", duel.opponent_score, false)
+    } else {
+        return HttpResponse::Forbidden().json(json!({"error": "You are not in this duel"}));
+    };
+    let status_ok = duel.status == "accepted" || (open_ok && duel.status == "open");
+    if !status_ok {
+        return HttpResponse::Conflict().json(json!({"error": "That duel is not waiting on your run"}));
+    }
+    if score.is_some() {
+        return HttpResponse::Conflict().json(json!({"error": "You already finished your run"}));
+    }
+    let token = Uuid::new_v4().to_string();
+    let updated = sqlx::query(&format!(
+        "UPDATE duels SET {side}_run_token = $1, {side}_started_at = now(), {side}_resumes = {side}_resumes + 1
+         WHERE id = $2 AND {side}_score IS NULL AND {side}_resumes < $3 AND status IN ('open','accepted')"
+    ))
+    .bind(&token).bind(id).bind(MAX_RESUMES)
+    .execute(&state.db).await
+    .map(|r| r.rows_affected() == 1)
+    .unwrap_or(false);
+    if !updated {
+        return HttpResponse::Conflict().json(json!({
+            "error": format!("You've already restarted this run {} times — finish it or let it lapse", MAX_RESUMES),
+        }));
+    }
+    tracing::info!("duel {} run resumed by {} ({})", id, wallet, side);
+    HttpResponse::Ok().json(json!({
+        "id": id, "mode": duel.mode, "seed": duel.seed, "stake_g": duel.stake_g,
+        "run_token": token, "winner_takes_g": winner_payout(duel.stake_g),
+    }))
+}
+
 // ── POST /duels/{id}/submit ───────────────────────────────────────────────────
 #[derive(Deserialize)]
 pub struct SubmitRequest {
@@ -915,7 +1005,7 @@ async fn resolve_if_complete(state: &AppState, id: Uuid) -> HttpResponse {
     if cs == os {
         record_duel_entry(state, id, &duel.challenger_wallet, "duel_draw").await;
         record_duel_entry(state, id, &opponent, "duel_draw").await;
-        let txs = settle_draw(state, id, &duel.challenger_wallet, &opponent, duel.stake_g).await;
+        let txs = settle_draw(state, id, &duel.challenger_wallet, &opponent, duel.stake_g, true).await;
         tracing::info!("duel {} drawn at {} — both refunded", id, cs);
         return HttpResponse::Ok().json(json!({
             "id": id, "resolved": true, "draw": true,
@@ -1109,14 +1199,16 @@ pub async fn list_duels(state: web::Data<AppState>, q: web::Query<ListQuery>) ->
     let mine_json = match q.wallet.as_deref().filter(|w| is_valid_wallet(w)) {
         Some(w) => {
             let wallet = normalize_wallet(w);
-            let rows: Vec<(Uuid, String, Option<String>, Option<String>, Option<String>, i64, String, Option<String>, Option<i32>, Option<i32>, String)> =
+            #[allow(clippy::type_complexity)]
+            let rows: Vec<(Uuid, String, Option<String>, Option<String>, Option<String>, i64, String, Option<String>, Option<i32>, Option<i32>, String, i32, i32)> =
                 sqlx::query_as(
                     "SELECT d.id, d.challenger_wallet,
                             COALESCE(NULLIF(pc.username, ''), pc.character_name) AS challenger_name,
                             d.opponent_wallet,
                             COALESCE(NULLIF(po.username, ''), po.character_name) AS opponent_name,
                             d.stake_g, d.status, d.winner_wallet,
-                            d.challenger_score, d.opponent_score, d.mode
+                            d.challenger_score, d.opponent_score, d.mode,
+                            d.challenger_resumes, d.opponent_resumes
                      FROM duels d
                      LEFT JOIN players pc ON pc.wallet_address = d.challenger_wallet
                      LEFT JOIN players po ON po.wallet_address = d.opponent_wallet
@@ -1124,12 +1216,13 @@ pub async fn list_duels(state: web::Data<AppState>, q: web::Query<ListQuery>) ->
                      ORDER BY d.created_at DESC LIMIT 25",
                 )
                 .bind(&wallet).fetch_all(&state.db).await.unwrap_or_default();
-            rows.into_iter().map(|(id, c, cn, o, on, stake, status, winner, cs, os, mode)| {
+            rows.into_iter().map(|(id, c, cn, o, on, stake, status, winner, cs, os, mode, cr, or)| {
                 json!({
                     "id": id, "challenger": c, "challenger_name": cn,
                     "opponent": o, "opponent_name": on, "stake_g": stake,
                     "status": status, "winner": winner,
                     "challenger_score": cs, "opponent_score": os, "mode": mode,
+                    "challenger_resumes": cr, "opponent_resumes": or,
                 })
             }).collect()
         }
@@ -1150,6 +1243,10 @@ pub async fn list_duels(state: web::Data<AppState>, q: web::Query<ListQuery>) ->
         "house_cut_bps": HOUSE_CUT_BPS,
         // Share of a staked duel kept when its challenger closes it before anyone accepts.
         "cancel_fee_bps": cancel_fee_bps(),
+        // Share of each stake kept on a draw, an expired open duel, or one never played.
+        "no_result_fee_bps": no_result_fee_bps(),
+        "max_open_duels": MAX_OPEN_DUELS,
+        "max_resumes": MAX_RESUMES,
     }))
 }
 
@@ -1188,7 +1285,7 @@ pub async fn void_duel(
         }));
     }
 
-    match resolve_live_duel(&state, id, None).await {
+    match resolve_live_duel(&state, id, None, false).await {
         Ok(resp) => resp,
         Err(resp) => resp,
     }
@@ -1331,7 +1428,11 @@ pub async fn run_expiry_sweep_inner(state: &AppState) -> serde_json::Value {
                 // settle_cancel's payout already puts the refund in the bell/push
                 // (the "duel_refund" ledger category) — no separate notify() here,
                 // or the challenger would see the same refund twice.
-                let tx = settle_cancel(state, d.id, &d.challenger_wallet, d.stake_g).await;
+                // Nobody accepted: refunded less the no-result fee.
+                let back = after_fee(d.stake_g, no_result_fee_bps());
+                let tx = if back > 0 {
+                    payout(state, &d.challenger_wallet, back, &format!("duel:{}:cancel", d.id), "duel_refund").await
+                } else { None };
                 tracing::info!("duel {} expired unaccepted — refunded {} G$ to {} (tx {:?})", d.id, d.stake_g, d.challenger_wallet, tx);
                 refunded += 1;
             }
@@ -1377,14 +1478,14 @@ pub async fn run_expiry_sweep_inner(state: &AppState) -> serde_json::Value {
                         _ => { skipped += 1; continue; }
                     }
                     // Same path as the admin void: a draw, both stakes back, no cut.
-                    if resolve_live_duel(state, d.id, None).await.is_err() { continue; }
+                    if resolve_live_duel(state, d.id, None, true).await.is_err() { continue; }
                 } else {
                     let claimed = sqlx::query(
                         "UPDATE duels SET status = 'resolved', resolved_at = now()
                          WHERE id = $1 AND status = 'accepted' AND challenger_score IS NULL AND opponent_score IS NULL",
                     ).bind(d.id).execute(&state.db).await;
                     if claimed.map(|r| r.rows_affected()).unwrap_or(0) != 1 { continue; }
-                    let txs = settle_draw(state, d.id, &d.challenger_wallet, &opponent, d.stake_g).await;
+                    let txs = settle_draw(state, d.id, &d.challenger_wallet, &opponent, d.stake_g, true).await;
                     tracing::info!("duel {} expired with no scores — both refunded {} G$ (txs {:?})", d.id, d.stake_g, txs);
                 }
                 // Both sides' refunds already notify via the ledger ("duel_refund"),
@@ -1403,6 +1504,15 @@ pub async fn run_expiry_sweep_inner(state: &AppState) -> serde_json::Value {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn no_result_keeps_ten_percent() {
+        assert_eq!(after_fee(100, 1000), 90);
+        assert_eq!(after_fee(1_000, 1000), 900);
+        assert_eq!(after_fee(105, 1000), 95); // 10.5 kept rounds down to 10
+        assert_eq!(after_fee(0, 1000), 0);
+        assert_eq!(after_fee(100, 0), 100); // admin void: full refund
+    }
 
     #[test]
     fn closing_your_own_duel_refunds_half() {

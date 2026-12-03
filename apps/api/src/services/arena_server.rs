@@ -890,7 +890,7 @@ async fn settle_face_off_match(app_state: AppState, info: MatchEndInfo) {
     // could farm unlimited free XP by just replaying each other for nothing.
     let free = duels::is_free(info.stake_g);
 
-    let _ = duels::resolve_live_duel(&app_state, info.duel_id, info.winner_wallet.as_deref()).await;
+    let _ = duels::resolve_live_duel(&app_state, info.duel_id, info.winner_wallet.as_deref(), true).await;
 
     let p1_won = !is_draw && info.winner_wallet.as_deref() == Some(info.p1_wallet.as_str());
     let p2_won = !is_draw && info.winner_wallet.as_deref() == Some(info.p2_wallet.as_str());
