@@ -1,6 +1,7 @@
 'use client'
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import dynamic from 'next/dynamic'
 import { useRouter, useSearchParams } from 'next/navigation'
 import { motion, AnimatePresence } from 'framer-motion'
@@ -144,8 +145,10 @@ export default function DuelsPage() {
 
   // ── The run itself ─────────────────────────────────────────────────────────
   if (playing && run) {
-    return (
-      <div style={{ position: 'fixed', inset: 0 }}>
+    // Full screen like Endless and the campaign: rendered into <body>, above the
+    // site's top bar and bottom tabs, so nothing of the menu shows during the run.
+    return createPortal(
+      <div style={{ position: 'fixed', inset: 0, zIndex: 100, background: '#000' }}>
         <ValorScene
           endless={{
             seed: run.seed,
@@ -168,7 +171,8 @@ export default function DuelsPage() {
           fieldKit={fieldKit}
           onExit={() => { void finishRun(waves, 0) }}
         />
-      </div>
+      </div>,
+      document.body,
     )
   }
 
