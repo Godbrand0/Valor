@@ -374,9 +374,11 @@ async fn record_duel_result(state: &AppState, duel_id: Uuid, winner: &str, loser
     crate::services::outbox::issue(&state.db, &tx, winner, json!({"duel_id": duel_id.to_string()})).await;
 }
 
-/// A player-sent record that `wallet` opened or joined a duel, so taking part in a
-/// duel is the player's own transaction (an AttemptStarted with mode `duel_create` /
-/// `duel_join`). No-op until signed records are live.
+/// A player-sent record of `wallet`'s part in a duel, so each step is the player's own
+/// transaction: an AttemptStarted with mode `duel_create`, `duel_join`, `duel_finish`
+/// (score submitted), `duel_lost` or `duel_draw`. The winner's side is the BattleRecorded
+/// (record_duel_result, or the arena's battle row for Face-Off). No-op until signed
+/// records are live.
 async fn record_duel_entry(state: &AppState, duel_id: Uuid, wallet: &str, mode: &str) {
     let (Some(chain), Ok(addr)) = (state.chain.as_ref(), wallet.parse::<Address>()) else { return };
     if !chain.signed_records_live() { return; }
@@ -446,6 +448,8 @@ pub async fn resolve_live_duel(
 
     match winner_wallet {
         None => {
+            record_duel_entry(state, duel_id, &duel.challenger_wallet, "duel_draw").await;
+            record_duel_entry(state, duel_id, &opponent, "duel_draw").await;
             let txs = settle_draw(state, duel_id, &duel.challenger_wallet, &opponent, duel.stake_g).await;
             tracing::info!("face-off duel {} drawn — both refunded", duel_id);
             Ok(HttpResponse::Ok().json(json!({
@@ -453,6 +457,10 @@ pub async fn resolve_live_duel(
             })))
         }
         Some(winner) => {
+            // The arena's battle row is the win/loss record (sent by the winner);
+            // the loser gets their own record of the duel too.
+            let loser = if winner == duel.challenger_wallet { opponent.clone() } else { duel.challenger_wallet.clone() };
+            record_duel_entry(state, duel_id, &loser, "duel_lost").await;
             let take = winner_payout(duel.stake_g);
             let tx = settle_win(state, duel_id, winner, duel.stake_g).await;
             let _ = sqlx::query("UPDATE duels SET payout_tx = $1 WHERE id = $2")
@@ -891,6 +899,8 @@ async fn resolve_if_complete(state: &AppState, id: Uuid) -> HttpResponse {
     // A draw refunds both stakes and takes NO cut. Taking a cut from a duel nobody
     // won would be the house charging for a non-result.
     if cs == os {
+        record_duel_entry(state, id, &duel.challenger_wallet, "duel_draw").await;
+        record_duel_entry(state, id, &opponent, "duel_draw").await;
         let txs = settle_draw(state, id, &duel.challenger_wallet, &opponent, duel.stake_g).await;
         tracing::info!("duel {} drawn at {} — both refunded", id, cs);
         return HttpResponse::Ok().json(json!({
@@ -904,6 +914,7 @@ async fn resolve_if_complete(state: &AppState, id: Uuid) -> HttpResponse {
     let loser = if cs > os { opponent.clone() } else { duel.challenger_wallet.clone() };
     let take = winner_payout(duel.stake_g);
     record_duel_result(state, id, &winner, &loser).await;
+    record_duel_entry(state, id, &loser, "duel_lost").await;
     let tx = settle_win(state, id, &winner, duel.stake_g).await;
 
     let _ = sqlx::query("UPDATE duels SET winner_wallet = $1, payout_tx = $2 WHERE id = $3")
@@ -1324,6 +1335,7 @@ pub async fn run_expiry_sweep_inner(state: &AppState) -> serde_json::Value {
                 .execute(&state.db).await;
                 if claimed.map(|r| r.rows_affected()).unwrap_or(0) != 1 { continue; }
                 if d.mode != "face_off" { record_duel_result(state, d.id, &winner, &loser).await; }
+                record_duel_entry(state, d.id, &loser, "duel_lost").await;
                 let tx = settle_win(state, d.id, &winner, d.stake_g).await;
                 let _ = sqlx::query("UPDATE duels SET payout_tx = $1 WHERE id = $2")
                     .bind(&tx).bind(d.id).execute(&state.db).await;
