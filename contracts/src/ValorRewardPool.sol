@@ -5,6 +5,8 @@ import "@openzeppelin/contracts-upgradeable/access/OwnableUpgradeable.sol";
 import "@openzeppelin/contracts-upgradeable/proxy/utils/UUPSUpgradeable.sol";
 import "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 import "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
+import "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import "@openzeppelin/contracts/token/ERC20/extensions/IERC20Permit.sol";
 import "./interfaces/IGoodDollar.sol";
 
 /// @title ValorRewardPool — Holds G$ and distributes rank-up + daily claim rewards (UUPS upgradeable)
@@ -39,6 +41,7 @@ contract ValorRewardPool is OwnableUpgradeable, ReentrancyGuard, UUPSUpgradeable
     error RefAlreadyUsed();
     error RewardExpired();
     error InvalidRewardSignature();
+    error PaymentRefUsed();
 
     modifier onlyBackend() {
         if (msg.sender != backendSigner) revert OnlyBackend();
@@ -139,6 +142,63 @@ contract ValorRewardPool is OwnableUpgradeable, ReentrancyGuard, UUPSUpgradeable
         rewardRefUsed[ref] = true; // set BEFORE transfer (checks-effects-interactions)
         gToken.transfer(player, amount);
         emit BountyDistributed(player, amount, ref);
+    }
+
+    // ── Player payments ──────────────────────────────────────────────────────
+    // A player moves their OWN G$ through the pool, so the transaction is theirs and
+    // lands on a Valor contract: a duel stake or re-arm into the pool, a debt
+    // repayment, a withdrawal to their own address with the fee to the treasury.
+    // The pool is the permit spender; it only ever moves G$ from the caller
+    // (`pay`, `payWithPermit`), or, for the backend fallback when the player's own
+    // send fails, from a payer who signed a permit or allowance for it (`payFor`).
+    // `ref` is one-time, so the same payment can never be taken twice whichever
+    // path lands it. Storage appended after `rewardRefUsed`.
+
+    /// payment ref => taken
+    mapping(bytes32 => bool) public paymentRefUsed;
+
+    event PlayerPayment(
+        address indexed payer, address indexed to, uint256 amount, address feeTo, uint256 fee, bytes32 indexed ref
+    );
+
+    /// Pay from the caller's existing allowance to this pool (e.g. a re-arm session cap).
+    function pay(address to, uint256 amount, address feeTo, uint256 fee, bytes32 ref) external nonReentrant {
+        _pay(msg.sender, to, amount, feeTo, fee, ref);
+    }
+
+    /// Pay with an EIP-2612 permit for `permitValue` (>= amount + fee) signed by the caller.
+    function payWithPermit(
+        address to, uint256 amount, address feeTo, uint256 fee, bytes32 ref,
+        uint256 permitValue, uint256 deadline, uint8 v, bytes32 r, bytes32 s
+    ) external nonReentrant {
+        _permit(msg.sender, permitValue, deadline, v, r, s);
+        _pay(msg.sender, to, amount, feeTo, fee, ref);
+    }
+
+    /// Backend fallback: the same payment for a payer whose own send failed, using the
+    /// permit they signed (deadline 0 = use their existing allowance to this pool).
+    function payFor(
+        address payer, address to, uint256 amount, address feeTo, uint256 fee, bytes32 ref,
+        uint256 permitValue, uint256 deadline, uint8 v, bytes32 r, bytes32 s
+    ) external onlyBackend nonReentrant {
+        if (deadline != 0) _permit(payer, permitValue, deadline, v, r, s);
+        _pay(payer, to, amount, feeTo, fee, ref);
+    }
+
+    /// A permit that was already used (e.g. submitted by someone else first) must not
+    /// block the payment: the allowance it granted is what transferFrom checks.
+    function _permit(address owner, uint256 value, uint256 deadline, uint8 v, bytes32 r, bytes32 s) private {
+        try IERC20Permit(address(gToken)).permit(owner, address(this), value, deadline, v, r, s) {} catch {}
+    }
+
+    function _pay(address payer, address to, uint256 amount, address feeTo, uint256 fee, bytes32 ref) private {
+        if (to == address(0) || (fee > 0 && feeTo == address(0))) revert ZeroAddress();
+        if (amount == 0) revert BadAmount();
+        if (paymentRefUsed[ref]) revert PaymentRefUsed();
+        paymentRefUsed[ref] = true;
+        require(IERC20(address(gToken)).transferFrom(payer, to, amount), "transfer failed");
+        if (fee > 0) require(IERC20(address(gToken)).transferFrom(payer, feeTo, fee), "fee transfer failed");
+        emit PlayerPayment(payer, to, amount, feeTo, fee, ref);
     }
 
     function distributeDailyClaim(address player) external onlyBackend nonReentrant {

@@ -73,7 +73,13 @@ export default function OnchainOutbox({ wallet }: { wallet: string }) {
     const timer = setInterval(() => void tick(), POLL_MS)
     const onFocus = () => void tick()
     window.addEventListener('focus', onFocus)
-    return () => { stopped = true; clearInterval(timer); window.removeEventListener('focus', onFocus) }
+    // A re-arm (or anything else) that just queued a payment asks to be sent now.
+    const onNudge = () => { quietUntil.current = 0; void tick() }
+    window.addEventListener('valor:outbox', onNudge)
+    return () => {
+      stopped = true; clearInterval(timer)
+      window.removeEventListener('focus', onFocus); window.removeEventListener('valor:outbox', onNudge)
+    }
   }, [wallet, walletClient])
 
   return null

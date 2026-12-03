@@ -8,7 +8,7 @@
  *
  * See apps/api/src/services/outbox.rs for the server side.
  */
-import { createPublicClient, encodeFunctionData, http, parseAbi, type Address, type Hex, type WalletClient } from 'viem'
+import { createPublicClient, encodeFunctionData, http, keccak256, parseAbi, stringToBytes, type Address, type Hex, type WalletClient } from 'viem'
 import { activeChain } from '@/editions/chain'
 import { authedFetch } from './playerAuth'
 
@@ -63,6 +63,38 @@ export async function sendPlayerTx(walletClient: WalletClient, account: Address,
 /** Purchases and gifts sent from the player's own wallet (any wallet). Switched on
  *  with NEXT_PUBLIC_PLAYER_SENT_PURCHASES=1; needs no contract upgrade. */
 export const PLAYER_SENT_PURCHASES = process.env.NEXT_PUBLIC_PLAYER_SENT_PURCHASES === '1'
+
+const POOL_PAY_ABI = parseAbi([
+  'function payWithPermit(address to, uint256 amount, address feeTo, uint256 fee, bytes32 ref, uint256 permitValue, uint256 deadline, uint8 v, bytes32 r, bytes32 s)',
+])
+
+/** A one-time key for a payment; the server derives the same on-chain ref from it. */
+export function newPayKey(): string {
+  return (globalThis.crypto?.randomUUID?.() ?? `${Date.now()}${Math.random()}`).replace(/[^a-zA-Z0-9]/g, '').slice(0, 32)
+}
+
+/** Must match apps/api services/payments.rs `payment_ref`. */
+export function paymentRef(purpose: string, wallet: string, key: string): Hex {
+  return keccak256(stringToBytes(`pay:${purpose}:${wallet.toLowerCase()}:${key}`))
+}
+
+/**
+ * Pay G$ through the main reward pool from the player's own wallet (a duel stake,
+ * debt or withdrawal), using the permit they just signed for the pool. Returns the
+ * hash if it was mined; undefined on any failure, and the server then has the relay
+ * make the same payment with the same permit (it can never be taken twice).
+ */
+export async function trySendPoolPayment(
+  walletClient: WalletClient, account: Address, pool: Address,
+  p: { purpose: string; key: string; to: Address; amount: bigint; feeTo?: Address; fee?: bigint; permitValue: bigint; deadline: bigint; v: number; r: Hex; s: Hex },
+): Promise<Hex | undefined> {
+  const data = encodeFunctionData({
+    abi: POOL_PAY_ABI, functionName: 'payWithPermit',
+    args: [p.to, p.amount, p.feeTo ?? '0x0000000000000000000000000000000000000000', p.fee ?? 0n,
+      paymentRef(p.purpose, account, p.key), p.permitValue, p.deadline, p.v, p.r, p.s],
+  })
+  return trySendFromPlayer(walletClient, account, pool, data)
+}
 
 const MARKET_ABI = parseAbi([
   'function purchaseWithPermit(address buyer, uint256 itemId, uint256 deadline, uint8 v, bytes32 r, bytes32 s)',

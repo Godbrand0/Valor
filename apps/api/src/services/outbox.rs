@@ -194,7 +194,12 @@ async fn settle(db: &sqlx::PgPool, chain: &ChainWriter, row: Row, relay_now: boo
     if !claimed { return "busy"; }
     let _ = sqlx::query("UPDATE onchain_outbox SET sent_at = now() WHERE id = $1").bind(row.id).execute(db).await;
 
-    let (Ok(to), Ok(data)) = (Address::from_str(&row.to_addr), Bytes::from_str(&row.data)) else {
+    // A payment's own calldata is the player's `pay` (only they can send it); the
+    // relay's fallback for it is `payFor`, stored alongside.
+    let relay_data = if kind == SignedKind::Payment {
+        row.meta.get("relay_data").and_then(|v| v.as_str()).unwrap_or("").to_string()
+    } else { row.data.clone() };
+    let (Ok(to), Ok(data)) = (Address::from_str(&row.to_addr), Bytes::from_str(&relay_data)) else {
         let _ = sqlx::query("UPDATE onchain_outbox SET status = 'failed', last_error = 'bad to/data' WHERE id = $1")
             .bind(row.id).execute(db).await;
         return "failed";
@@ -231,7 +236,7 @@ async fn finalize(db: &sqlx::PgPool, chain: &ChainWriter, row: &Row, kind: Signe
     if sent_by == Some("player") {
         if let Some(h) = tx.as_deref() { note_player_gas(db, chain, &row.wallet, h).await; }
     }
-    on_landed(db, chain, row, kind, tx).await;
+    on_landed(db, chain, row, kind, tx, sent_by).await;
 }
 
 /// Add what a player-sent transaction cost the player to their refund balance.
@@ -279,7 +284,7 @@ pub async fn refund_gas(db: &sqlx::PgPool, chain: &ChainWriter) -> usize {
 }
 
 /// The bookkeeping the old relay-only path did once its tx confirmed.
-async fn on_landed(db: &sqlx::PgPool, chain: &ChainWriter, row: &Row, kind: SignedKind, tx: Option<String>) {
+async fn on_landed(db: &sqlx::PgPool, chain: &ChainWriter, row: &Row, kind: SignedKind, tx: Option<String>, sent_by: Option<&str>) {
     let m = &row.meta;
     let s = |k: &str| m.get(k).and_then(|v| v.as_str()).map(str::to_string);
     let n = |k: &str| m.get(k).and_then(|v| v.as_i64());
@@ -301,6 +306,41 @@ async fn on_landed(db: &sqlx::PgPool, chain: &ChainWriter, row: &Row, kind: Sign
             }
         }
         SignedKind::RankUp => {}
+        SignedKind::Payment => {
+            // A re-arm paid through the pool (by the player, or the relay's payFor).
+            let tx = match tx {
+                Some(t) => Some(t),
+                None => chain.find_payment_tx(
+                    <[u8; 32]>::try_from(hex::decode(row.record_id.trim_start_matches("0x")).unwrap_or_default().as_slice()).unwrap_or([0u8; 32]),
+                ).await.ok().flatten(),
+            };
+            let amount = n("amount").unwrap_or(0).max(0);
+            if s("purpose").as_deref() == Some("rearm") {
+                if let Some(ref_id) = s("ref_id") {
+                    let paid = sqlx::query(
+                        "UPDATE survival_rearms SET status = 'paid', tx_hash = $3 WHERE wallet_address = $1 AND ref = $2 AND status <> 'paid'",
+                    )
+                    .bind(&row.wallet).bind(&ref_id).bind(&tx).execute(db).await
+                    .map(|r| r.rows_affected() == 1).unwrap_or(false);
+                    if paid {
+                        crate::handlers::ledger::insert_ledger_entry(
+                            db, &row.wallet, "survival_rearm", rust_decimal::Decimal::from(amount), tx.as_deref(), None,
+                            crate::services::chain_id::ChainId::Celo,
+                        ).await;
+                    }
+                }
+            }
+            if let Some(h) = tx.as_deref() {
+                let _ = sqlx::query(
+                    "INSERT INTO player_payments (ref, wallet, purpose, tx_hash, sent_by, amount_wei)
+                     VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING",
+                )
+                .bind(&row.record_id).bind(&row.wallet).bind(s("purpose").unwrap_or_default()).bind(h)
+                .bind(sent_by.unwrap_or("relay"))
+                .bind(rust_decimal::Decimal::from(amount) * rust_decimal::Decimal::from(1_000_000_000_000_000_000u64))
+                .execute(db).await;
+            }
+        }
         SignedKind::RewardMain | SignedKind::RewardEndless => {
             // The settle functions see the ref used on-chain and credit the ledger once.
             let amount = n("amount").unwrap_or(0).max(0) as u64;
@@ -447,7 +487,7 @@ mod e2e {
 
         // 2. A reward the player NEVER sends: the relay sends it after the grace period,
         //    and the bounty row + ledger are credited exactly once.
-        let level = 90 + (rand_level() % 9) as i32;
+        let level = 1_000 + (rand_level() % 1_000_000) as i32; // unique per run, so reruns never collide
         sqlx::query("INSERT INTO first_clear_bounties (wallet_address, level, amount, status) VALUES ($1, $2, 10, 'pending') ON CONFLICT DO NOTHING")
             .bind(PLAYER).bind(level).execute(&db).await.unwrap();
         let reference = ethers::utils::keccak256(format!("first_clear:{}:{}", PLAYER, level).as_bytes());
@@ -532,8 +572,8 @@ mod e2e {
             .bind(season).fetch_one(&db).await.unwrap();
         assert_eq!(st, "paid");
         assert!(tx.is_some());
-        let ledger: i64 = sqlx::query_scalar("SELECT count(*) FROM g_ledger WHERE wallet_address = $1 AND category = 'season_reward' AND amount = 15000")
-            .bind(PLAYER).fetch_one(&db).await.unwrap();
+        let ledger: i64 = sqlx::query_scalar("SELECT count(*) FROM g_ledger WHERE wallet_address = $1 AND category = 'season_reward' AND amount = 15000 AND tx_hash = $2")
+            .bind(PLAYER).bind(&tx).fetch_one(&db).await.unwrap();
         assert_eq!(ledger, 1, "credited exactly once");
         let paid_status: String = sqlx::query_scalar("SELECT payout_status FROM seasons WHERE id = $1").bind(season).fetch_one(&db).await.unwrap();
         assert_eq!(paid_status, "paid");

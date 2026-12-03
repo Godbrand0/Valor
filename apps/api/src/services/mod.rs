@@ -7,6 +7,7 @@ pub mod rewards;
 pub mod chain;
 pub mod chain_id;
 pub mod outbox;
+pub mod payments;
 pub mod event_listener;
 pub mod rate_limiter;
 pub mod game_server;

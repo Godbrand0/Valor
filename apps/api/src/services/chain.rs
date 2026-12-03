@@ -51,6 +51,9 @@ abigen!(
         function rewardRefUsed(bytes32 ref) external view returns (bool)
         function claimReward(address player, uint256 amount, bytes32 ref, uint256 deadline, bytes sig) external
         function domainSeparator() external view returns (bytes32)
+        function pay(address to, uint256 amount, address feeTo, uint256 fee, bytes32 ref) external
+        function payFor(address payer, address to, uint256 amount, address feeTo, uint256 fee, bytes32 ref, uint256 permitValue, uint256 deadline, uint8 v, bytes32 r, bytes32 s) external
+        function paymentRefUsed(bytes32 ref) external view returns (bool)
     ]"#
 );
 
@@ -103,6 +106,10 @@ pub struct ChainWriter {
     // True once PLAYER_SENT_TX=1 AND the upgraded contracts (signed records) are
     // live on-chain. Until then every write goes through the relay as before.
     signed_live:  Arc<std::sync::atomic::AtomicBool>,
+    // True once PLAYER_SENT_TX=1 AND the main pool has the player-payment functions
+    // (pay / payWithPermit / payFor): G$ moves then go through the pool from the
+    // player's own wallet instead of the relay's transferFrom.
+    payments_live: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Marker prefix on any error caused by the RELAY being out of CELO, rather than by
@@ -241,7 +248,7 @@ impl ChainWriter {
         let g_token = Arc::new(GDollarToken::new(g_token_addr, client.clone()));
 
         tracing::info!("ChainWriter ready — game_record={}", contract_addr);
-        Some(Self { contract, client, rank_pools, marketplace, reward_pool, endless_pool, g_token, tx_lock: Arc::new(tokio::sync::Mutex::new(())), signed_live: Arc::new(std::sync::atomic::AtomicBool::new(false)) })
+        Some(Self { contract, client, rank_pools, marketplace, reward_pool, endless_pool, g_token, tx_lock: Arc::new(tokio::sync::Mutex::new(())), signed_live: Arc::new(std::sync::atomic::AtomicBool::new(false)), payments_live: Arc::new(std::sync::atomic::AtomicBool::new(false)) })
     }
 
     pub async fn claim_character(
@@ -978,7 +985,7 @@ impl ChainWriter {
     ) -> Result<H256, String> {
         let r: [u8; 32] = H256::from_str(r_hex).map_err(|_| format!("Invalid r: {}", r_hex))?.0;
         let s: [u8; 32] = H256::from_str(s_hex).map_err(|_| format!("Invalid s: {}", s_hex))?.0;
-        let spender = self.client.address();
+        let spender = self.payment_spender();
 
         let call = self.g_token.permit(owner, spender, cap, U256::from(deadline), v, r, s);
         let pending = {
@@ -1013,7 +1020,7 @@ impl ChainWriter {
     /// Reads how much of the player's G$ this backend wallet is currently allowed to
     /// spend (the live session-allowance remaining). Used to gate a re-arm.
     pub async fn g_allowance(&self, owner: Address) -> Result<U256, String> {
-        let spender = self.client.address();
+        let spender = self.payment_spender();
         self.g_token.allowance(owner, spender).call().await
             .map_err(|e| format!("allowance read failed: {}", e))
     }
@@ -1069,19 +1076,21 @@ impl ChainWriter {
 
 /// Which kind of signed record, and therefore which contract and "already landed" check.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SignedKind { Character, Battle, Attempt, RankUp, RewardMain, RewardEndless }
+pub enum SignedKind { Character, Battle, Attempt, RankUp, RewardMain, RewardEndless, Payment }
 
 impl SignedKind {
     pub fn as_str(self) -> &'static str {
         match self {
             SignedKind::Character => "character", SignedKind::Battle => "battle", SignedKind::Attempt => "attempt",
             SignedKind::RankUp => "rank_up", SignedKind::RewardMain => "reward_main", SignedKind::RewardEndless => "reward_endless",
+            SignedKind::Payment => "payment",
         }
     }
     pub fn parse(s: &str) -> Option<Self> {
         Some(match s {
             "character" => SignedKind::Character, "battle" => SignedKind::Battle, "attempt" => SignedKind::Attempt,
             "rank_up" => SignedKind::RankUp, "reward_main" => SignedKind::RewardMain, "reward_endless" => SignedKind::RewardEndless,
+            "payment" => SignedKind::Payment,
             _ => return None,
         })
     }
@@ -1092,6 +1101,7 @@ impl SignedKind {
             SignedKind::Attempt => "Attempt(bytes32 attemptId,address player,string mode,uint256 deadline)",
             SignedKind::RankUp => "RankUp(bytes32 id,address player,string newRank,uint256 deadline)",
             SignedKind::RewardMain | SignedKind::RewardEndless => "Reward(address player,uint256 amount,bytes32 ref,uint256 deadline)",
+            SignedKind::Payment => "PlayerPayment",
         })
     }
 }
@@ -1153,6 +1163,12 @@ impl ChainWriter {
         }
         let was = self.signed_live.swap(live, std::sync::atomic::Ordering::Relaxed);
         if was != live { tracing::info!("signed records (player-sent txs) live = {}", live); }
+        let pay = on && match &self.reward_pool {
+            Some(p) => p.payment_ref_used([0u8; 32]).call().await.is_ok(),
+            None => false,
+        };
+        let was = self.payments_live.swap(pay, std::sync::atomic::Ordering::Relaxed);
+        if was != pay { tracing::info!("player payments through the pool live = {}", pay); }
         live
     }
 
@@ -1232,6 +1248,7 @@ impl ChainWriter {
         match kind {
             SignedKind::RewardMain => self.reward_ref_used(id).await,
             SignedKind::RewardEndless => self.endless_ref_used(id).await,
+            SignedKind::Payment => self.payment_ref_used(id).await,
             _ => self.contract.is_recorded(kind.typehash(), id).call().await
                 .map_err(|e| format!("isRecorded read failed: {}", e)),
         }
@@ -1348,4 +1365,128 @@ mod signed_tests {
 
     const BATTLE_VECTOR: &str = "8c4c6356d23632fadd7929cd1a561e846e97e20d86d7e5a178c0904f8e323c73";
     const REWARD_VECTOR: &str = "46290c9c9f84b9a27f09fdc6cb4640553dd64cb42fac8e443d73737b733008fe";
+}
+
+// ── Player payments through the main pool ────────────────────────────────────
+// Duel stakes, re-arms, debt repayments and withdrawals: the player's own wallet
+// calls ValorRewardPool.payWithPermit / pay, so the G$ move is their transaction on
+// a Valor contract. The relay's `payFor` is the fallback with the same signature.
+
+impl ChainWriter {
+    pub fn payments_live(&self) -> bool {
+        self.payments_live.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Who a player's permit should name as spender: the main pool once player
+    /// payments are live, otherwise the relay (the old transferFrom path).
+    pub fn payment_spender(&self) -> Address {
+        match (&self.reward_pool, self.payments_live()) {
+            (Some(p), true) => p.address(),
+            _ => self.client.address(),
+        }
+    }
+
+    /// A payment the player's own wallet makes from its existing allowance to the pool
+    /// (a re-arm), as an outbox record: `data` is the player's `pay` call, and the
+    /// relay fallback (`payFor` from the same allowance) rides in the returned bytes.
+    pub fn payment_from_allowance(&self, payer: Address, to: Address, amount: U256, reference: [u8; 32]) -> Option<(SignedTx, ethers::types::Bytes)> {
+        let pool = self.reward_pool.as_ref()?;
+        let data = pool.pay(to, amount, Address::zero(), U256::zero(), reference).calldata()?;
+        let relay = pool.pay_for(payer, to, amount, Address::zero(), U256::zero(), reference, U256::zero(), U256::zero(), 0, [0u8; 32], [0u8; 32]).calldata()?;
+        Some((SignedTx { kind: SignedKind::Payment, to: pool.address(), data, id: reference }, relay))
+    }
+
+    pub async fn payment_ref_used(&self, reference: [u8; 32]) -> Result<bool, String> {
+        let pool = self.reward_pool.as_ref().ok_or_else(|| "Reward pool not configured".to_string())?;
+        pool.payment_ref_used(reference).call().await.map_err(|e| format!("paymentRefUsed read failed: {}", e))
+    }
+
+    /// The relay makes the payment with the player's signature (their own send failed
+    /// or they asked it to). `deadline` 0 uses their existing allowance to the pool.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn pay_for(
+        &self, payer: Address, to: Address, amount: U256, fee_to: Address, fee: U256, reference: [u8; 32],
+        permit_value: U256, deadline: u64, v: u8, r_hex: &str, s_hex: &str,
+    ) -> Result<String, String> {
+        let pool = self.reward_pool.as_ref().ok_or_else(|| "Reward pool not configured".to_string())?;
+        let (r, s) = if deadline == 0 { ([0u8; 32], [0u8; 32]) } else {
+            (H256::from_str(r_hex).map_err(|_| format!("Invalid r: {}", r_hex))?.0,
+             H256::from_str(s_hex).map_err(|_| format!("Invalid s: {}", s_hex))?.0)
+        };
+        let mut call = pool.pay_for(payer, to, amount, fee_to, fee, reference, permit_value, U256::from(deadline), v, r, s);
+        // A permit and up to two G$ transferFroms in one call: estimation can't see the
+        // permit's allowance, so set gas explicitly (see the permit gas-estimate note).
+        // Measured on Celo: a stake ~295k gas, a withdrawal with fee ~413k.
+        call.tx.set_gas(700_000u64);
+        let pending = {
+            let _tx = self.tx_lock.lock().await;
+            call.send().await.map_err(|e| tag_gas(format!("payFor submission failed: {}", e)))?
+        };
+        let receipt = tokio::time::timeout(Duration::from_secs(90), pending.confirmations(1))
+            .await
+            .map_err(|_| "payFor timed out".to_string())?
+            .map_err(|e| format!("payFor failed: {}", e))?
+            .ok_or_else(|| "payFor was dropped from mempool".to_string())?;
+        if receipt.status.map(|s| s.as_u64()) != Some(1) {
+            return Err(format!("payFor reverted: {:?}", receipt.transaction_hash));
+        }
+        Ok(format!("{:?}", receipt.transaction_hash))
+    }
+
+    /// Did `hash` succeed and carry the main pool's PlayerPayment event for exactly
+    /// this payer, destination, amounts and ref? Only the pool's own logs count.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn verify_player_payment(
+        &self, hash: H256, payer: Address, to: Address, amount: U256, fee_to: Address, fee: U256, reference: [u8; 32],
+    ) -> Result<bool, String> {
+        use ethers::providers::Middleware;
+        let pool = self.reward_pool.as_ref().map(|p| p.address()).ok_or_else(|| "Reward pool not configured".to_string())?;
+        let receipt = self.client.get_transaction_receipt(hash).await
+            .map_err(|e| format!("receipt read failed: {}", e))?
+            .ok_or_else(|| "transaction not mined yet".to_string())?;
+        if receipt.status.map(|s| s.as_u64()) != Some(1) { return Ok(false); }
+        Ok(receipt.logs.iter().any(|l| l.address == pool && payment_log_matches(l, payer, to, amount, fee_to, fee, reference)))
+    }
+
+    /// The tx that took payment `reference`, if it landed (for a player whose own send
+    /// went through but whose app never reported the hash). Searches recent blocks.
+    pub async fn find_payment_tx(&self, reference: [u8; 32]) -> Result<Option<String>, String> {
+        use ethers::providers::Middleware;
+        use ethers::types::{BlockNumber, Filter};
+        let pool = self.reward_pool.as_ref().map(|p| p.address()).ok_or_else(|| "Reward pool not configured".to_string())?;
+        // Celo RPCs cap a log query at 5,000 blocks (~83 min), so walk back in windows,
+        // newest first, over ~14 hours.
+        let head = self.client.get_block_number().await.map_err(|e| format!("block read failed: {}", e))?.as_u64();
+        const WINDOW: u64 = 4_999;
+        for i in 0..10u64 {
+            let to = head.saturating_sub(i * (WINDOW + 1));
+            let from = to.saturating_sub(WINDOW);
+            let filter = Filter::new().address(pool)
+                .topic0(H256::from(payment_event_topic()))
+                .topic3(H256::from(reference))
+                .from_block(BlockNumber::Number(from.into())).to_block(BlockNumber::Number(to.into()));
+            let logs = self.client.get_logs(&filter).await.map_err(|e| format!("log read failed: {}", e))?;
+            if let Some(h) = logs.first().and_then(|l| l.transaction_hash) {
+                return Ok(Some(format!("{:?}", h)));
+            }
+            if from == 0 { break; }
+        }
+        Ok(None)
+    }
+}
+
+fn payment_event_topic() -> [u8; 32] {
+    ethers::utils::keccak256("PlayerPayment(address,address,uint256,address,uint256,bytes32)")
+}
+
+/// PlayerPayment(address indexed payer, address indexed to, uint256 amount,
+///               address feeTo, uint256 fee, bytes32 indexed ref)
+fn payment_log_matches(l: &ethers::types::Log, payer: Address, to: Address, amount: U256, fee_to: Address, fee: U256, reference: [u8; 32]) -> bool {
+    if l.topics.len() != 4 || l.data.len() != 96 { return false; }
+    if l.topics[0] != H256::from(payment_event_topic()) || l.topics[1] != H256::from(payer)
+        || l.topics[2] != H256::from(to) || l.topics[3] != H256::from(reference) { return false; }
+    let d = &l.data;
+    U256::from_big_endian(&d[0..32]) == amount
+        && Address::from_slice(&d[44..64]) == fee_to
+        && U256::from_big_endian(&d[64..96]) == fee
 }

@@ -7,7 +7,8 @@ import { readContract } from '@wagmi/core'
 import { parseUnits, parseSignature } from 'viem'
 import { G_TOKEN_ADDRESS } from '@/lib/constants'
 import { useActiveWalletClient } from '@/hooks/useActiveWalletClient'
-import { useRelayAddress } from '@/hooks/useTransferOut'
+import { useSpender } from '@/hooks/useTransferOut'
+import { newPayKey, trySendPoolPayment } from '@/lib/playerTx'
 import { magicCanSign, describeSigningError } from '@/lib/magic'
 import { useResolvedAuth } from '@/hooks/useResolvedAuth'
 import { requirePermitDomain } from '@/editions/chain'
@@ -166,7 +167,8 @@ export function useDuels(walletAddress: string | undefined) {
   const queryClient = useQueryClient()
   const config = useConfig()
   const walletClient = useActiveWalletClient()
-  const { data: relayAddress } = useRelayAddress()
+  const { data: spender } = useSpender()
+  const relayAddress = spender?.address
   const { source } = useResolvedAuth()
   const [pending, setPending] = useState(false)
 
@@ -270,9 +272,21 @@ export function useDuels(walletAddress: string | undefined) {
     }
 
     const { v, r, s } = parseSignature(rawSig)
-    return { deadline: Number(deadline), v: Number(v), r, s }
+    const permit = { deadline: Number(deadline), v: Number(v), r, s }
+    // Player payments: the player's own wallet pays the stake through the pool, so it
+    // is their transaction. On any failure the server has the relay take it with this
+    // same permit; a stake paid for a refused duel is refunded.
+    if (spender?.kind === 'pool') {
+      const pay_key = newPayKey()
+      const tx_hash = await trySendPoolPayment(walletClient, walletAddress as `0x${string}`, spender.address, {
+        purpose: 'duel_stake', key: pay_key, to: spender.address, amount, permitValue: amount,
+        deadline, v: Number(v), r, s,
+      })
+      return { ...permit, pay_key, tx_hash }
+    }
+    return permit
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [walletAddress, walletClient, relayAddress, config, source])
+  }, [walletAddress, walletClient, spender, config, source])
 
   /** `invitedWallet` reserves the duel for one specific friend instead of
    *  opening it to anyone — see the `invited_wallet` column on the API side.

@@ -169,6 +169,12 @@ pub struct StakePermit {
     pub v: u8,
     pub r: String,
     pub s: String,
+    /// Player payments (services/payments.rs): the client's key for this payment,
+    /// and the hash if the player's own wallet already sent it.
+    #[serde(default)]
+    pub pay_key: Option<String>,
+    #[serde(default)]
+    pub tx_hash: Option<String>,
 }
 
 /// Move `stake` from the player into the RewardPool using their signed permit.
@@ -188,6 +194,32 @@ async fn escrow_stake(
     let pool = chain.reward_pool_address().ok_or_else(|| {
         HttpResponse::ServiceUnavailable().json(json!({"error": "Duel escrow not configured"}))
     })?;
+
+    // Player payments: the stake goes through the pool from the player's own wallet
+    // (or the relay's payFor with the same signature when their send didn't land).
+    if chain.payments_live() {
+        let key = permit.pay_key.clone().filter(|k| crate::services::payments::valid_key(k))
+            .unwrap_or_else(|| Uuid::new_v4().simple().to_string());
+        let need = g_wei(stake_g as u64);
+        let signed = crate::services::payments::Permit { value: need, deadline: permit.deadline, v: permit.v, r: &permit.r, s: &permit.s };
+        return match crate::services::payments::take(
+            &state.db, chain, "duel_stake", wallet, &key, pool, need, Address::zero(), U256::zero(),
+            permit.tx_hash.as_deref(), &signed,
+        ).await {
+            Ok(tx_hash) => {
+                crate::handlers::ledger::insert_ledger_entry(
+                    &state.db, wallet, "duel_stake",
+                    rust_decimal::Decimal::from(-stake_g), Some(&tx_hash), None,
+                    crate::services::chain_id::ChainId::Celo,
+                ).await;
+                Ok(tx_hash)
+            }
+            Err(e) => {
+                tracing::error!("duel stake payment failed for {}: {}", wallet, e);
+                Err(HttpResponse::BadGateway().json(json!({"error": "Stake transfer failed — nothing was charged", "detail": e})))
+            }
+        };
+    }
 
     // Reject an expired signature before spending gas on a doomed permit tx.
     let now = chrono::Utc::now().timestamp().max(0) as u64;
@@ -450,6 +482,51 @@ pub async fn create_duel(
     req: HttpRequest,
     body: web::Json<CreateRequest>,
 ) -> HttpResponse {
+    let (wallet, stake_g) = (normalize_wallet(&body.wallet), body.stake_g);
+    let paid = body.permit.as_ref().and_then(|p| Some((p.pay_key.clone()?, p.tx_hash.clone()?)));
+    let resp = create_duel_inner(state.clone(), req, body).await;
+    if !resp.status().is_success() {
+        if let Some((key, tx)) = paid { refund_unconsumed_stake(&state, &wallet, stake_g, &key, &tx).await; }
+    }
+    resp
+}
+
+/// The player's own wallet paid a stake, but the duel request was then refused
+/// (e.g. a double tap opening a second duel), so the stake was never used. Verify
+/// the payment on-chain and send it back, once.
+async fn refund_unconsumed_stake(state: &AppState, wallet: &str, stake_g: i64, key: &str, tx: &str) {
+    let (Some(chain), Ok(payer), Ok(hash)) = (state.chain.as_ref(), wallet.parse::<Address>(), tx.trim().parse::<ethers::types::H256>()) else { return };
+    let Some(pool) = chain.reward_pool_address() else { return };
+    let reference = crate::services::payments::payment_ref("duel_stake", wallet, key);
+    let ref_hex = format!("0x{}", hex::encode(reference));
+    // Used by a duel already (escrow recorded it), or already refunded: nothing to do.
+    let used: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM player_payments WHERE ref = $1 OR tx_hash = $2)")
+        .bind(&ref_hex).bind(format!("{:?}", hash)).fetch_one(&state.db).await.unwrap_or(true);
+    if used { return; }
+    let need = g_wei(stake_g.max(0) as u64);
+    if !matches!(chain.verify_player_payment(hash, payer, pool, need, Address::zero(), U256::zero(), reference).await, Ok(true)) {
+        return;
+    }
+    let claimed = sqlx::query(
+        "INSERT INTO player_payments (ref, wallet, purpose, tx_hash, sent_by, amount_wei) VALUES ($1, $2, 'duel_stake_refunded', $3, 'player', $4) ON CONFLICT DO NOTHING",
+    )
+    .bind(&ref_hex).bind(wallet).bind(format!("{:?}", hash))
+    .bind(rust_decimal::Decimal::from(stake_g.max(0)) * rust_decimal::Decimal::from(1_000_000_000_000_000_000u64))
+    .execute(&state.db).await.map(|r| r.rows_affected() == 1).unwrap_or(false);
+    if !claimed { return; }
+    crate::handlers::ledger::insert_ledger_entry(
+        &state.db, wallet, "duel_stake", rust_decimal::Decimal::from(-stake_g), Some(&format!("{:?}", hash)), None,
+        crate::services::chain_id::ChainId::Celo,
+    ).await;
+    let refunded = payout(state, wallet, stake_g.max(0) as u64, &format!("duel_refund:{:?}", hash), "duel_refund").await;
+    tracing::warn!("duel stake {:?} from {} was paid but not used — refunded: {:?}", hash, wallet, refunded);
+}
+
+async fn create_duel_inner(
+    state: web::Data<AppState>,
+    req: HttpRequest,
+    body: web::Json<CreateRequest>,
+) -> HttpResponse {
     let ip = req.connection_info().realip_remote_addr().unwrap_or("unknown").to_string();
     if !state.battle_limiter.check(&ip) {
         return HttpResponse::TooManyRequests().json(json!({"error": "Too many duels. Slow down."}));
@@ -577,6 +654,26 @@ pub struct AcceptRequest {
 }
 
 pub async fn accept_duel(
+    state: web::Data<AppState>,
+    req: HttpRequest,
+    path: web::Path<Uuid>,
+    body: web::Json<AcceptRequest>,
+) -> HttpResponse {
+    let id = *path;
+    let wallet = normalize_wallet(&body.wallet);
+    let paid = body.permit.as_ref().and_then(|p| Some((p.pay_key.clone()?, p.tx_hash.clone()?)));
+    let resp = accept_duel_inner(state.clone(), req, path, body).await;
+    if !resp.status().is_success() {
+        if let Some((key, tx)) = paid {
+            let stake: Option<i64> = sqlx::query_scalar("SELECT stake_g FROM duels WHERE id = $1")
+                .bind(id).fetch_optional(&state.db).await.ok().flatten();
+            if let Some(stake_g) = stake { refund_unconsumed_stake(&state, &wallet, stake_g, &key, &tx).await; }
+        }
+    }
+    resp
+}
+
+async fn accept_duel_inner(
     state: web::Data<AppState>,
     req: HttpRequest,
     path: web::Path<Uuid>,
