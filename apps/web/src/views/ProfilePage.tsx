@@ -151,12 +151,18 @@ export default function ProfilePage() {
                 {myGroup.group && (
                   <p className="flex items-center mt-1.5">
                     <GroupBadge slug={myGroup.group.slug} name={myGroup.group.name} size="sm" />
+                    {myGroup.locked ? (
+                      <span className="ml-2 text-[10px] text-slate-600" title={`Groups are locked while ${myGroup.locked.season} is running`}>
+                        locked
+                      </span>
+                    ) : (
                     <button
                       onClick={() => { if (window.confirm(`Leave ${myGroup.group!.name}?`)) void myGroup.leave().catch(() => {}) }}
                       className="ml-2 text-[10px] text-slate-600 hover:text-slate-300 font-medium"
                     >
                       leave
                     </button>
+                    )}
                   </p>
                 )}
                 <div className="flex items-center gap-2 mt-1.5">

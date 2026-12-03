@@ -97,6 +97,31 @@ pub async fn get_group(state: web::Data<AppState>, path: web::Path<String>) -> H
 }
 
 // ── GET /players/:wallet/group ─────────────────────────────────────────────────
+/// A group season that is running right now (it pays one group's members). While one
+/// runs, nobody can leave their group, so no one can hop to the leading group late and
+/// carry a whole season of waves with them. First-time joins stay open so new players can
+/// still join their school mid-season.
+async fn group_lock(db: &sqlx::PgPool) -> Option<(String, Option<chrono::DateTime<chrono::Utc>>)> {
+    sqlx::query_as(
+        "SELECT name, ends_at FROM seasons
+         WHERE payout_group_id IS NOT NULL
+           AND starts_at <= now() AND (ends_at IS NULL OR ends_at > now())
+         ORDER BY ends_at DESC NULLS FIRST
+         LIMIT 1",
+    )
+    .fetch_optional(db)
+    .await
+    .ok()
+    .flatten()
+}
+
+fn lock_json(lock: &Option<(String, Option<chrono::DateTime<chrono::Utc>>)>) -> serde_json::Value {
+    match lock {
+        Some((season, ends_at)) => json!({"season": season, "ends_at": ends_at.map(|e| e.to_rfc3339())}),
+        None => serde_json::Value::Null,
+    }
+}
+
 pub async fn get_my_group(state: web::Data<AppState>, path: web::Path<String>) -> HttpResponse {
     let wallet = normalize_wallet(&path.into_inner());
     let row: Option<GroupRow> = sqlx::query_as(
@@ -109,9 +134,10 @@ pub async fn get_my_group(state: web::Data<AppState>, path: web::Path<String>) -
     .await
     .ok()
     .flatten();
+    let locked = lock_json(&group_lock(&state.db).await);
     match row {
-        Some(g) => HttpResponse::Ok().json(json!({"group": {"slug": g.slug, "name": g.name}})),
-        None => HttpResponse::Ok().json(json!({"group": null})),
+        Some(g) => HttpResponse::Ok().json(json!({"group": {"slug": g.slug, "name": g.name}, "locked": locked})),
+        None => HttpResponse::Ok().json(json!({"group": null, "locked": locked})),
     }
 }
 
@@ -182,6 +208,15 @@ pub async fn join(
 pub async fn leave(req: HttpRequest, state: web::Data<AppState>, path: web::Path<String>) -> HttpResponse {
     let wallet = normalize_wallet(&path.into_inner());
     if let Err(resp) = crate::auth::verify_player_token(&req, &wallet) { return resp; }
+    if let Some((season, ends_at)) = group_lock(&state.db).await {
+        let until = ends_at
+            .map(|e| format!(" You can change it after it ends on {}.", e.format("%-d %B")))
+            .unwrap_or_default();
+        return HttpResponse::Conflict().json(json!({
+            "error": format!("Groups are locked while {} is running.{}", season, until),
+            "code": "GROUPS_LOCKED",
+        }));
+    }
     match sqlx::query("DELETE FROM group_members WHERE wallet_address = $1")
         .bind(&wallet)
         .execute(&state.db)
