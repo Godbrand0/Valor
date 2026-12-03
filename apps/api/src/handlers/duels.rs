@@ -363,6 +363,17 @@ async fn settle_win(state: &AppState, duel_id: Uuid, winner: &str, stake: i64) -
     payout(state, winner, take, &ref_key, "duel_payout").await
 }
 
+/// The duel's win/loss as a player-sent BattleRecorded from the winner's own wallet
+/// (`isBot` false, both wallets named). Keyed by the duel id, so it lands once.
+/// No-op until signed records are live. Face-Off already records its result through
+/// the arena's battle row, so only wave-race duels call this.
+async fn record_duel_result(state: &AppState, duel_id: Uuid, winner: &str, loser: &str) {
+    let (Some(chain), Ok(w), Ok(l)) = (state.chain.as_ref(), winner.parse::<Address>(), loser.parse::<Address>()) else { return };
+    if !chain.signed_records_live() { return; }
+    let tx = chain.sign_battle(crate::handlers::battles::uuid_to_bytes32(duel_id), w, l, 0, 0, false);
+    crate::services::outbox::issue(&state.db, &tx, winner, json!({"duel_id": duel_id.to_string()})).await;
+}
+
 /// A player-sent record that `wallet` opened or joined a duel, so taking part in a
 /// duel is the player's own transaction (an AttemptStarted with mode `duel_create` /
 /// `duel_join`). No-op until signed records are live.
@@ -832,6 +843,8 @@ pub async fn submit_duel_score(
     if stored.map(|r| r.rows_affected()).unwrap_or(0) != 1 {
         return HttpResponse::Conflict().json(json!({"error": "You already submitted a score"}));
     }
+    // The player's own record that they finished their duel run.
+    record_duel_entry(&state, id, &wallet, "duel_finish").await;
 
     resolve_if_complete(&state, id).await
 }
@@ -888,7 +901,9 @@ async fn resolve_if_complete(state: &AppState, id: Uuid) -> HttpResponse {
     }
 
     let winner = if cs > os { duel.challenger_wallet.clone() } else { opponent.clone() };
+    let loser = if cs > os { opponent.clone() } else { duel.challenger_wallet.clone() };
     let take = winner_payout(duel.stake_g);
+    record_duel_result(state, id, &winner, &loser).await;
     let tx = settle_win(state, id, &winner, duel.stake_g).await;
 
     let _ = sqlx::query("UPDATE duels SET winner_wallet = $1, payout_tx = $2 WHERE id = $3")
@@ -1308,6 +1323,7 @@ pub async fn run_expiry_sweep_inner(state: &AppState) -> serde_json::Value {
                 .bind(d.id).bind(&winner).bind(d.challenger_score).bind(d.opponent_score)
                 .execute(&state.db).await;
                 if claimed.map(|r| r.rows_affected()).unwrap_or(0) != 1 { continue; }
+                if d.mode != "face_off" { record_duel_result(state, d.id, &winner, &loser).await; }
                 let tx = settle_win(state, d.id, &winner, d.stake_g).await;
                 let _ = sqlx::query("UPDATE duels SET payout_tx = $1 WHERE id = $2")
                     .bind(&tx).bind(d.id).execute(&state.db).await;
