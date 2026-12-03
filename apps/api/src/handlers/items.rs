@@ -122,6 +122,11 @@ pub(crate) async fn verify_player_sent(
         Ok(true) => {
             let recorded: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM g_ledger WHERE lower(tx_hash) = $1)")
                 .bind(&hash).fetch_one(&state.db).await.unwrap_or(false);
+            if !recorded {
+                // The buyer paid this tx's gas themselves: count it toward their refund.
+                let wallet = format!("{:?}", buyer);
+                crate::services::outbox::note_player_gas(&state.db, chain, &wallet, &hash).await;
+            }
             Ok(if recorded { None } else { Some(hash) })
         }
         Ok(false) => Err(HttpResponse::BadRequest().json(json!({"error": "That transaction is not this purchase"}))),

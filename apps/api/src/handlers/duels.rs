@@ -301,9 +301,45 @@ async fn payout(state: &AppState, wallet: &str, amount_g: u64, ref_key: &str, ca
 // on-chain reference, so a replayed request cannot pay twice.
 
 /// Pay the winner. Returns the settlement tx hash.
+///
+/// Player-sent path: the winnings become signed claims the winner's own wallet sends
+/// (services/outbox.rs), so collecting them is the winner's own transaction; the relay
+/// sends them if the winner doesn't within the grace period. The ledger entry and the
+/// duel's payout_tx are written when each claim lands, so this returns None then.
 async fn settle_win(state: &AppState, duel_id: Uuid, winner: &str, stake: i64) -> Option<String> {
     let take = winner_payout(stake);
-    payout(state, winner, take, &format!("duel:{duel_id}:{winner}"), "duel_payout").await
+    let ref_key = format!("duel:{duel_id}:{winner}");
+    if take > 0 {
+        if let (Some(chain), Ok(addr)) = (state.chain.as_ref(), winner.parse::<Address>()) {
+            if chain.signed_records_live() {
+                let mut issued = true;
+                for (chunk_g, chunk_ref) in payout_chunks(take, &ref_key) {
+                    let reference = ethers::utils::keccak256(chunk_ref.as_bytes());
+                    if chain.reward_ref_used(reference).await.unwrap_or(false) { continue; }
+                    match chain.sign_reward(false, addr, chunk_g, reference) {
+                        Some(tx) => {
+                            crate::services::outbox::issue(&state.db, &tx, winner,
+                                json!({"source": "duel_win", "duel_id": duel_id.to_string(), "amount": chunk_g})).await;
+                        }
+                        None => { issued = false; break; }
+                    }
+                }
+                if issued { return None; }
+            }
+        }
+    }
+    payout(state, winner, take, &ref_key, "duel_payout").await
+}
+
+/// A player-sent record that `wallet` opened or joined a duel, so taking part in a
+/// duel is the player's own transaction (an AttemptStarted with mode `duel_create` /
+/// `duel_join`). No-op until signed records are live.
+async fn record_duel_entry(state: &AppState, duel_id: Uuid, wallet: &str, mode: &str) {
+    let (Some(chain), Ok(addr)) = (state.chain.as_ref(), wallet.parse::<Address>()) else { return };
+    if !chain.signed_records_live() { return; }
+    let id = ethers::utils::keccak256(format!("{mode}:{duel_id}:{wallet}").as_bytes());
+    let tx = chain.sign_attempt(id, addr, mode);
+    crate::services::outbox::issue(&state.db, &tx, wallet, json!({"duel_id": duel_id.to_string()})).await;
 }
 
 /// Refund both sides of a drawn duel.
@@ -521,6 +557,7 @@ pub async fn create_duel(
         );
     }
 
+    record_duel_entry(&state, id, &wallet, "duel_create").await;
     let takes = winner_payout(body.stake_g);
     tracing::info!("duel {} ({}) opened by {} for {} G$", id, body.mode, wallet, body.stake_g);
     HttpResponse::Ok().json(json!({
@@ -620,6 +657,7 @@ pub async fn accept_duel(
         duel_link(&duel.mode, id),
     );
 
+    record_duel_entry(&state, id, &wallet, "duel_join").await;
     let takes = winner_payout(duel.stake_g);
     tracing::info!("duel {} ({}) accepted by {}", id, duel.mode, wallet);
     HttpResponse::Ok().json(json!({

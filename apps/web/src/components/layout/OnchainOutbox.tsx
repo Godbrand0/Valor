@@ -3,7 +3,6 @@
 import { useEffect, useRef } from 'react'
 import type { Address, Hex } from 'viem'
 import { useActiveWalletClient } from '@/hooks/useActiveWalletClient'
-import { useResolvedAuth } from '@/hooks/useResolvedAuth'
 import { authedFetch } from '@/lib/playerAuth'
 import { ensurePlayGas, sendPlayerTx } from '@/lib/playerTx'
 
@@ -14,16 +13,15 @@ const POLL_MS = 15_000
 /**
  * Sends the player's signed game records from their own wallet, in the background.
  *
- * - Magic (email/Google) wallets sign silently, so every record goes out from the
- *   player's wallet and they count as the transaction sender.
- * - External wallets (MetaMask, WalletConnect) would get a popup per record, so only
- *   the one-time character claim is sent from their wallet; everything else is
- *   handed to the relay straight away.
- * - Anything that fails is handed to the relay. If the tab closes, the server's
- *   worker sends it after a short grace period. Nothing is shown to the player.
+ * Every wallet sends its own records, so the player is always the transaction
+ * sender: Magic (email/Google) wallets sign silently; external wallets (MetaMask,
+ * WalletConnect) show a send prompt per record. The relay tops up gas and refunds
+ * what players spend, so it stays free.
+ *
+ * Anything rejected or failed is handed to the relay. If the tab closes, the
+ * server's worker sends it after the record's grace period. Nothing is lost.
  */
 export default function OnchainOutbox({ wallet }: { wallet: string }) {
-  const { source } = useResolvedAuth()
   const walletClient = useActiveWalletClient()
   const busy = useRef(false)
   const handled = useRef(new Set<string>())
@@ -34,7 +32,6 @@ export default function OnchainOutbox({ wallet }: { wallet: string }) {
     if (!walletClient) return
     let stopped = false
     const account = wallet as Address
-    const silent = source === 'magic'
 
     const post = (path: string, body?: unknown) =>
       authedFetch(`/players/${account}/onchain/${path}`, {
@@ -55,8 +52,6 @@ export default function OnchainOutbox({ wallet }: { wallet: string }) {
         for (const item of body.items) {
           if (stopped || handled.current.has(item.id)) continue
           handled.current.add(item.id)
-          const playerSends = silent || item.kind === 'character'
-          if (!playerSends) { await post(`${item.id}/relay`); continue }
           try {
             if (gasReady === null) gasReady = await ensurePlayGas(account, walletClient)
             if (!gasReady) { await post(`${item.id}/relay`); continue }
@@ -79,7 +74,7 @@ export default function OnchainOutbox({ wallet }: { wallet: string }) {
     const onFocus = () => void tick()
     window.addEventListener('focus', onFocus)
     return () => { stopped = true; clearInterval(timer); window.removeEventListener('focus', onFocus) }
-  }, [wallet, source, walletClient])
+  }, [wallet, walletClient])
 
   return null
 }

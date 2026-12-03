@@ -1237,6 +1237,13 @@ impl ChainWriter {
         }
     }
 
+    /// What a mined transaction cost its sender: gas used x effective gas price.
+    pub async fn tx_fee(&self, hash: H256) -> Result<Option<U256>, String> {
+        use ethers::providers::Middleware;
+        let r = self.client.get_transaction_receipt(hash).await.map_err(|e| format!("receipt read failed: {}", e))?;
+        Ok(r.and_then(|r| Some(r.gas_used? * r.effective_gas_price?)))
+    }
+
     /// Receipt status of a transaction: Some(true) mined OK, Some(false) reverted, None not mined.
     pub async fn tx_succeeded(&self, hash: H256) -> Result<Option<bool>, String> {
         use ethers::providers::Middleware;

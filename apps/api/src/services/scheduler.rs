@@ -67,6 +67,17 @@ pub fn spawn(state: AppState) {
         })
     });
 
+    // Refund players the CELO their own records cost them (keeps play gasless for
+    // players who hold their own CELO). Small and batched, so every 30 minutes.
+    spawn_interval("gas-refund", state.clone(), std::time::Duration::from_secs(30 * 60), |state| {
+        Box::pin(async move {
+            if let Some(chain) = state.chain.as_ref() {
+                let n = crate::services::outbox::refund_gas(&state.db, chain).await;
+                if n > 0 { tracing::info!("gas refund sweep: refunded {} wallet(s)", n); }
+            }
+        })
+    });
+
     spawn_interval("daily-notify", state, std::time::Duration::from_secs(24 * 60 * 60), |state| {
         Box::pin(async move {
             let result = crate::handlers::push::run_daily_sweep_inner(&state).await;

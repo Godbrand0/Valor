@@ -32,11 +32,19 @@ const MAX_ATTEMPTS: i32 = 10;
 
 fn hex32(b: [u8; 32]) -> String { format!("0x{}", hex::encode(b)) }
 
+/// How long a winner gets to claim a prize themselves before the relay sends it.
+pub const PRIZE_GRACE_SECS: i64 = 24 * 60 * 60;
+
 /// Store a signed record for `wallet` to send. Re-issuing the same record is a no-op.
 pub async fn issue(db: &sqlx::PgPool, tx: &SignedTx, wallet: &str, meta: Value) -> bool {
+    issue_after(db, tx, wallet, meta, GRACE_SECS).await
+}
+
+/// Like `issue`, with its own grace period before the relay may send it.
+pub async fn issue_after(db: &sqlx::PgPool, tx: &SignedTx, wallet: &str, meta: Value, grace_secs: i64) -> bool {
     let res = sqlx::query(
-        "INSERT INTO onchain_outbox (kind, record_id, wallet, to_addr, data, meta)
-         VALUES ($1, $2, $3, $4, $5, $6)
+        "INSERT INTO onchain_outbox (kind, record_id, wallet, to_addr, data, meta, relay_after)
+         VALUES ($1, $2, $3, $4, $5, $6, now() + make_interval(secs => $7))
          ON CONFLICT (kind, record_id) DO NOTHING",
     )
     .bind(tx.kind.as_str())
@@ -45,6 +53,7 @@ pub async fn issue(db: &sqlx::PgPool, tx: &SignedTx, wallet: &str, meta: Value) 
     .bind(format!("{:?}", tx.to))
     .bind(format!("0x{}", hex::encode(&tx.data)))
     .bind(meta)
+    .bind(grace_secs as f64)
     .execute(db)
     .await;
     match res {
@@ -208,13 +217,65 @@ async fn settle(db: &sqlx::PgPool, chain: &ChainWriter, row: Row, relay_now: boo
 }
 
 async fn finalize(db: &sqlx::PgPool, chain: &ChainWriter, row: &Row, kind: SignedKind, status: &str, sent_by: Option<&str>, tx: Option<String>) {
-    let _ = sqlx::query(
+    // Only the call that actually moves the row to a final state runs the landing
+    // hook, so a worker pass and a /sent check racing on one record can't credit twice.
+    let moved = sqlx::query(
         "UPDATE onchain_outbox SET status = $2, sent_by = COALESCE($3, sent_by), tx_hash = COALESCE($4, tx_hash), landed_at = now()
-         WHERE id = $1",
+         WHERE id = $1 AND status NOT IN ('landed','relayed','failed')",
     )
     .bind(row.id).bind(status).bind(sent_by).bind(&tx)
-    .execute(db).await;
+    .execute(db).await
+    .map(|r| r.rows_affected() == 1)
+    .unwrap_or(false);
+    if !moved { return; }
+    if sent_by == Some("player") {
+        if let Some(h) = tx.as_deref() { note_player_gas(db, chain, &row.wallet, h).await; }
+    }
     on_landed(db, chain, row, kind, tx).await;
+}
+
+/// Add what a player-sent transaction cost the player to their refund balance.
+pub async fn note_player_gas(db: &sqlx::PgPool, chain: &ChainWriter, wallet: &str, tx_hash: &str) {
+    let Ok(h) = H256::from_str(tx_hash) else { return };
+    let Ok(Some(fee)) = chain.tx_fee(h).await else { return };
+    let fee = rust_decimal::Decimal::from(fee.as_u128());
+    let _ = sqlx::query(
+        "INSERT INTO gas_topups (wallet_address, last_topup_at, total_wei, topup_count, play_spent_wei)
+         VALUES ($1, 'epoch', 0, 0, $2)
+         ON CONFLICT (wallet_address) DO UPDATE SET play_spent_wei = gas_topups.play_spent_wei + $2",
+    )
+    .bind(wallet).bind(fee).execute(db).await;
+}
+
+/// Refund players the CELO their own records cost them, net of the gas top-ups we
+/// already sent, once it adds up to REFUND_MIN_WEI. Keeps Valor gasless for players
+/// who hold their own CELO. Returns how many wallets were refunded.
+pub async fn refund_gas(db: &sqlx::PgPool, chain: &ChainWriter) -> usize {
+    const REFUND_MIN_WEI: u128 = 50_000_000_000_000_000; // 0.05 CELO
+    let owed: Vec<(String, rust_decimal::Decimal)> = sqlx::query_as(
+        "SELECT wallet_address, play_spent_wei - play_total_wei - play_refunded_wei AS owed
+         FROM gas_topups
+         WHERE play_spent_wei - play_total_wei - play_refunded_wei >= $1
+         ORDER BY owed DESC LIMIT 20",
+    )
+    .bind(rust_decimal::Decimal::from(REFUND_MIN_WEI))
+    .fetch_all(db).await.unwrap_or_default();
+    let mut n = 0;
+    for (wallet, amount) in owed {
+        let (Ok(addr), Some(wei)) = (wallet.parse::<Address>(), amount.trunc().to_string().parse::<u128>().ok()) else { continue };
+        // Reserve first, so a crash mid-send can't refund twice.
+        let _ = sqlx::query("UPDATE gas_topups SET play_refunded_wei = play_refunded_wei + $2 WHERE wallet_address = $1")
+            .bind(&wallet).bind(amount).execute(db).await;
+        match chain.send_celo(addr, ethers::types::U256::from(wei)).await {
+            Ok(h) => { n += 1; tracing::info!("gas refund: {} wei CELO to {} (tx {:?})", wei, wallet, h); }
+            Err(e) => {
+                let _ = sqlx::query("UPDATE gas_topups SET play_refunded_wei = play_refunded_wei - $2 WHERE wallet_address = $1")
+                    .bind(&wallet).bind(amount).execute(db).await;
+                tracing::warn!("gas refund to {} failed: {}", wallet, e);
+            }
+        }
+    }
+    n
 }
 
 /// The bookkeeping the old relay-only path did once its tx confirmed.
@@ -266,6 +327,32 @@ async fn on_landed(db: &sqlx::PgPool, chain: &ChainWriter, row: &Row, kind: Sign
                         crate::handlers::endless::settle_endless_reward(db, chain, wallet, sid, wave, addr, amount, tx).await;
                     }
                 }
+                Some("duel_win") => {
+                    // One chunk of a duel winner's payout: ledger it, and note the tx on the duel.
+                    crate::handlers::ledger::insert_ledger_entry(
+                        db, wallet, "duel_payout", rust_decimal::Decimal::from(amount), tx.as_deref(), None,
+                        crate::services::chain_id::ChainId::Celo,
+                    ).await;
+                    if let (Some(did), Some(h)) = (s("duel_id").and_then(|b| Uuid::parse_str(&b).ok()), tx.as_deref()) {
+                        let _ = sqlx::query("UPDATE duels SET payout_tx = $1 WHERE id = $2 AND payout_tx IS NULL")
+                            .bind(h).bind(did).execute(db).await;
+                    }
+                }
+                Some("season") => {
+                    // A prize chunk landed; the settle marks the prize paid once every chunk has.
+                    if let Some(sid) = s("season_id").and_then(|b| Uuid::parse_str(&b).ok()) {
+                        let total = n("total").unwrap_or(0).max(0) as u64;
+                        crate::handlers::seasons::settle_season_payout(db, chain, sid, wallet, total, tx).await;
+                        crate::handlers::seasons::mark_season_paid_if_done(db, sid).await;
+                    }
+                }
+                Some("referral_campaign") => {
+                    if let Some(cid) = s("campaign_id").and_then(|b| Uuid::parse_str(&b).ok()) {
+                        let total = n("total").unwrap_or(0).max(0) as u64;
+                        crate::handlers::campaigns::settle_referral_campaign_payout(db, chain, cid, wallet, total, tx).await;
+                        crate::handlers::campaigns::mark_campaign_paid_if_done(db, cid).await;
+                    }
+                }
                 other => tracing::warn!("outbox: reward {} landed with unknown source {:?}", row.id, other),
             }
         }
@@ -276,12 +363,11 @@ async fn on_landed(db: &sqlx::PgPool, chain: &ChainWriter, row: &Row, kind: Sign
 pub async fn sweep(db: &sqlx::PgPool, chain: &ChainWriter) -> (usize, usize) {
     let rows: Vec<Row> = sqlx::query_as::<_, Row>(&format!(
         "SELECT {} FROM onchain_outbox
-         WHERE (status IN ('issued','player_sent') AND created_at < now() - make_interval(secs => $1))
+         WHERE (status IN ('issued','player_sent') AND relay_after < now())
             OR (status = 'relaying' AND sent_at < now() - interval '5 minutes')
          ORDER BY created_at ASC LIMIT 25",
         ROW_COLS
     ))
-    .bind(GRACE_SECS as f64)
     .fetch_all(db).await.unwrap_or_default();
     let looked = rows.len();
     let mut moved = 0;
@@ -372,7 +458,7 @@ mod e2e {
 
         let (looked, _) = sweep(&db, &chain).await;
         assert_eq!(looked, 0, "nothing is relayed inside the grace period");
-        sqlx::query("UPDATE onchain_outbox SET created_at = now() - interval '10 minutes' WHERE record_id = $1")
+        sqlx::query("UPDATE onchain_outbox SET relay_after = now() - interval '1 second' WHERE record_id = $1")
             .bind(hex32(reference)).execute(&db).await.unwrap();
         let (looked, moved) = sweep(&db, &chain).await;
         assert_eq!((looked, moved), (1, 1));
@@ -390,6 +476,85 @@ mod e2e {
         // A second landing check is a no-op (no double credit).
         assert_eq!(settle_id(&db, &chain, sqlx::query_scalar("SELECT id FROM onchain_outbox WHERE record_id = $1")
             .bind(hex32(reference)).fetch_one(&db).await.unwrap(), false).await, "final");
+    }
+
+    /// A 15,000 G$ season prize goes out as two signed claims with a day's grace.
+    /// The winner sends one; the relay sends the other once its grace ends; the prize
+    /// is credited exactly once, when the last chunk lands. Then the gas refund.
+    #[tokio::test]
+    #[allow(non_snake_case)]
+    async fn prize_claims_and_gas_refund() {
+        if std::env::var("OUTBOX_E2E").ok().as_deref() != Some("1") { return; }
+        let db = sqlx::PgPool::connect(&std::env::var("TEST_DATABASE_URL").unwrap()).await.unwrap();
+        let chain = ChainWriter::from_env().expect("chain env");
+        assert!(chain.refresh_signed_records_live().await);
+        sqlx::query("UPDATE onchain_outbox SET status = 'failed' WHERE status IN ('issued','player_sent','relaying')")
+            .execute(&db).await.unwrap();
+        let wallet = player_wallet();
+        let addr = wallet.address();
+        let player_str = format!("{:?}", addr);
+        let PLAYER: &str = player_str.as_str();
+        sqlx::query("INSERT INTO players (wallet_address, character_name, play_style) VALUES ($1, 'E2E', 'Fighter') ON CONFLICT DO NOTHING")
+            .bind(PLAYER).execute(&db).await.unwrap();
+        let season: Uuid = sqlx::query_scalar("INSERT INTO seasons (name, starts_at, seed) VALUES ('E2E', now() - interval '2 days', 1) RETURNING id")
+            .fetch_one(&db).await.unwrap();
+        sqlx::query("INSERT INTO season_payouts (season_id, wallet_address, rank, waves, amount_g) VALUES ($1, $2, 1, 10, 15000)")
+            .bind(season).bind(PLAYER).execute(&db).await.unwrap();
+        let before = chain.g_balance(addr).await.unwrap();
+
+        // The payout run: two claims issued, nothing paid yet, nothing relayed early.
+        assert!(!crate::handlers::seasons::settle_season_payout(&db, &chain, season, PLAYER, 15000, None).await);
+        assert!(!crate::handlers::seasons::settle_season_payout(&db, &chain, season, PLAYER, 15000, None).await, "a re-run issues nothing new");
+        let items: Vec<(Uuid, String, String, bool)> = sqlx::query_as(
+            "SELECT id, to_addr, data, relay_after > now() + interval '23 hours' FROM onchain_outbox
+             WHERE meta->>'season_id' = $1 ORDER BY (meta->>'chunk')::int")
+            .bind(season.to_string()).fetch_all(&db).await.unwrap();
+        assert_eq!(items.len(), 2);
+        assert!(items.iter().all(|i| i.3), "prize claims wait a day before the relay sends them");
+        assert_eq!(sweep(&db, &chain).await.0, 0);
+
+        // The winner claims chunk 0 from their own wallet.
+        let provider = Provider::<Http>::try_from(std::env::var("CELO_RPC_URL").unwrap()).unwrap();
+        let client = SignerMiddleware::new(provider, wallet);
+        let req = TransactionRequest::new().to(Address::from_str(&items[0].1).unwrap()).data(Bytes::from_str(&items[0].2).unwrap());
+        let rc = client.send_transaction(req, None).await.unwrap().await.unwrap().unwrap();
+        let h0 = format!("{:?}", rc.transaction_hash);
+        assert!(mark_player_sent(&db, items[0].0, PLAYER, &h0).await);
+        assert_eq!(settle_id(&db, &chain, items[0].0, false).await, "landed");
+        assert_eq!(settle_id(&db, &chain, items[0].0, false).await, "final");
+        let st: String = sqlx::query_scalar("SELECT status FROM season_payouts WHERE season_id = $1").bind(season).fetch_one(&db).await.unwrap();
+        assert_ne!(st, "paid", "not paid while a chunk is still waiting");
+
+        // Chunk 1's grace ends; the relay sends it and the prize is paid, once.
+        sqlx::query("UPDATE onchain_outbox SET relay_after = now() - interval '1 second' WHERE id = $1").bind(items[1].0).execute(&db).await.unwrap();
+        assert_eq!(sweep(&db, &chain).await, (1, 1));
+        let (st, tx): (String, Option<String>) = sqlx::query_as("SELECT status, tx_hash FROM season_payouts WHERE season_id = $1")
+            .bind(season).fetch_one(&db).await.unwrap();
+        assert_eq!(st, "paid");
+        assert!(tx.is_some());
+        let ledger: i64 = sqlx::query_scalar("SELECT count(*) FROM g_ledger WHERE wallet_address = $1 AND category = 'season_reward' AND amount = 15000")
+            .bind(PLAYER).fetch_one(&db).await.unwrap();
+        assert_eq!(ledger, 1, "credited exactly once");
+        let paid_status: String = sqlx::query_scalar("SELECT payout_status FROM seasons WHERE id = $1").bind(season).fetch_one(&db).await.unwrap();
+        assert_eq!(paid_status, "paid");
+        assert_eq!(chain.g_balance(addr).await.unwrap() - before, ethers::types::U256::from(15000u64) * ethers::types::U256::exp10(18));
+        assert!(crate::handlers::seasons::settle_season_payout(&db, &chain, season, PLAYER, 15000, None).await, "re-run after paid is a no-op success");
+
+        // Gas: the player's own claim was counted; refund once it passes the minimum.
+        let spent: rust_decimal::Decimal = sqlx::query_scalar("SELECT play_spent_wei FROM gas_topups WHERE wallet_address = $1")
+            .bind(PLAYER).fetch_one(&db).await.unwrap();
+        assert!(spent > rust_decimal::Decimal::ZERO, "player-paid gas is recorded");
+        sqlx::query("UPDATE gas_topups SET play_spent_wei = play_spent_wei + 60000000000000000 WHERE wallet_address = $1")
+            .bind(PLAYER).execute(&db).await.unwrap();
+        let celo_before = chain.celo_balance(addr).await.unwrap();
+        assert!(refund_gas(&db, &chain).await >= 1);
+        let celo_after = chain.celo_balance(addr).await.unwrap();
+        assert!(celo_after > celo_before, "refund sent");
+        let owed: rust_decimal::Decimal = sqlx::query_scalar(
+            "SELECT play_spent_wei - play_total_wei - play_refunded_wei FROM gas_topups WHERE wallet_address = $1")
+            .bind(PLAYER).fetch_one(&db).await.unwrap();
+        assert_eq!(owed, rust_decimal::Decimal::ZERO, "nothing left owed");
+        assert_eq!(refund_gas(&db, &chain).await, 0, "no second refund");
     }
 
     fn rand_level() -> u32 {
