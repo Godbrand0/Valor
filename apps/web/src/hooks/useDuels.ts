@@ -70,6 +70,8 @@ export interface DuelsList {
   max_stake_g: number
   /** House cut in basis points (50 = 0.5%). */
   house_cut_bps: number
+  /** Share of a staked duel kept when its challenger closes it before anyone accepts. */
+  cancel_fee_bps?: number
   /** The API accepts free (stake 0) duels. Absent on an older API — the UI then
    *  hides "Free", the same contract check `stake_tiers` already is. */
   free_allowed?: boolean

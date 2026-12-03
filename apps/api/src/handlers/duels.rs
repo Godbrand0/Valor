@@ -400,6 +400,20 @@ async fn settle_draw(
     vec![a, b]
 }
 
+/// Share of a staked duel Valor keeps when its challenger closes it themselves
+/// before anyone accepts (basis points). An expired, refused or lost-race duel is
+/// still refunded in full: only a player's own choice to back out costs them.
+fn cancel_fee_bps() -> u64 {
+    std::env::var("DUEL_CANCEL_FEE_BPS").ok().and_then(|v| v.parse().ok()).unwrap_or(5000).min(10_000)
+}
+
+/// What a challenger gets back for closing their own open duel: the stake minus
+/// the cancel fee. The kept part simply stays in the reward pool.
+fn cancel_refund(stake_g: i64) -> u64 {
+    let stake = stake_g.max(0) as u64;
+    stake - stake * cancel_fee_bps() / 10_000
+}
+
 /// Refund a cancelled duel's stake to the challenger.
 async fn settle_cancel(state: &AppState, duel_id: Uuid, challenger: &str, stake: i64) -> Option<String> {
     payout(state, challenger, stake as u64, &format!("duel:{duel_id}:cancel"), "duel_refund").await
@@ -973,10 +987,15 @@ pub async fn cancel_duel(
         return HttpResponse::Conflict().json(json!({"error": "That duel can no longer be cancelled"}));
     }
 
-    let tx = settle_cancel(&state, id, &wallet, duel.stake_g).await;
-    tracing::info!("duel {} cancelled by {} — stake refunded", id, wallet);
+    // The challenger chose to back out, so Valor keeps the cancel fee; the rest is refunded.
+    let refund_g = cancel_refund(duel.stake_g);
+    let fee_g = (duel.stake_g.max(0) as u64) - refund_g;
+    let tx = if refund_g > 0 {
+        payout(&state, &wallet, refund_g, &format!("duel:{id}:cancel"), "duel_refund").await
+    } else { None };
+    tracing::info!("duel {} cancelled by {} — refunded {} G$, kept {} G$ cancel fee", id, wallet, refund_g, fee_g);
     HttpResponse::Ok().json(json!({
-        "id": id, "cancelled": true, "refund_tx": tx,
+        "id": id, "cancelled": true, "refund_tx": tx, "refund_g": refund_g, "cancel_fee_g": fee_g,
     }))
 }
 
@@ -1129,6 +1148,8 @@ pub async fn list_duels(state: web::Data<AppState>, q: web::Query<ListQuery>) ->
         "free_allowed": true,
         "max_stake_g": tiers.last().copied().unwrap_or(MAX_STAKE_G),
         "house_cut_bps": HOUSE_CUT_BPS,
+        // Share of a staked duel kept when its challenger closes it before anyone accepts.
+        "cancel_fee_bps": cancel_fee_bps(),
     }))
 }
 
@@ -1382,6 +1403,15 @@ pub async fn run_expiry_sweep_inner(state: &AppState) -> serde_json::Value {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn closing_your_own_duel_refunds_half() {
+        assert_eq!(cancel_refund(100), 50);
+        assert_eq!(cancel_refund(1_000), 500);
+        assert_eq!(cancel_refund(101), 51); // the fee rounds down, in the player's favour
+        assert_eq!(cancel_refund(0), 0);
+    }
+
     use super::*;
 
     #[test]

@@ -61,6 +61,23 @@ function Row({ label, value, gold, strong }: {
  * The seed comes from the server on create/accept and is never chosen here — if a
  * challenger could pick it they would pick one they had already practised.
  */
+/** Closing your own staked duel before anyone accepts costs the cancel fee (the API
+ *  reports the rate). Says the exact split and asks first; free duels just close. */
+function confirmCancel(stakeG: number, feeBps: number | undefined, currency: string): boolean {
+  if (stakeG <= 0) return true
+  const fee = Math.floor((stakeG * (feeBps ?? 5000)) / 10_000)
+  const back = stakeG - fee
+  return window.confirm(
+    `Close this duel? You get ${back.toLocaleString()} ${currency} back. ` +
+    `Valor keeps ${fee.toLocaleString()} ${currency} (${((feeBps ?? 5000) / 100).toFixed(0)}%) because you're backing out of your own duel.`,
+  )
+}
+
+function cancelLabel(stakeG: number, feeBps: number | undefined, currency: string): string {
+  const back = stakeG - Math.floor((stakeG * (feeBps ?? 5000)) / 10_000)
+  return `Close duel · get ${back.toLocaleString()} ${currency} back`
+}
+
 export default function DuelsPage() {
   const { status, address } = useResolvedAuth()
   const router = useRouter()
@@ -443,11 +460,14 @@ export default function DuelsPage() {
                 rather than faint text — it is the only way out of an open duel,
                 and it moves money back to the player. */}
             <button
-              onClick={() => { setError(null); void cancelDuel(myOpen.id).catch((e) => setError(e.message)) }}
+              onClick={() => {
+                if (!confirmCancel(myOpen.stake_g, duels?.cancel_fee_bps, currency)) return
+                setError(null); void cancelDuel(myOpen.id).catch((e) => setError(e.message))
+              }}
               disabled={pending}
               className="mt-1 w-full min-h-12 rounded-xl border border-valor-border bg-valor-surface-2 text-slate-200 font-bold text-sm hover:border-red-500/60 hover:text-red-300 transition-colors disabled:opacity-40"
             >
-              {pending ? 'Closing…' : isFree(myOpen.stake_g) ? 'Close duel' : 'Close duel & refund my stake'}
+              {pending ? 'Closing…' : isFree(myOpen.stake_g) ? 'Close duel' : cancelLabel(myOpen.stake_g, duels?.cancel_fee_bps, currency)}
             </button>
           </div>
         )}
@@ -521,6 +541,15 @@ export default function DuelsPage() {
                       <p className="text-slate-500 text-[11px]">{d.challenger_score} — {d.opponent_score}</p>
                     )}
                   </div>
+                  {/* An accepted Face-Off you left before the arena: get back into it. */}
+                  {d.status === 'accepted' && d.mode === 'face_off' && (
+                    <button
+                      onClick={() => router.push(`/faceoff?duel=${d.id}`)}
+                      className="shrink-0 px-2.5 py-1 rounded-md text-[10px] font-bold uppercase tracking-wider text-black bg-valor-gold hover:bg-valor-gold-light transition-colors"
+                    >
+                      Join
+                    </button>
+                  )}
                   <span className={`shrink-0 text-[11px] font-bold uppercase tracking-wider ${
                     won ? 'text-valor-gold' : drew ? 'text-slate-400' : d.status === 'resolved' ? 'text-slate-500' : 'text-slate-400'
                   }`}>
