@@ -14,8 +14,9 @@ import { authedFetch } from './playerAuth'
 
 const CELO_RPC_URL = process.env.NEXT_PUBLIC_CELO_RPC_URL ?? 'https://forno.celo.org'
 
-/** Enough for several records (~0.0066 CELO each); the server tops up to 0.1. */
-const MIN_PLAY_GAS_WEI = 20_000_000_000_000_000n // 0.02 CELO
+/** Enough for a few records (~0.013 CELO each at a 200 gwei base fee); the server
+ *  tops up to 0.3 CELO below this. */
+const MIN_PLAY_GAS_WEI = 50_000_000_000_000_000n // 0.05 CELO
 
 function publicClient() {
   return createPublicClient({ chain: activeChain(), transport: http(CELO_RPC_URL) })
@@ -59,7 +60,7 @@ export async function sendPlayerTx(walletClient: WalletClient, account: Address,
   return hash
 }
 
-/** Purchases and gifts sent from the player's own wallet (Magic only). Switched on
+/** Purchases and gifts sent from the player's own wallet (any wallet). Switched on
  *  with NEXT_PUBLIC_PLAYER_SENT_PURCHASES=1; needs no contract upgrade. */
 export const PLAYER_SENT_PURCHASES = process.env.NEXT_PUBLIC_PLAYER_SENT_PURCHASES === '1'
 

@@ -10,7 +10,6 @@ import { useActiveWalletClient } from '@/hooks/useActiveWalletClient'
 import { chainSpendConfig } from '@/editions/chain'
 import { edition } from '@/editions'
 import { authedFetch } from '@/lib/playerAuth'
-import { useResolvedAuth } from '@/hooks/useResolvedAuth'
 import { PLAYER_SENT_PURCHASES, giftCalldata, trySendFromPlayer } from '@/lib/playerTx'
 
 const API = process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:8080'
@@ -41,7 +40,6 @@ export function useGiftItem(walletAddress: string | undefined) {
   const config = useConfig()
   const walletClient = useActiveWalletClient()
   const queryClient = useQueryClient()
-  const { source } = useResolvedAuth()
   const [pending, setPending] = useState(false)
 
   const gift = async (item: Item, to: GiftRecipient, message: string): Promise<void> => {
@@ -102,9 +100,10 @@ export function useGiftItem(walletAddress: string | undefined) {
           message: { payer: owner, recipient: to.wallet as `0x${string}`, itemId: BigInt(item.on_chain_id), nonce: giftNonce, deadline },
         })
         const { v, r, s } = parseSignature(permitSig)
-        // A Magic wallet sends the gift itself (silent, relay-funded gas), so the
-        // sender is the transaction sender; on any failure the relay sends it.
-        const sentHash = PLAYER_SENT_PURCHASES && source === 'magic'
+        // The sender's wallet sends the gift itself (relay-funded gas), so they are
+        // the transaction sender. Magic signs silently; an external wallet shows one
+        // send prompt. If that is rejected or fails, the relay sends it, as before.
+        const sentHash = PLAYER_SENT_PURCHASES
           ? await trySendFromPlayer(walletClient, owner, spend.marketplace,
               giftCalldata(owner, to.wallet as `0x${string}`, BigInt(item.on_chain_id), deadline, Number(v), r, s, giftSig))
           : undefined

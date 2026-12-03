@@ -129,9 +129,11 @@ pub async fn gas_topup(
 // transaction sender; the relay pays for it by keeping their wallet topped up.
 // Only funded while the wallet actually has records waiting to send, only up to a
 // small balance, and capped per day, so it can't be farmed for CELO.
-const PLAY_MIN_WEI: u128 = 20_000_000_000_000_000;       // top up below 0.02 CELO
-const PLAY_TARGET_WEI: u128 = 100_000_000_000_000_000;   // ...back up to 0.1 CELO
-const PLAY_DAY_CAP_WEI: u128 = 500_000_000_000_000_000;  // at most 0.5 CELO per wallet per day
+// A record costs ~0.013 CELO at Celo's 200 gwei base fee, so 0.3 CELO is ~23 records
+// and the day cap ~150: a long Endless session, not a farm.
+const PLAY_MIN_WEI: u128 = 50_000_000_000_000_000;         // top up below 0.05 CELO
+const PLAY_TARGET_WEI: u128 = 300_000_000_000_000_000;     // ...back up to 0.3 CELO
+const PLAY_DAY_CAP_WEI: u128 = 2_000_000_000_000_000_000;  // at most 2 CELO per wallet per day
 
 /// `for_purchase`: gas for a purchase or gift the player sends themselves. There are no
 /// records waiting then, so the gate is holding G$ instead (a buyer needs G$ anyway).

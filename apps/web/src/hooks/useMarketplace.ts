@@ -7,7 +7,6 @@ import type { Item, InventoryItem } from '@/types'
 import { usePlayerStore } from '@/stores/usePlayerStore'
 import { useAchievements } from '@/hooks/useAchievements'
 import { useActiveWalletClient } from '@/hooks/useActiveWalletClient'
-import { useResolvedAuth } from '@/hooks/useResolvedAuth'
 import { PLAYER_SENT_PURCHASES, purchaseCalldata, trySendFromPlayer } from '@/lib/playerTx'
 import { chainSpendConfig } from '@/editions/chain'
 import { edition } from '@/editions'
@@ -62,7 +61,6 @@ export function usePurchaseItem(walletAddress: string | undefined) {
 
   const config = useConfig()
   const walletClient = useActiveWalletClient()
-  const { source } = useResolvedAuth()
 
   const purchase = async (item: Item): Promise<string> => {
     if (!walletAddress) throw new Error('Not signed in')
@@ -129,10 +127,11 @@ export function usePurchaseItem(walletAddress: string | undefined) {
       // Split the 65-byte signature into v, r, s
       const { v, r, s } = parseSignature(rawSig)
 
-      // A Magic wallet sends purchaseWithPermit itself (it signs silently and the
-      // relay covers its gas), so the player is the transaction sender. If that
-      // fails for any reason the permit is still unused and the relay sends it.
-      const sentHash = PLAYER_SENT_PURCHASES && source === 'magic' && item.on_chain_id !== null
+      // The player's wallet sends purchaseWithPermit itself (the relay covers its
+      // gas), so the player is the transaction sender. Magic signs silently; an
+      // external wallet shows one send prompt. If that is rejected or fails, the
+      // permit is still unused and the relay sends it, as before.
+      const sentHash = PLAYER_SENT_PURCHASES && item.on_chain_id !== null
         ? await trySendFromPlayer(walletClient, walletAddress as `0x${string}`, MARKETPLACE_CONTRACT,
             purchaseCalldata(walletAddress as `0x${string}`, BigInt(item.on_chain_id), deadline, Number(v), r, s))
         : undefined
