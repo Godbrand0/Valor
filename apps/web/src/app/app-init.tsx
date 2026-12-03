@@ -9,6 +9,8 @@ import { useResolvedAuth } from '@/hooks/useResolvedAuth'
 import { useActiveWalletClient } from '@/hooks/useActiveWalletClient'
 import { useEnsureActiveChain } from '@/hooks/useEnsureActiveChain'
 import { ensurePlayerSession } from '@/lib/playerAuth'
+import { usePlayerStore } from '@/stores/usePlayerStore'
+import OnchainOutbox from '@/components/layout/OnchainOutbox'
 
 // NOTE: the heavy first-person scene chunk is NOT warmed here. Doing it for every
 // visitor cost mobile data + a parse hitch for people who never fight. It's now
@@ -34,6 +36,7 @@ export default function AppInit() {
   useValorAuth()
   const { address } = useResolvedAuth()
   const walletClient = useActiveWalletClient()
+  const player = usePlayerStore((s) => s.player)
   usePlayerSync(address)
   useRealtimePlayer(address)
   useDecayMonitor()
@@ -48,5 +51,8 @@ export default function AppInit() {
     ensurePlayerSession(address, walletClient)
   }, [address, walletClient])
 
-  return null
+  // Sends the player's game records from their own wallet. Mounted here, at the
+  // root, so it keeps running inside the game screens (/endless, /seasonal, /fight),
+  // which sit outside the main layout: that is exactly where the records are made.
+  return player && address ? <OnchainOutbox wallet={address} /> : null
 }
