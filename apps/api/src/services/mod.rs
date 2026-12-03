@@ -6,6 +6,7 @@ pub mod fraud_blocklist;
 pub mod rewards;
 pub mod chain;
 pub mod chain_id;
+pub mod outbox;
 pub mod event_listener;
 pub mod rate_limiter;
 pub mod game_server;

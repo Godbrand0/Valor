@@ -48,6 +48,25 @@ pub fn spawn(state: AppState) {
         })
     });
 
+    // Player-sent signed records (services/outbox.rs). The live check runs at boot and
+    // every 5 minutes, so the switch flips on by itself once the Safe upgrade lands.
+    if let Some(chain) = state.chain.clone() {
+        tokio::spawn(async move {
+            loop {
+                chain.refresh_signed_records_live().await;
+                tokio::time::sleep(std::time::Duration::from_secs(5 * 60)).await;
+            }
+        });
+    }
+    spawn_interval("onchain-outbox", state.clone(), std::time::Duration::from_secs(30), |state| {
+        Box::pin(async move {
+            if let Some(chain) = state.chain.as_ref() {
+                let (looked, moved) = crate::services::outbox::sweep(&state.db, chain).await;
+                if looked > 0 { tracing::info!("outbox sweep: {} past grace, {} settled", looked, moved); }
+            }
+        })
+    });
+
     spawn_interval("daily-notify", state, std::time::Duration::from_secs(24 * 60 * 60), |state| {
         Box::pin(async move {
             let result = crate::handlers::push::run_daily_sweep_inner(&state).await;

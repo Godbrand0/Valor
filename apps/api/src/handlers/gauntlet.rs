@@ -13,7 +13,7 @@ use crate::utils::{is_valid_wallet, normalize_wallet};
 /// Records the tx hash of a Gauntlet run's on-chain AttemptStarted write.
 /// Mirrors `battles::record_battle_chain_tx` but keyed by the run's own id
 /// rather than a battle id — a run has no `battles` row until it's submitted.
-async fn record_attempt_chain_tx(db: &sqlx::PgPool, run_id: Uuid, tx_hash: &str) {
+pub(crate) async fn record_attempt_chain_tx(db: &sqlx::PgPool, run_id: Uuid, tx_hash: &str) {
     if let Err(e) = sqlx::query("UPDATE survival_runs SET start_chain_tx = $1 WHERE id = $2")
         .bind(tx_hash)
         .bind(run_id)
@@ -144,11 +144,18 @@ pub async fn start_run(state: web::Data<AppState>, req: HttpRequest, body: web::
             if let Some(chain) = state.chain.as_ref().cloned() {
                 if let Ok(addr) = wallet.parse::<Address>() {
                     let db = state.db.clone();
+                    if chain.signed_records_live() {
+                        // Player-sent: the player's own wallet sends the signed record.
+                        let tx = chain.sign_attempt(uuid_to_bytes32(run_id), addr, "gauntlet");
+                        crate::services::outbox::issue(&db, &tx, &wallet,
+                            json!({"gauntlet_run_id": run_id.to_string()})).await;
+                    } else {
                     tokio::spawn(async move {
                         if let Some(hash) = chain.record_attempt(uuid_to_bytes32(run_id), addr, "gauntlet").await {
                             record_attempt_chain_tx(&db, run_id, &format!("{:?}", hash)).await;
                         }
                     });
+                    }
                 }
             }
             HttpResponse::Ok().json(json!({

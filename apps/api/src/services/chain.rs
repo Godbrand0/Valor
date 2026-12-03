@@ -15,6 +15,12 @@ abigen!(
         function recordRankUp(address player, string newRank) external
         function recordVerification(address wallet) external
         function recordAttempt(bytes32 attemptId, address player, string mode) external
+        function claimCharacterSigned(bytes32 id, address player, string characterClass, string characterName, uint256 deadline, bytes sig) external
+        function recordBattleSigned(bytes32 battleId, address winner, address loser, uint8 xpWinner, uint8 xpLoser, bool isBot, uint256 deadline, bytes sig) external
+        function recordRankUpSigned(bytes32 id, address player, string newRank, uint256 deadline, bytes sig) external
+        function recordAttemptSigned(bytes32 attemptId, address player, string mode, uint256 deadline, bytes sig) external
+        function isRecorded(bytes32 typehash, bytes32 id) external view returns (bool)
+        function domainSeparator() external view returns (bytes32)
     ]"#
 );
 
@@ -43,6 +49,8 @@ abigen!(
         function distributeDailyClaim(address player) external
         function distributeReward(address player, uint256 amount, bytes32 ref) external
         function rewardRefUsed(bytes32 ref) external view returns (bool)
+        function claimReward(address player, uint256 amount, bytes32 ref, uint256 deadline, bytes sig) external
+        function domainSeparator() external view returns (bytes32)
     ]"#
 );
 
@@ -92,6 +100,9 @@ pub struct ChainWriter {
     // the mempool. Self-healing: the nonce is always re-read from chain, so a
     // failed send never leaves a local counter out of sync (unlike a nonce manager).
     tx_lock:      Arc<tokio::sync::Mutex<()>>,
+    // True once PLAYER_SENT_TX=1 AND the upgraded contracts (signed records) are
+    // live on-chain. Until then every write goes through the relay as before.
+    signed_live:  Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Marker prefix on any error caused by the RELAY being out of CELO, rather than by
@@ -230,7 +241,7 @@ impl ChainWriter {
         let g_token = Arc::new(GDollarToken::new(g_token_addr, client.clone()));
 
         tracing::info!("ChainWriter ready — game_record={}", contract_addr);
-        Some(Self { contract, client, rank_pools, marketplace, reward_pool, endless_pool, g_token, tx_lock: Arc::new(tokio::sync::Mutex::new(())) })
+        Some(Self { contract, client, rank_pools, marketplace, reward_pool, endless_pool, g_token, tx_lock: Arc::new(tokio::sync::Mutex::new(())), signed_live: Arc::new(std::sync::atomic::AtomicBool::new(false)) })
     }
 
     pub async fn claim_character(
@@ -1047,4 +1058,287 @@ impl ChainWriter {
     pub fn relay_address(&self) -> Address {
         self.client.address()
     }
+}
+
+// ── Signed records: player-sent transactions ─────────────────────────────────
+// The backend signs a record (EIP-712) that ANY wallet may submit to the upgraded
+// GameRecord / RewardPool contracts. The player's own wallet normally sends it, so
+// activity trackers that count transaction senders see the player instead of the
+// relay; if the player never does, `relay_raw` sends the identical calldata. Each
+// record lands at most once (the contract marks its id / ref used).
+
+/// Which kind of signed record, and therefore which contract and "already landed" check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SignedKind { Character, Battle, Attempt, RankUp, RewardMain, RewardEndless }
+
+impl SignedKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SignedKind::Character => "character", SignedKind::Battle => "battle", SignedKind::Attempt => "attempt",
+            SignedKind::RankUp => "rank_up", SignedKind::RewardMain => "reward_main", SignedKind::RewardEndless => "reward_endless",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s {
+            "character" => SignedKind::Character, "battle" => SignedKind::Battle, "attempt" => SignedKind::Attempt,
+            "rank_up" => SignedKind::RankUp, "reward_main" => SignedKind::RewardMain, "reward_endless" => SignedKind::RewardEndless,
+            _ => return None,
+        })
+    }
+    fn typehash(self) -> [u8; 32] {
+        ethers::utils::keccak256(match self {
+            SignedKind::Character => "CharacterClaim(bytes32 id,address player,string characterClass,string characterName,uint256 deadline)",
+            SignedKind::Battle => "Battle(bytes32 battleId,address winner,address loser,uint8 xpWinner,uint8 xpLoser,bool isBot,uint256 deadline)",
+            SignedKind::Attempt => "Attempt(bytes32 attemptId,address player,string mode,uint256 deadline)",
+            SignedKind::RankUp => "RankUp(bytes32 id,address player,string newRank,uint256 deadline)",
+            SignedKind::RewardMain | SignedKind::RewardEndless => "Reward(address player,uint256 amount,bytes32 ref,uint256 deadline)",
+        })
+    }
+}
+
+/// A signed record ready to send: the contract, the full calldata, and its id (the
+/// record id for GameRecord kinds, the payout ref for rewards).
+#[derive(Clone, Debug)]
+pub struct SignedTx {
+    pub kind: SignedKind,
+    pub to: Address,
+    pub data: ethers::types::Bytes,
+    pub id: [u8; 32],
+}
+
+/// How long a signed record stays valid. Long, so the relay fallback can reuse it.
+const SIGNED_TTL_SECS: u64 = 7 * 24 * 60 * 60;
+
+fn eip712_domain(name: &str, chain_id: u64, verifying: Address) -> [u8; 32] {
+    use ethers::abi::{encode, Token};
+    use ethers::utils::keccak256;
+    keccak256(encode(&[
+        Token::FixedBytes(keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)").to_vec()),
+        Token::FixedBytes(keccak256(name).to_vec()),
+        Token::FixedBytes(keccak256("1").to_vec()),
+        Token::Uint(U256::from(chain_id)),
+        Token::Address(verifying),
+    ]))
+}
+
+fn eip712_digest(domain: [u8; 32], struct_hash: [u8; 32]) -> [u8; 32] {
+    let mut buf = Vec::with_capacity(66);
+    buf.extend_from_slice(&[0x19, 0x01]);
+    buf.extend_from_slice(&domain);
+    buf.extend_from_slice(&struct_hash);
+    ethers::utils::keccak256(buf)
+}
+
+fn fb(b: [u8; 32]) -> ethers::abi::Token { ethers::abi::Token::FixedBytes(b.to_vec()) }
+fn str_hash(s: &str) -> ethers::abi::Token { fb(ethers::utils::keccak256(s.as_bytes())) }
+
+const CELO_CHAIN_ID: u64 = 42220;
+
+impl ChainWriter {
+    /// Signed records are used only when switched on AND the upgraded contracts are live.
+    pub fn signed_records_live(&self) -> bool {
+        self.signed_live.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Re-checks whether signed records can be used: PLAYER_SENT_TX=1, and the
+    /// GameRecord and every configured pool answer `domainSeparator()` (a function
+    /// only the upgraded contracts have). Called at boot and by the outbox worker.
+    pub async fn refresh_signed_records_live(&self) -> bool {
+        let on = std::env::var("PLAYER_SENT_TX").map(|v| v == "1").unwrap_or(false);
+        let mut live = on && self.contract.domain_separator().call().await.is_ok();
+        if live {
+            for pool in [&self.reward_pool, &self.endless_pool].into_iter().flatten() {
+                if pool.domain_separator().call().await.is_err() { live = false; }
+            }
+        }
+        let was = self.signed_live.swap(live, std::sync::atomic::Ordering::Relaxed);
+        if was != live { tracing::info!("signed records (player-sent txs) live = {}", live); }
+        live
+    }
+
+    fn sign_struct(&self, name: &str, verifying: Address, struct_hash: [u8; 32]) -> ethers::types::Bytes {
+        let digest = eip712_digest(eip712_domain(name, CELO_CHAIN_ID, verifying), struct_hash);
+        let sig = self.client.signer().sign_hash(H256::from(digest)).expect("signing a 32-byte hash cannot fail");
+        ethers::types::Bytes::from(sig.to_vec())
+    }
+
+    fn deadline() -> U256 {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        U256::from(now + SIGNED_TTL_SECS)
+    }
+
+    fn record_struct(kind: SignedKind, fields: Vec<ethers::abi::Token>) -> [u8; 32] {
+        let mut toks = vec![fb(kind.typehash())];
+        toks.extend(fields);
+        ethers::utils::keccak256(ethers::abi::encode(&toks))
+    }
+
+    pub fn sign_character(&self, id: [u8; 32], player: Address, class: &str, name: &str) -> SignedTx {
+        use ethers::abi::Token;
+        let dl = Self::deadline();
+        let sh = Self::record_struct(SignedKind::Character, vec![fb(id), Token::Address(player), str_hash(class), str_hash(name), Token::Uint(dl)]);
+        let sig = self.sign_struct("ValorGameRecord", self.contract.address(), sh);
+        let data = self.contract.claim_character_signed(id, player, class.to_string(), name.to_string(), dl, sig).calldata().expect("calldata");
+        SignedTx { kind: SignedKind::Character, to: self.contract.address(), data, id }
+    }
+
+    pub fn sign_battle(&self, battle_id: [u8; 32], winner: Address, loser: Address, xp_winner: u8, xp_loser: u8, is_bot: bool) -> SignedTx {
+        use ethers::abi::Token;
+        let dl = Self::deadline();
+        let sh = Self::record_struct(SignedKind::Battle, vec![
+            fb(battle_id), Token::Address(winner), Token::Address(loser),
+            Token::Uint(U256::from(xp_winner)), Token::Uint(U256::from(xp_loser)), Token::Bool(is_bot), Token::Uint(dl),
+        ]);
+        let sig = self.sign_struct("ValorGameRecord", self.contract.address(), sh);
+        let data = self.contract.record_battle_signed(battle_id, winner, loser, xp_winner, xp_loser, is_bot, dl, sig).calldata().expect("calldata");
+        SignedTx { kind: SignedKind::Battle, to: self.contract.address(), data, id: battle_id }
+    }
+
+    pub fn sign_attempt(&self, attempt_id: [u8; 32], player: Address, mode: &str) -> SignedTx {
+        use ethers::abi::Token;
+        let dl = Self::deadline();
+        let sh = Self::record_struct(SignedKind::Attempt, vec![fb(attempt_id), Token::Address(player), str_hash(mode), Token::Uint(dl)]);
+        let sig = self.sign_struct("ValorGameRecord", self.contract.address(), sh);
+        let data = self.contract.record_attempt_signed(attempt_id, player, mode.to_string(), dl, sig).calldata().expect("calldata");
+        SignedTx { kind: SignedKind::Attempt, to: self.contract.address(), data, id: attempt_id }
+    }
+
+    pub fn sign_rank_up(&self, id: [u8; 32], player: Address, rank: &str) -> SignedTx {
+        use ethers::abi::Token;
+        let dl = Self::deadline();
+        let sh = Self::record_struct(SignedKind::RankUp, vec![fb(id), Token::Address(player), str_hash(rank), Token::Uint(dl)]);
+        let sig = self.sign_struct("ValorGameRecord", self.contract.address(), sh);
+        let data = self.contract.record_rank_up_signed(id, player, rank.to_string(), dl, sig).calldata().expect("calldata");
+        SignedTx { kind: SignedKind::RankUp, to: self.contract.address(), data, id }
+    }
+
+    /// A signed G$ reward from the main or Endless pool. None when that pool is not
+    /// configured or the wallet is on the fraud blocklist (same rule as distribute_*).
+    pub fn sign_reward(&self, endless: bool, player: Address, amount_g: u64, reference: [u8; 32]) -> Option<SignedTx> {
+        use ethers::abi::Token;
+        if crate::services::fraud_blocklist::is_blocked(player) { return None; }
+        let pool = if endless { self.endless_or_main()?.clone() } else { self.reward_pool.as_ref()?.clone() };
+        let kind = if endless { SignedKind::RewardEndless } else { SignedKind::RewardMain };
+        let amount = U256::from(amount_g) * U256::exp10(18);
+        let dl = Self::deadline();
+        let sh = Self::record_struct(kind, vec![Token::Address(player), Token::Uint(amount), fb(reference), Token::Uint(dl)]);
+        let sig = self.sign_struct("ValorRewardPool", pool.address(), sh);
+        let data = pool.claim_reward(player, amount, reference, dl, sig).calldata().expect("calldata");
+        Some(SignedTx { kind, to: pool.address(), data, id: reference })
+    }
+
+    /// Has this signed record already landed on-chain (whoever sent it)?
+    pub async fn signed_landed(&self, kind: SignedKind, id: [u8; 32]) -> Result<bool, String> {
+        match kind {
+            SignedKind::RewardMain => self.reward_ref_used(id).await,
+            SignedKind::RewardEndless => self.endless_ref_used(id).await,
+            _ => self.contract.is_recorded(kind.typehash(), id).call().await
+                .map_err(|e| format!("isRecorded read failed: {}", e)),
+        }
+    }
+
+    /// Receipt status of a transaction: Some(true) mined OK, Some(false) reverted, None not mined.
+    pub async fn tx_succeeded(&self, hash: H256) -> Result<Option<bool>, String> {
+        use ethers::providers::Middleware;
+        let r = self.client.get_transaction_receipt(hash).await.map_err(|e| format!("receipt read failed: {}", e))?;
+        Ok(r.map(|r| r.status.map(|s| s.as_u64() == 1).unwrap_or(false)))
+    }
+
+    /// Did transaction `hash` (sent by the player's own wallet) succeed and emit the
+    /// marketplace's own event for this purchase or gift? `recipient` = None checks
+    /// `ItemPurchased(buyer, itemId)`, Some checks `ItemGifted(payer, recipient, itemId)`.
+    /// Only logs emitted BY the marketplace contract count, so nothing else can fake one.
+    pub async fn verify_marketplace_tx(&self, hash: H256, buyer: Address, recipient: Option<Address>, item_id: u64) -> Result<bool, String> {
+        use ethers::providers::Middleware;
+        let market = self.marketplace.as_ref().map(|m| m.address())
+            .ok_or_else(|| "Marketplace not configured".to_string())?;
+        let receipt = self.client.get_transaction_receipt(hash).await
+            .map_err(|e| format!("receipt read failed: {}", e))?
+            .ok_or_else(|| "transaction not mined yet".to_string())?;
+        if receipt.status.map(|s| s.as_u64()) != Some(1) { return Ok(false); }
+        let addr_topic = |a: Address| H256::from(a);
+        let id_topic = H256::from_low_u64_be(item_id);
+        let ok = receipt.logs.iter().filter(|l| l.address == market).any(|l| match recipient {
+            None => l.topics.len() == 3
+                && l.topics[0] == H256::from(ethers::utils::keccak256("ItemPurchased(address,uint256,uint256)"))
+                && l.topics[1] == addr_topic(buyer) && l.topics[2] == id_topic,
+            Some(to) => l.topics.len() == 4
+                && l.topics[0] == H256::from(ethers::utils::keccak256("ItemGifted(address,address,uint256,uint256)"))
+                && l.topics[1] == addr_topic(buyer) && l.topics[2] == addr_topic(to) && l.topics[3] == id_topic,
+        });
+        Ok(ok)
+    }
+
+    /// The relay sends a signed record itself (the fallback when the player didn't).
+    /// Same calldata the player would have sent. Waits for one confirmation.
+    pub async fn relay_raw(&self, to: Address, data: ethers::types::Bytes) -> Result<String, String> {
+        use ethers::providers::Middleware;
+        use ethers::types::TransactionRequest;
+        let tx = TransactionRequest::new().to(to).data(data);
+        let pending = {
+            let _lock = self.tx_lock.lock().await;
+            self.client.send_transaction(tx, None).await
+                .map_err(|e| tag_gas(format!("signed record relay failed: {}", e)))?
+        };
+        let receipt = tokio::time::timeout(Duration::from_secs(90), pending.confirmations(1))
+            .await
+            .map_err(|_| "signed record relay timed out".to_string())?
+            .map_err(|e| format!("signed record relay failed: {}", e))?
+            .ok_or_else(|| "signed record relay was dropped from mempool".to_string())?;
+        if receipt.status.map(|s| s.as_u64()) != Some(1) {
+            return Err(format!("signed record relay reverted: {:?}", receipt.transaction_hash));
+        }
+        Ok(format!("{:?}", receipt.transaction_hash))
+    }
+}
+
+#[cfg(test)]
+mod signed_tests {
+    use super::*;
+
+    // Same inputs as contracts/test/SignedRecordsFork.t.sol's digest vector: the
+    // Rust digest must equal the one the contract computes, or no signature verifies.
+    #[test]
+    fn battle_digest_matches_contract_vector() {
+        use ethers::abi::Token;
+        let record: Address = "0xd4ec6dB553E206cdf741448F94bD3B02D81c8571".parse().unwrap();
+        let player: Address = "0x00000000000000000000000000000000000000aa".parse().unwrap();
+        let id = ethers::utils::keccak256("vector-battle");
+        let sh = ChainWriter::record_struct(SignedKind::Battle, vec![
+            fb(id), Token::Address(player), Token::Address(Address::zero()),
+            Token::Uint(U256::from(10u8)), Token::Uint(U256::from(0u8)), Token::Bool(true), Token::Uint(U256::from(2_000_000_000u64)),
+        ]);
+        let digest = eip712_digest(eip712_domain("ValorGameRecord", CELO_CHAIN_ID, record), sh);
+        assert_eq!(hex::encode(digest), BATTLE_VECTOR);
+    }
+
+    #[test]
+    fn reward_digest_matches_contract_vector() {
+        use ethers::abi::Token;
+        let pool: Address = "0x12a3f711A55f4dB0e9AF26C7429cc5018401F1f4".parse().unwrap();
+        let player: Address = "0x00000000000000000000000000000000000000aa".parse().unwrap();
+        let reference = ethers::utils::keccak256("vector-reward");
+        let sh = ChainWriter::record_struct(SignedKind::RewardMain, vec![
+            Token::Address(player), Token::Uint(U256::from(10u64) * U256::exp10(18)), fb(reference), Token::Uint(U256::from(2_000_000_000u64)),
+        ]);
+        let digest = eip712_digest(eip712_domain("ValorRewardPool", CELO_CHAIN_ID, pool), sh);
+        assert_eq!(hex::encode(digest), REWARD_VECTOR);
+    }
+
+    /// Checks verify_marketplace_tx against a real purchase on a local Celo fork.
+    /// Skipped unless VERIFY_TX (hash) and VERIFY_BUYER are set with the chain env.
+    #[tokio::test]
+    async fn verify_marketplace_tx_on_fork() {
+        let (Ok(hash), Ok(buyer)) = (std::env::var("VERIFY_TX"), std::env::var("VERIFY_BUYER")) else { return };
+        let chain = ChainWriter::from_env().expect("chain env");
+        let h = H256::from_str(&hash).unwrap();
+        let buyer: Address = buyer.parse().unwrap();
+        assert!(chain.verify_marketplace_tx(h, buyer, None, 10).await.unwrap(), "real purchase verifies");
+        assert!(!chain.verify_marketplace_tx(h, buyer, None, 11).await.unwrap(), "wrong item rejected");
+        assert!(!chain.verify_marketplace_tx(h, Address::random(), None, 10).await.unwrap(), "wrong buyer rejected");
+        assert!(!chain.verify_marketplace_tx(h, buyer, Some(Address::random()), 10).await.unwrap(), "not a gift");
+    }
+
+    const BATTLE_VECTOR: &str = "8c4c6356d23632fadd7929cd1a561e846e97e20d86d7e5a178c0904f8e323c73";
+    const REWARD_VECTOR: &str = "46290c9c9f84b9a27f09fdc6cb4640553dd64cb42fac8e443d73737b733008fe";
 }

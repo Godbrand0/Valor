@@ -4,6 +4,7 @@ pragma solidity ^0.8.24;
 import "@openzeppelin/contracts-upgradeable/access/OwnableUpgradeable.sol";
 import "@openzeppelin/contracts-upgradeable/proxy/utils/UUPSUpgradeable.sol";
 import "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
+import "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
 import "./interfaces/IGoodDollar.sol";
 
 /// @title ValorRewardPool — Holds G$ and distributes rank-up + daily claim rewards (UUPS upgradeable)
@@ -36,6 +37,8 @@ contract ValorRewardPool is OwnableUpgradeable, ReentrancyGuard, UUPSUpgradeable
     error ZeroAddress();
     error BadAmount();
     error RefAlreadyUsed();
+    error RewardExpired();
+    error InvalidRewardSignature();
 
     modifier onlyBackend() {
         if (msg.sender != backendSigner) revert OnlyBackend();
@@ -84,6 +87,50 @@ contract ValorRewardPool is OwnableUpgradeable, ReentrancyGuard, UUPSUpgradeable
         onlyBackend
         nonReentrant
     {
+        if (player == address(0)) revert ZeroAddress();
+        if (amount == 0 || amount > MAX_REWARD) revert BadAmount();
+        if (rewardRefUsed[ref]) revert RefAlreadyUsed();
+        if (gToken.balanceOf(address(this)) < amount) revert InsufficientPoolBalance();
+
+        rewardRefUsed[ref] = true; // set BEFORE transfer (checks-effects-interactions)
+        gToken.transfer(player, amount);
+        emit BountyDistributed(player, amount, ref);
+    }
+
+    // ── Signed rewards ───────────────────────────────────────────────────────
+    // The backend signs a reward (EIP-712) and ANY wallet may submit it; the G$
+    // always goes to `player`. The player's own wallet normally sends it, so the
+    // player is the transaction sender; if they never do, the relay sends the
+    // same calldata. Shares `rewardRefUsed` with distributeReward, so a ref pays
+    // at most once whichever path lands it. No new storage: the EIP-712 domain
+    // is computed on the fly.
+
+    bytes32 private constant _DOMAIN_TYPEHASH =
+        keccak256("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)");
+    bytes32 public constant REWARD_TYPEHASH =
+        keccak256("Reward(address player,uint256 amount,bytes32 ref,uint256 deadline)");
+
+    function domainSeparator() public view returns (bytes32) {
+        return keccak256(abi.encode(
+            _DOMAIN_TYPEHASH,
+            keccak256(bytes("ValorRewardPool")),
+            keccak256(bytes("1")),
+            block.chainid,
+            address(this)
+        ));
+    }
+
+    function claimReward(address player, uint256 amount, bytes32 ref, uint256 deadline, bytes calldata sig)
+        external
+        nonReentrant
+    {
+        if (block.timestamp > deadline) revert RewardExpired();
+        bytes32 digest = keccak256(abi.encodePacked(
+            "\x19\x01", domainSeparator(),
+            keccak256(abi.encode(REWARD_TYPEHASH, player, amount, ref, deadline))
+        ));
+        (address signer, ECDSA.RecoverError err, ) = ECDSA.tryRecover(digest, sig);
+        if (err != ECDSA.RecoverError.NoError || signer != backendSigner) revert InvalidRewardSignature();
         if (player == address(0)) revert ZeroAddress();
         if (amount == 0 || amount > MAX_REWARD) revert BadAmount();
         if (rewardRefUsed[ref]) revert RefAlreadyUsed();

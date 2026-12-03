@@ -23,6 +23,7 @@ pub mod seasons;
 pub mod ledger;
 pub mod debts;
 pub mod gas;
+pub mod onchain;
 pub mod admin;
 pub mod consistency;
 pub mod client_errors;
@@ -123,6 +124,9 @@ pub fn configure_routes(cfg: &mut web::ServiceConfig) {
                 .route("/{wallet}/debt", web::get().to(debts::get_debt))
                 .route("/{wallet}/settle-debt", web::post().to(debts::settle_debt))
                 .route("/{wallet}/gas-topup", web::post().to(gas::gas_topup))
+                .route("/{wallet}/onchain", web::get().to(onchain::pending))
+                .route("/{wallet}/onchain/{id}/sent", web::post().to(onchain::sent))
+                .route("/{wallet}/onchain/{id}/relay", web::post().to(onchain::relay))
                 .route("/{wallet}/push-subscription", web::post().to(push::subscribe))
                 .route("/{wallet}/push-subscription", web::delete().to(push::unsubscribe))
                 .route("/{wallet}/contact-email", web::get().to(players::get_contact_email_status))

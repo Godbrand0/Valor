@@ -1,0 +1,93 @@
+/**
+ * Player-sent transactions.
+ *
+ * GoodDollar's builder analytics count a player only when their OWN wallet sends a
+ * transaction to a Valor contract. So game records (battles, runs, rewards, the
+ * character claim) are now signed by the backend and sent from the player's wallet.
+ * Gas stays free: the relay tops the wallet up with a little CELO first.
+ *
+ * See apps/api/src/services/outbox.rs for the server side.
+ */
+import { createPublicClient, encodeFunctionData, http, parseAbi, type Address, type Hex, type WalletClient } from 'viem'
+import { activeChain } from '@/editions/chain'
+import { authedFetch } from './playerAuth'
+
+const CELO_RPC_URL = process.env.NEXT_PUBLIC_CELO_RPC_URL ?? 'https://forno.celo.org'
+
+/** Enough for several records (~0.0066 CELO each); the server tops up to 0.1. */
+const MIN_PLAY_GAS_WEI = 20_000_000_000_000_000n // 0.02 CELO
+
+function publicClient() {
+  return createPublicClient({ chain: activeChain(), transport: http(CELO_RPC_URL) })
+}
+
+async function waitForBalance(account: Address, minWei: bigint, timeoutMs: number): Promise<boolean> {
+  const client = publicClient()
+  const start = Date.now()
+  while (Date.now() - start < timeoutMs) {
+    if ((await client.getBalance({ address: account })) >= minWei) return true
+    await new Promise((r) => setTimeout(r, 2500))
+  }
+  return false
+}
+
+/** Make sure the wallet can pay for its records. Our relay pays; never the player. */
+export async function ensurePlayGas(
+  account: Address,
+  walletClient: WalletClient | undefined,
+  purpose: 'play' | 'purchase' = 'play',
+): Promise<boolean> {
+  const client = publicClient()
+  if ((await client.getBalance({ address: account })) >= MIN_PLAY_GAS_WEI) return true
+  const res = await authedFetch(
+    `/players/${account}/gas-topup?purpose=${purpose}`,
+    { method: 'POST' },
+    account,
+    walletClient,
+    { background: true },
+  ).catch(() => null)
+  if (!res || !res.ok) return false
+  return waitForBalance(account, MIN_PLAY_GAS_WEI / 4n, 30_000)
+}
+
+/** Send one signed record from the player's wallet; resolves once it is mined. */
+export async function sendPlayerTx(walletClient: WalletClient, account: Address, to: Address, data: Hex): Promise<Hex> {
+  const hash = await walletClient.sendTransaction({ account, chain: activeChain(), to, data })
+  // Wait for it before the next one, so two records never race for the same nonce.
+  const receipt = await publicClient().waitForTransactionReceipt({ hash, timeout: 60_000 })
+  if (receipt.status !== 'success') throw new Error(`transaction reverted: ${hash}`)
+  return hash
+}
+
+/** Purchases and gifts sent from the player's own wallet (Magic only). Switched on
+ *  with NEXT_PUBLIC_PLAYER_SENT_PURCHASES=1; needs no contract upgrade. */
+export const PLAYER_SENT_PURCHASES = process.env.NEXT_PUBLIC_PLAYER_SENT_PURCHASES === '1'
+
+const MARKET_ABI = parseAbi([
+  'function purchaseWithPermit(address buyer, uint256 itemId, uint256 deadline, uint8 v, bytes32 r, bytes32 s)',
+  'function giftWithPermit(address payer, address recipient, uint256 itemId, uint256 deadline, uint8 v, bytes32 r, bytes32 s, bytes giftSig)',
+])
+
+export function purchaseCalldata(buyer: Address, itemId: bigint, deadline: bigint, v: number, r: Hex, s: Hex): Hex {
+  return encodeFunctionData({ abi: MARKET_ABI, functionName: 'purchaseWithPermit', args: [buyer, itemId, deadline, v, r, s] })
+}
+
+export function giftCalldata(payer: Address, recipient: Address, itemId: bigint, deadline: bigint, v: number, r: Hex, s: Hex, giftSig: Hex): Hex {
+  return encodeFunctionData({ abi: MARKET_ABI, functionName: 'giftWithPermit', args: [payer, recipient, itemId, deadline, v, r, s, giftSig] })
+}
+
+/**
+ * Try to send a purchase/gift from the player's own wallet. Returns the hash only if
+ * it was mined successfully; on ANY failure returns undefined and the caller falls
+ * back to the relay with the same (still unused) permit, so the player is never
+ * charged twice and never stuck.
+ */
+export async function trySendFromPlayer(walletClient: WalletClient, account: Address, to: Address, data: Hex): Promise<Hex | undefined> {
+  try {
+    if (!(await ensurePlayGas(account, walletClient, 'purchase'))) return undefined
+    return await sendPlayerTx(walletClient, account, to, data)
+  } catch (err) {
+    console.warn('[playerTx] player send failed, using the relay instead:', err)
+    return undefined
+  }
+}

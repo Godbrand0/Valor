@@ -41,6 +41,9 @@ pub struct GiftRequest {
     pub r: Option<String>,
     pub s: Option<String>,
     pub gift_sig: Option<String>,
+    /// Set when the sender's own wallet already sent giftWithPermit. Verified on-chain.
+    #[serde(default)]
+    pub tx_hash: Option<String>,
 }
 
 /// Why a gift can't be sent, before anything is signed or spent. Pure, so the
@@ -95,7 +98,20 @@ pub async fn gift_item(
         return HttpResponse::BadRequest().json(json!({"error": why}));
     }
 
-    let tx_hash = if let Some(on_chain_id) = item.on_chain_id {
+    let tx_hash = if let (Some(on_chain_id), Some(sent)) = (item.on_chain_id, body.tx_hash.as_deref()) {
+        // The sender's own wallet already sent the gift on-chain: verify, then deliver.
+        let (Ok(payer), Ok(to)) = (sender.parse::<Address>(), recipient.parse::<Address>()) else {
+            return HttpResponse::BadRequest().json(json!({"error": "Invalid wallet address"}));
+        };
+        match crate::handlers::items::verify_player_sent(&state, sent, payer, Some(to), on_chain_id).await {
+            Ok(Some(h)) => h,
+            // Already delivered by the on-chain event sync.
+            Ok(None) => return HttpResponse::Ok().json(json!({
+                "success": true, "item_id": item_id, "recipient": recipient, "tx_hash": sent.trim().to_lowercase(),
+            })),
+            Err(resp) => return resp,
+        }
+    } else if let Some(on_chain_id) = item.on_chain_id {
         let (Some(deadline), Some(v), Some(r), Some(s), Some(gift_sig)) =
             (body.deadline, body.v, body.r.as_deref(), body.s.as_deref(), body.gift_sig.as_deref())
         else {

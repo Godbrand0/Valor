@@ -117,6 +117,8 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ("add_gifts.sql",             include_str!("../migrations/add_gifts.sql")),
     // On-chain event sync (event_listener.rs): cursor + processed-event log.
     ("add_chain_event_sync.sql",  include_str!("../migrations/add_chain_event_sync.sql")),
+    // Player-sent signed records + play gas budget. ALTERs `gas_topups`.
+    ("add_onchain_outbox.sql",    include_str!("../migrations/add_onchain_outbox.sql")),
 ];
 
 /// Apply every migration not yet recorded, in order, each in its own transaction. Called

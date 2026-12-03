@@ -1,5 +1,6 @@
 use actix_web::{web, HttpRequest, HttpResponse};
 use ethers::types::{Address, U256};
+use serde::Deserialize;
 use serde_json::json;
 
 use crate::utils::normalize_wallet;
@@ -18,9 +19,26 @@ const DRIP_WEI: u128 = 20_000_000_000_000_000; // 0.02 CELO
 // they can pay their own gas. Guards against farming: the wallet must be a known
 // player, must actually be under the claim threshold, and is rate-limited to one
 // drip per 20h. The relay pays the (tiny) CELO.
-pub async fn gas_topup(req: HttpRequest, state: web::Data<AppState>, path: web::Path<String>) -> HttpResponse {
+#[derive(Deserialize)]
+pub struct GasQuery {
+    /// "play": gas for the player's own signed game records (services/outbox.rs).
+    /// Absent: the original UBI-claim drip.
+    pub purpose: Option<String>,
+}
+
+pub async fn gas_topup(
+    req: HttpRequest,
+    state: web::Data<AppState>,
+    path: web::Path<String>,
+    q: web::Query<GasQuery>,
+) -> HttpResponse {
     let wallet = normalize_wallet(&path.into_inner());
     if let Err(resp) = crate::auth::verify_player_token(&req, &wallet) { return resp; }
+    match q.purpose.as_deref() {
+        Some("play") => return play_topup(&state, &wallet, false).await,
+        Some("purchase") => return play_topup(&state, &wallet, true).await,
+        _ => {}
+    }
     let addr: Address = match wallet.parse() {
         Ok(a) => a,
         Err(_) => return HttpResponse::BadRequest().json(json!({"error": "Invalid wallet address"})),
@@ -102,6 +120,88 @@ pub async fn gas_topup(req: HttpRequest, state: web::Data<AppState>, path: web::
             .await;
             tracing::warn!("gas-topup: drip to {} failed: {}", wallet, e);
             HttpResponse::BadGateway().json(json!({"error": "Gas top-up failed, please try again"}))
+        }
+    }
+}
+
+// ── Play gas: CELO for the player's own signed game records ──────────────────
+// Players send their own game records (battles, runs, rewards) so they are the
+// transaction sender; the relay pays for it by keeping their wallet topped up.
+// Only funded while the wallet actually has records waiting to send, only up to a
+// small balance, and capped per day, so it can't be farmed for CELO.
+const PLAY_MIN_WEI: u128 = 20_000_000_000_000_000;       // top up below 0.02 CELO
+const PLAY_TARGET_WEI: u128 = 100_000_000_000_000_000;   // ...back up to 0.1 CELO
+const PLAY_DAY_CAP_WEI: u128 = 500_000_000_000_000_000;  // at most 0.5 CELO per wallet per day
+
+/// `for_purchase`: gas for a purchase or gift the player sends themselves. There are no
+/// records waiting then, so the gate is holding G$ instead (a buyer needs G$ anyway).
+async fn play_topup(state: &web::Data<AppState>, wallet: &str, for_purchase: bool) -> HttpResponse {
+    let addr: Address = match wallet.parse() {
+        Ok(a) => a,
+        Err(_) => return HttpResponse::BadRequest().json(json!({"error": "Invalid wallet address"})),
+    };
+    let is_player: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM players WHERE wallet_address = $1)")
+        .bind(wallet).fetch_one(&state.db).await.unwrap_or(false);
+    if !is_player {
+        return HttpResponse::NotFound().json(json!({"error": "Unknown player"}));
+    }
+    let Some(chain) = state.chain.as_ref() else {
+        return HttpResponse::ServiceUnavailable().json(json!({"error": "Chain relay not available"}));
+    };
+    let eligible = if for_purchase {
+        chain.g_balance(addr).await.map(|b| b >= U256::exp10(18)).unwrap_or(false)
+    } else {
+        crate::services::outbox::has_open_for(&state.db, wallet).await
+    };
+    if !eligible {
+        return HttpResponse::Ok().json(json!({"funded": false, "reason": "nothing to pay gas for"}));
+    }
+    let bal = match chain.celo_balance(addr).await {
+        Ok(b) => b,
+        Err(e) => {
+            tracing::warn!("play gas: balance read failed for {}: {}", wallet, e);
+            return HttpResponse::ServiceUnavailable().json(json!({"error": "Could not read balance"}));
+        }
+    };
+    if bal >= U256::from(PLAY_MIN_WEI) {
+        return HttpResponse::Ok().json(json!({"funded": false, "reason": "wallet already has gas"}));
+    }
+    let amount = U256::from(PLAY_TARGET_WEI) - bal;
+    let amount_dec = rust_decimal::Decimal::from(amount.as_u128());
+    let cap = rust_decimal::Decimal::from(PLAY_DAY_CAP_WEI);
+
+    // Reserve today's budget atomically. A brand-new row gets an old last_topup_at so
+    // it doesn't block the separate UBI-claim drip.
+    let reserved: Option<(i32,)> = sqlx::query_as(
+        "INSERT INTO gas_topups (wallet_address, last_topup_at, total_wei, topup_count, play_day, play_day_wei, play_total_wei)
+         VALUES ($1, 'epoch', 0, 0, CURRENT_DATE, $2, $2)
+         ON CONFLICT (wallet_address) DO UPDATE
+           SET play_day       = CURRENT_DATE,
+               play_day_wei   = CASE WHEN gas_topups.play_day = CURRENT_DATE THEN gas_topups.play_day_wei ELSE 0 END + $2,
+               play_total_wei = gas_topups.play_total_wei + $2
+         WHERE (CASE WHEN gas_topups.play_day = CURRENT_DATE THEN gas_topups.play_day_wei ELSE 0 END) + $2 <= $3
+         RETURNING 1",
+    )
+    .bind(wallet).bind(amount_dec).bind(cap)
+    .fetch_optional(&state.db).await.unwrap_or(None);
+    if reserved.is_none() {
+        return HttpResponse::TooManyRequests().json(json!({"funded": false, "reason": "daily gas budget used"}));
+    }
+
+    match chain.send_celo(addr, amount).await {
+        Ok(hash) => {
+            tracing::info!("play gas: topped {} up by {} wei CELO (tx {:?})", wallet, amount, hash);
+            HttpResponse::Ok().json(json!({"funded": true, "tx_hash": format!("{:?}", hash)}))
+        }
+        Err(e) => {
+            let _ = sqlx::query(
+                "UPDATE gas_topups SET play_day_wei = GREATEST(0, play_day_wei - $2),
+                                       play_total_wei = GREATEST(0, play_total_wei - $2)
+                 WHERE wallet_address = $1",
+            )
+            .bind(wallet).bind(amount_dec).execute(&state.db).await;
+            tracing::warn!("play gas: top-up to {} failed: {}", wallet, e);
+            HttpResponse::BadGateway().json(json!({"error": "Gas top-up failed"}))
         }
     }
 }
