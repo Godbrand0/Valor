@@ -1,6 +1,7 @@
 'use client'
 
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { usePathname } from 'next/navigation'
 import type { Address, Hex } from 'viem'
 import { useActiveWalletClient } from '@/hooks/useActiveWalletClient'
 import { useResolvedAuth } from '@/hooks/useResolvedAuth'
@@ -33,6 +34,8 @@ const POLL_MS = 15_000
 export default function OnchainOutbox({ wallet }: { wallet: string }) {
   const walletClient = useActiveWalletClient()
   const { source } = useResolvedAuth()
+  // Signup has its own full "Register on-chain" step for the character record.
+  const onboarding = usePathname()?.startsWith('/onboarding') ?? false
   const busy = useRef(false)
   const handled = useRef(new Set<string>())
   // While the server says it isn't switched on yet, only re-check every few minutes.
@@ -150,7 +153,7 @@ export default function OnchainOutbox({ wallet }: { wallet: string }) {
     await post(`${item.id}/relay`)
   }, [toSign, post])
 
-  if (!external || toSign.length === 0) return null
+  if (!external || onboarding || toSign.length === 0) return null
   const what = toSign[0].kind === 'character' ? 'your new character' : 'your run'
   return (
     <div
