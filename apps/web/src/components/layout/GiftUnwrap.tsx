@@ -8,6 +8,8 @@ import { useRouter } from 'next/navigation'
 import { getPlayerSession } from '@/lib/playerAuth'
 import { usePlayerStore } from '@/stores/usePlayerStore'
 import { ITEM_RARITY_COLORS } from '@/lib/constants'
+import { useEquipItem } from '@/hooks/useEquipItem'
+import { equipPlan } from '@/lib/guns'
 
 const API = process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:8080'
 
@@ -31,14 +33,16 @@ function token(wallet: string): string | null {
 
 /**
  * The "you got a gift" moment (apps/api/src/handlers/gifts.rs). Shows unopened
- * gifts once, newest first; opening marks them seen and pulls the inventory
- * so the item is ready to equip straight away.
+ * gifts once, newest first; opening marks them seen and adds them to the local
+ * inventory. A gun, ammo or attachment can be equipped right from here; anything
+ * else opens the profile, where the inventory lives.
  */
 export default function GiftUnwrap({ wallet }: { wallet: string }) {
   const router = useRouter()
   const queryClient = useQueryClient()
   const addInventoryItem = usePlayerStore((s) => s.addInventoryItem)
   const [dismissed, setDismissed] = useState(false)
+  const { equip } = useEquipItem(wallet)
 
   const { data } = useQuery({
     queryKey: ['gifts-received', wallet.toLowerCase()],
@@ -57,17 +61,26 @@ export default function GiftUnwrap({ wallet }: { wallet: string }) {
   if (dismissed || unseen.length === 0) return null
   const first = unseen[0]
   const color = ITEM_RARITY_COLORS[first.item_rarity] ?? '#eab308'
+  // Whether "Equip it" can equip on the spot (a gun, ammo or attachment).
+  const equippable = equipPlan([], first.item_id) !== null
 
-  const open = async (goToInventory: boolean) => {
+  const open = async (action: 'close' | 'equip') => {
     setDismissed(true)
-    // It's already in their inventory server-side; reflect it locally now.
+    // It's already in their inventory server-side; reflect it locally now
+    // (skipping anything the inventory sync already brought in).
+    const have = new Set(usePlayerStore.getState().inventory.map((i) => i.item_id))
     for (const g of unseen) {
+      if (have.has(g.item_id)) continue
+      have.add(g.item_id)
       addInventoryItem({ wallet_address: wallet, item_id: g.item_id, equipped: false, acquired_at: new Date().toISOString() })
     }
     const t = token(wallet)
     if (t) await fetch(`${API}/players/${wallet}/gifts/seen`, { method: 'POST', headers: { Authorization: `Bearer ${t}` } }).catch(() => {})
     void queryClient.invalidateQueries({ queryKey: ['gifts-received', wallet.toLowerCase()] })
-    if (goToInventory) router.push('/profile')
+    if (action !== 'equip') return
+    // Equip it for real when it's a loadout item; if that isn't possible (or
+    // fails), fall back to the profile so they can do it from the inventory.
+    if (!equippable || !(await equip(first.item_id))) router.push('/profile')
   }
 
   return (
@@ -97,11 +110,11 @@ export default function GiftUnwrap({ wallet }: { wallet: string }) {
           {first.message && <p className="text-slate-300 text-sm italic">&ldquo;{first.message}&rdquo;</p>}
           {unseen.length > 1 && <p className="text-slate-500 text-xs">+ {unseen.length - 1} more gift{unseen.length > 2 ? 's' : ''}</p>}
           <div className="flex gap-2 w-full mt-2">
-            <button onClick={() => void open(false)} className="flex-1 min-h-11 rounded-xl border border-valor-border text-slate-200 font-bold text-sm">
+            <button onClick={() => void open('close')} className="flex-1 min-h-11 rounded-xl border border-valor-border text-slate-200 font-bold text-sm">
               Nice!
             </button>
-            <button onClick={() => void open(true)} className="flex-1 min-h-11 rounded-xl font-bold text-sm text-black" style={{ background: color }}>
-              Equip it
+            <button onClick={() => void open('equip')} className="flex-1 min-h-11 rounded-xl font-bold text-sm text-black" style={{ background: color }}>
+              {equippable ? 'Equip it' : 'View it'}
             </button>
           </div>
         </motion.div>

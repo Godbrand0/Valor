@@ -6,6 +6,7 @@ import { useState } from 'react'
 import { G_TOKEN_ADDRESS } from '@/lib/constants'
 import { useActiveWalletClient } from '@/hooks/useActiveWalletClient'
 import { requirePermitDomain } from '@/editions/chain'
+import { trySendPoolPayment } from '@/lib/playerTx'
 
 const API = process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:8080'
 const G_DECIMALS = 18
@@ -20,17 +21,25 @@ const BALANCE_ABI = [
 
 // The backend relay wallet's own address — needed as the permit's `spender`.
 // Public info (addresses aren't secret), cached indefinitely since it never changes.
-export function useRelayAddress() {
+// Once player payments are live the server names the main reward pool here instead
+// of the relay (kind 'pool'): the player's own wallet then makes the payment through
+// it. Re-checked every few minutes so a switch-over is picked up without a reload.
+export type Spender = { address: `0x${string}`; kind: 'pool' | 'relay' }
+export function useSpender() {
   return useQuery({
-    queryKey: ['relay-address'],
-    queryFn: async (): Promise<`0x${string}`> => {
+    queryKey: ['payment-spender'],
+    queryFn: async (): Promise<Spender> => {
       const res = await fetch(`${API}/relay-address`)
       if (!res.ok) throw new Error('Transfer relay unavailable')
-      const { address } = await res.json()
-      return address
+      const { address, kind } = await res.json()
+      return { address, kind: kind === 'pool' ? 'pool' : 'relay' }
     },
-    staleTime: Infinity,
+    staleTime: 5 * 60_000,
   })
+}
+export function useRelayAddress() {
+  const q = useSpender()
+  return { ...q, data: q.data?.address }
 }
 
 // A wallet's own cheaper rate (the Break Out Lautech winners): `bps` applies to the
@@ -77,7 +86,8 @@ export function useTransferOut(walletAddress: string | undefined) {
   const queryClient = useQueryClient()
   const config = useConfig()
   const walletClient = useActiveWalletClient()
-  const { data: relayAddress } = useRelayAddress()
+  const { data: spender } = useSpender()
+  const relayAddress = spender?.address
   const [pending, setPending] = useState(false)
 
   const transfer = async (to: string, amountG: number): Promise<string> => {
@@ -134,6 +144,27 @@ export function useTransferOut(walletAddress: string | undefined) {
 
       const { v, r, s } = parseSignature(rawSig)
 
+      // Player payments: the withdrawal goes through the pool from the player's own
+      // wallet, with exactly the split the server quotes (what arrives, the fee, where
+      // the fee goes). If that doesn't land, the server has the relay send it with
+      // this same permit.
+      let pay_key: string | undefined
+      let sentHash: string | undefined
+      if (spender?.kind === 'pool') {
+        const qres = await fetch(`${API}/players/${walletAddress}/transfer/quote?amount_wei=${amount.toString()}`)
+        if (qres.ok) {
+          const q = await qres.json() as { net_wei: string; fee_wei: string; fee_to: `0x${string}`; pay_key: string; pool_payments: boolean }
+          if (q.pool_payments) {
+            pay_key = q.pay_key
+            sentHash = await trySendPoolPayment(walletClient, walletAddress as `0x${string}`, spender.address, {
+              purpose: 'withdraw', key: q.pay_key, to: to as `0x${string}`,
+              amount: BigInt(q.net_wei), feeTo: q.fee_to, fee: BigInt(q.fee_wei),
+              permitValue: amount, deadline, v: Number(v), r, s,
+            })
+          }
+        }
+      }
+
       const res = await fetch(`${API}/players/${walletAddress}/transfer`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -144,6 +175,8 @@ export function useTransferOut(walletAddress: string | undefined) {
           v: Number(v),
           r,
           s,
+          pay_key,
+          tx_hash: sentHash,
         }),
       })
 

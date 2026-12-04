@@ -243,9 +243,14 @@ pub async fn start_endless(
     // wait on the relay.
     if let (Some(chain), Ok(addr)) = (state.chain.as_ref().cloned(), wallet.parse::<Address>()) {
         let mode = if season == CAMPAIGN_ENDLESS { "endless" } else { "seasonal" };
+        if chain.signed_records_live() {
+            let tx = chain.sign_attempt(crate::handlers::battles::uuid_to_bytes32(session_id), addr, mode);
+            crate::services::outbox::issue(&state.db, &tx, &wallet, json!({})).await;
+        } else {
         tokio::spawn(async move {
             let _ = chain.record_attempt(crate::handlers::battles::uuid_to_bytes32(session_id), addr, mode).await;
         });
+        }
     }
 
     state.endless_sessions.insert(session_id, EndlessSession {
@@ -361,9 +366,23 @@ pub async fn endless_wave(
         if let (Some(chain), Ok(addr)) = (state.chain.as_ref().cloned(), wallet.parse::<Address>()) {
             let db = state.db.clone();
             let (w, sid) = (wallet.clone(), body.session_id);
-            tokio::spawn(async move {
-                settle_endless_reward(&db, &chain, &w, sid, wave, addr, amount).await;
-            });
+            // Player-sent path: a signed claim from the Endless pool that the player's
+            // own wallet sends; credited by the outbox once it lands.
+            let signed = if chain.signed_records_live() {
+                let reference = ethers::utils::keccak256(format!("endless:{}:{}:{}", w, sid, wave).as_bytes());
+                chain.sign_reward(true, addr, amount, reference)
+            } else { None };
+            match signed {
+                Some(tx) => {
+                    crate::services::outbox::issue(&db, &tx, &w,
+                        json!({"source": "endless", "session_id": sid.to_string(), "wave": wave, "amount": amount})).await;
+                }
+                None => {
+                    tokio::spawn(async move {
+                        settle_endless_reward(&db, &chain, &w, sid, wave, addr, amount, None).await;
+                    });
+                }
+            }
         }
     }
 
@@ -638,6 +657,7 @@ pub async fn settle_endless_reward(
     wave: i32,
     addr: Address,
     amount: u64,
+    landed_tx: Option<String>,
 ) -> &'static str {
     let reference = ethers::utils::keccak256(
         format!("endless:{}:{}:{}", wallet, session_id, wave).as_bytes(),
@@ -645,7 +665,7 @@ pub async fn settle_endless_reward(
     let already_paid = chain.endless_ref_used(reference).await.unwrap_or(false);
     // Some(hash) = paid by THIS settle; None = landed in an earlier tx we no longer know.
     let result = if already_paid {
-        Ok(Some(None))
+        Ok(Some(landed_tx.clone()))
     } else {
         chain.distribute_endless_reward(addr, amount, reference).await.map(|r| r.map(Some))
     };
@@ -711,8 +731,10 @@ pub async fn sweep_endless_rewards(
     let rows: Vec<(Uuid, i32, String, i64)> = sqlx::query_as(
         "SELECT session_id, wave, wallet_address, amount
          FROM endless_rewards
-         WHERE status = 'failed'
-            OR (status = 'pending' AND created_at < now() - interval '5 minutes')
+         WHERE (status = 'failed'
+            OR (status = 'pending' AND created_at < now() - interval '5 minutes'))
+           -- Not while the player's own signed claim is still waiting (services/outbox.rs).
+           AND NOT EXISTS (SELECT 1 FROM onchain_outbox o WHERE o.status IN ('issued','player_sent','relaying') AND o.meta->>'source' = 'endless' AND o.meta->>'session_id' = endless_rewards.session_id::text AND (o.meta->>'wave')::int = endless_rewards.wave)
          ORDER BY created_at ASC
          LIMIT 25",
     )
@@ -722,7 +744,7 @@ pub async fn sweep_endless_rewards(
     let mut reconciled = 0u32;
     for (sid, wave, wallet, amount) in rows {
         let Ok(addr) = wallet.parse::<Address>() else { continue };
-        if settle_endless_reward(db, chain, &wallet, sid, wave, addr, amount.max(0) as u64).await == "paid" {
+        if settle_endless_reward(db, chain, &wallet, sid, wave, addr, amount.max(0) as u64, None).await == "paid" {
             reconciled += 1;
         }
     }
