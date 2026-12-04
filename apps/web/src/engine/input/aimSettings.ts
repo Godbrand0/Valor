@@ -38,9 +38,11 @@ export const AIM_DEFAULTS: AimSettings = {
 
 /** Touch-drag drain rate per second for each smoothing level (see LOOK_SMOOTH_RATE). */
 export const SMOOTH_RATE: Record<AimSmoothing, number> = {
-  responsive: 34,
-  balanced: 19,
-  smooth: 11,
+  responsive: 40,
+  // Was 19: a ~36 ms half-life that made swipes feel like they trailed the thumb.
+  // 28 (~25 ms) still irons out phone touch jitter but tracks the finger closely.
+  balanced: 28,
+  smooth: 14,
 };
 
 const KEY = 'valor_aim_settings';
@@ -79,4 +81,24 @@ export function loadAimSettings(): AimSettings {
 
 export function saveAimSettings(s: AimSettings): void {
   try { window.localStorage.setItem(KEY, JSON.stringify(s)); } catch { /* private mode */ }
+}
+
+/**
+ * Flick acceleration for touch look: how much a camera swipe is amplified by its
+ * SPEED. A slow drag (fine aim) turns exactly what the sensitivity says; a fast
+ * thumb flick turns up to FLICK_MAX_GAIN times more, so swinging round to a threat
+ * behind you is one flick instead of three. Play-testers found turning on a phone
+ * too slow — this keeps precise aim precise while making turns fast.
+ *
+ * `pxPerSec` is the finger's speed across the screen. Ramps smoothly from 1x at
+ * FLICK_START to FLICK_MAX_GAIN at FLICK_FULL (smoothstep, so there's no felt "kick").
+ */
+export const FLICK_START = 450;   // px/s — slower than this is aiming, not turning
+export const FLICK_FULL = 2200;   // px/s — a hard flick
+export const FLICK_MAX_GAIN = 2.2;
+export function touchFlickGain(pxPerSec: number): number {
+  if (!(pxPerSec > FLICK_START)) return 1;
+  const t = Math.min(1, (pxPerSec - FLICK_START) / (FLICK_FULL - FLICK_START));
+  const s = t * t * (3 - 2 * t);
+  return 1 + (FLICK_MAX_GAIN - 1) * s;
 }

@@ -445,7 +445,10 @@ export const GAUNTLET_MISSION: Mission = {
 export const ENDLESS_MISSION: Mission = {
   id: 'endless', zone: 'ASHFALL', op: 'ENDLESS', name: 'NO EXIT',
   brief: 'breach · clear · push forward · it does not end',
-  gun: AR, secondary: SMG, endless: true,
+  // Rifle + pistol: the swap is the classic primary ⇄ sidearm (a Glock-style
+  // pistol), not a second automatic. Shared by Endless, co-op and the Seasonal
+  // Campaign (SEASONAL_MISSION spreads this).
+  gun: AR, secondary: 'sidearm', endless: true,
   start: [0, -1.5], walls: [], cover: [], enemies: [], objectives: [],
 };
 

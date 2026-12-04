@@ -14,8 +14,8 @@ import { ImpactFX, type ImpactSurface } from '../vfx/ImpactFX';
 import { useImpactTextures } from '../vfx/useImpactTextures';
 import { DroppedWeapon } from '../vfx/DroppedWeapon';
 import {
-  FpsSim, FPS_TUNING,
-  xpForKill, rankForXp, xpIntoRank, xpBarSize, rankUpsBetween, gReward, careerXpFor, XP_REWARD, rayAABB, aabbOfCover, slideMove, type FpsInput, type Vec3, type Rank, type Attachment,
+  FpsSim, FPS_TUNING, SWAP_TIME,
+  xpForKill, rankForXp, xpIntoRank, xpBarSize, rankUpsBetween, gReward, careerXpFor, XP_REWARD, rayAABB, aabbOfCover, slideMove, type FpsInput, type Vec3, type CoverBox, type Rank, type Attachment,
 } from '../fps';
 import { RANK_COLORS } from '../../lib/constants';
 import { linesFor, SPEAKER_META, type PresenceLine, type PresenceTrigger } from '../story/presence';
@@ -34,13 +34,16 @@ import {
 import { dressingFor, dressingColliders, type PropSpec } from './setDressing';
 import { useSurvivalRearm, NeedArmError, type RearmAction } from '@/hooks/useSurvivalRearm';
 import { useGauntlet, type GauntletBoardRow, type SeasonInfo } from '@/hooks/useGauntlet';
-import { AIM_DEFAULTS, SENS_MIN, SENS_MAX, SMOOTH_RATE, loadAimSettings, saveAimSettings, type AimSettings, type AimSmoothing } from '../input/aimSettings';
+import { AIM_DEFAULTS, SENS_MIN, SENS_MAX, SMOOTH_RATE, touchFlickGain, loadAimSettings, saveAimSettings, type AimSettings, type AimSmoothing } from '../input/aimSettings';
 import { loadSoundSettings, saveSoundSettings, type SoundSettings } from '../audio/soundSettings';
 import { controlStyle, loadControlLayout, saveControlLayout, type ControlLayout } from '../input/controlLayout';
 import { ControlLayoutEditor } from '../ui/ControlLayoutEditor';
 import { placeCamera, aimPointInfo, aimDirFromEye, loadCameraView, saveCameraView, type CameraView } from '../camera/thirdPerson';
 import type { MoveDir } from '../animation/AnimationStateMachine';
 import { driveOperatorLocomotion, aimOperatorAlong, localToWorldXZ, worldToLocalFwdRight } from './operatorLocomotion';
+import { initialJumpState, stepJump, solidBoxesFor } from '../fps/jump';
+import { Outskirts } from './Outskirts';
+import type { OutskirtsStyle } from './outskirtsLayout';
 import { HEALTH_BAR_RANGE, HEALTH_BAR_Y, HEALTH_BAR_POOL, healthBarColor, healthBarScale, healthBarOpacity, stepDamageTrail } from './enemyHealthBar';
 
 /**
@@ -73,7 +76,11 @@ const LOOK_SENS = 0.0010;       // rad per mouse pixel — fine aim (was far too
 const KEY_LOOK = 0.9;           // rad/s for arrow-key look — small nudges
 const ADS_SENS = 0.55;          // look slows while aiming down sights (precision)
 const MOUSE_MAX_STEP = 90;      // clamp per-event mouse delta — kills pointer-lock spikes
-const TOUCH_LOOK_SENS = 0.0022; // rad per touch-drag pixel (mobile look)
+// rad per touch-drag pixel (mobile look). Was 0.0022, which play-testers found slow:
+// half a phone screen turned only ~45°. Fast flicks get more on top (touchFlickGain).
+const TOUCH_LOOK_SENS = 0.0031;
+/** Radio dialogue captions during a fight. Off: the story is voice-only. */
+const SHOW_STORY_CAPTIONS = false;
 // How fast the touch-drag buffer drains is now a player setting (AIM SMOOTHING); see
 // SMOOTH_RATE in ../input/aimSettings. 'balanced' is the old fixed rate of 19.
 // Look sensitivity, ADS and firing speed, invert-Y and smoothing all live in
@@ -556,7 +563,17 @@ export interface CoopRemoteInput {
 
 /** How one party member is aiming/firing/crouching — relayed by the host so
  *  every client can draw every teammate with the right pose and muzzle flashes. */
-export interface CoopPose { dirX: number; dirY: number; dirZ: number; firing: boolean; crouch: number }
+export interface CoopPose {
+  dirX: number; dirY: number; dirZ: number; firing: boolean; crouch: number;
+  /** Feet height above the floor (jumping, standing on a crate). Optional:
+   *  older clients don't send it, and 0 is right for them. */
+  feet?: number;
+}
+
+/** Feet height from a reported eye height and crouch — what a teammate's body
+ *  stands on, without needing them to send it separately. */
+const feetFromEye = (eyeY: number, crouch: number) =>
+  Math.max(0, eyeY - THREE.MathUtils.lerp(EYE_STAND, EYE_CROUCH, crouch));
 
 /** `FpsSim.snapshot()` plus the host's own world position — that class is
  *  headless and never owns camera/position state, only combat state, so a
@@ -719,6 +736,8 @@ interface Controls {
   reload: boolean;
   fireMode: boolean;
   swap: boolean;
+  /** Touch JUMP button press (edge, consumed each frame). */
+  jump: boolean;
   toggle: Attachment | null; // mobile attachment chip → toggle this
   // ── Assisted targeting (mobile) ──
   lockCycle: boolean;          // Target button tapped → acquire nearest / cycle to next
@@ -825,6 +844,10 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
     [mission, DRESSING],
   );
   const theme = themeForMission(mission);
+  const outskirtsStyle: OutskirtsStyle = mission.zone === 'PROVING GROUND' ? 'proving'
+    : mission.zone === 'THE RIFT' ? 'rift'
+    : mission.zone === 'SURVIVAL' || mission.survival ? 'survival'
+    : 'ashfall';
   const isFinale = !endless && mission.id === CAMPAIGN[CAMPAIGN.length - 1].id;
   const survival = !!mission.survival;
   const blackout = !!mission.blackout; // the Rift with NVG jammed — fight by muzzle-flash
@@ -895,6 +918,7 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
 
     const [sx, sz] = spawnPointFor(startZ);
     pos.current.set(sx, EYE_STAND, sz);
+    jumpState.current = initialJumpState(); feetVis.current = 0;
     yaw.current = 0; pitch.current = 0;
     rigCell.current = { x: NaN, z: NaN, sunZ: NaN }; // force the travelling rig to re-seat
     setGeoTick((t) => t + 1);
@@ -966,6 +990,8 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
   const recoilP = useRef(0);
   const recoilY = useRef(0);
   const pos = useRef(new THREE.Vector3(START[0], EYE_STAND, START[1]));
+  /** The viewer's Z, read by the scenery each frame (endless tiles follow it). */
+  const viewZOf = useCallback(() => pos.current.z, []);
   const adsCur = useRef(0);
   const leanCur = useRef(0);
   const crouchCur = useRef(0);
@@ -1215,6 +1241,24 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
   const swapRaise = useRef(0);          // 1 → 0 dip when a weapon is raised
   const wantSlot = useRef<number | null>(null); // 1/2 keys pick a slot
   const wantSwap = useRef(false);       // the swap key cycles
+  const wantJump = useRef(false);       // the jump key (edge, consumed each frame)
+  /** The vertical axis: feet height, vertical speed, grounded (see fps/jump). */
+  const jumpState = useRef(initialJumpState());
+  /** Feet height as the CAMERA shows it — follows jumpState.feetY, but eases out the
+   *  instant pop of a mantle or a step-up so the view never teleports. */
+  const feetVis = useRef(0);
+  /** A short downward dip of the view on landing, scaled by how hard you came down. */
+  const landDip = useRef(0);
+  /** A small forward nod of the view on landing (rad), decaying. */
+  const landNod = useRef(0);
+  /** The weapon lagging the body in the air: sinks as you rise, floats as you fall. */
+  const vmAirY = useRef(0);
+  /** Climb progress 0..1 while mantling (drives the view and the lowered weapon). */
+  const climbP = useRef(0);
+  /** Smoothed "how airborne" for the third-person body's tuck. */
+  const airAmt = useRef(0);
+  /** Co-op: each teammate's last drawn feet height, to tell when they're in the air. */
+  const mateFeet = useRef<Map<string, number>>(new Map());
   // ── Attachments (toggleable kit) ──
   const wantToggle = useRef<Attachment | null>(null);
   const nvgAmt = useRef(0);             // 0..1 night-vision blend (exposure + green)
@@ -1438,6 +1482,7 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
       if (e.code === 'Digit1') wantSlot.current = 0;       // primary
       if (e.code === 'Digit2') wantSlot.current = 1;       // sidearm slot
       if (e.code === 'KeyX') wantSwap.current = true;      // swap to the other weapon
+      if (e.code === 'KeyZ' && !e.repeat) wantJump.current = true; // jump (Space already fires)
       if (e.code === 'KeyN') wantToggle.current = 'nvg';   // night vision
       if (e.code === 'KeyF') wantToggle.current = 'light'; // flashlight
       if (e.code === 'KeyL') wantToggle.current = 'laser'; // laser sight
@@ -1550,7 +1595,9 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
         kills: sim.snapshot().stats.kills,
       };
     };
-    w.__valorWarp = (x: number, z: number) => { pos.current.set(x, EYE_STAND, z); };
+    w.__valorWarp = (x: number, z: number) => { pos.current.set(x, EYE_STAND, z); jumpState.current = initialJumpState(); feetVis.current = 0; };
+    w.__valorJump = () => { wantJump.current = true; };
+    w.__valorFeet = () => ({ ...jumpState.current, vis: feetVis.current });
     w.__valorSkipBriefing = () => { briefingUntil.current = 0; };
     w.__valorXp = () => ({ careerXp: careerXp.current, rank: rankForXp(careerXp.current), intoRank: xpIntoRank(careerXp.current) });
     w.__valorStory = () => ({ fired: [...storyFired.current], queued: voQueue.current.length });
@@ -1728,7 +1775,7 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
     {
       const cam = frame.camera;
       const vw = frame.size.width, vh = frame.size.height;
-      const eyeY = THREE.MathUtils.lerp(EYE_STAND, EYE_CROUCH, crouchCur.current);
+      const eyeY = feetVis.current + THREE.MathUtils.lerp(EYE_STAND, EYE_CROUCH, crouchCur.current);
       const px = pos.current.x, pz = pos.current.z;
 
       const project = (ex: number, ez: number): { x: number; y: number } | null => {
@@ -1811,7 +1858,7 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
     // targeting. Desktop keeps raw mouse aim (skill decides the hit). Skipped while a
     // hard lock is active — the lock already owns the aim.
     if (lowSpec && lockTarget.current == null && (ct.fire || adsCur.current > 0.35)) {
-      const eyeApprox = THREE.MathUtils.lerp(EYE_STAND, EYE_CROUCH, crouchCur.current);
+      const eyeApprox = feetVis.current + THREE.MathUtils.lerp(EYE_STAND, EYE_CROUCH, crouchCur.current);
       const px = pos.current.x, pz = pos.current.z;
       let bestDiff = 0.3; // ~17° acquisition cone
       let tYaw = 0, tPitch = 0, found = false;
@@ -1851,10 +1898,46 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
     if (adsCur.current > 0.5) speed = Math.min(speed, WALK * ADS_MOVE);
     const sinY = Math.sin(yaw.current), cosY = Math.cos(yaw.current);
     const [dx, dz] = localToWorldXZ(yaw.current, mf, ms);
-    let nx = pos.current.x + dx * speed * dt;
-    let nz = pos.current.z + dz * speed * dt;
-    ({ x: nx, z: nz } = clampAndSlide(pos.current.x, pos.current.z, nx, nz));
+    const js = jumpState.current;
+    // Mid-climb the climb owns the body (fps/jump): no steering until you're up.
+    const climbing = !!js.mantle;
+    let nx = pos.current.x + (climbing ? 0 : dx * speed * dt);
+    let nz = pos.current.z + (climbing ? 0 : dz * speed * dt);
+    // Only what stands taller than your feet (plus a step) is a wall: on top of a
+    // crate you walk across it and off its edge (see fps/jump).
+    const solid = solidBoxesFor(js.feetY, COLLIDERS);
+    if (!climbing) ({ x: nx, z: nz } = clampAndSlide(pos.current.x, pos.current.z, nx, nz, solid));
     pos.current.x = nx; pos.current.z = nz;
+    {
+      const jumpPress = (wantJump.current || ct.jump) && sim.playerAlive;
+      wantJump.current = false; ct.jump = false;
+      const jr = stepJump(js, dt, nx, nz, COLLIDERS, jumpPress, moving);
+      if (jr.pos) { pos.current.x = jr.pos.x; pos.current.z = jr.pos.z; }
+      if (jr.jumped) audio.footstep();
+      if (jr.mantled) audio.footstep();          // boots scuffing the face as you catch it
+      if (jr.landed || jr.climbed) {
+        audio.footstep();
+        // Landing weight: the view dips and nods, harder the faster you came down.
+        const hard = jr.climbed ? 0.6 : jr.fallSpeed;
+        landDip.current = Math.min(0.14, hard * 0.018);
+        landNod.current = Math.min(0.05, hard * 0.007);
+        if (jr.fallSpeed > 3) impactFx.scuff([pos.current.x, js.feetY, pos.current.z], 1.1);
+      }
+      // The camera follows the feet exactly in the air and through a climb (both
+      // are already smooth curves) and eases only a step up onto a kerb.
+      const gap = js.feetY - feetVis.current;
+      feetVis.current = !js.grounded || jr.climbed ? js.feetY
+        : Math.abs(gap) < 0.002 ? js.feetY
+        : feetVis.current + gap * (1 - Math.exp(-dt * 18));
+      landDip.current = Math.max(0, landDip.current - dt * 0.9);
+      landNod.current *= Math.exp(-dt * 9);
+      climbP.current = js.mantle ? js.mantle.t / js.mantle.dur : 0;
+      // Weapon inertia: it trails the body — sinks on the way up, floats on the way
+      // down — then settles. Clamped so a long fall can't push it off screen.
+      const vmTarget = js.grounded || js.mantle ? 0 : Math.max(-0.045, Math.min(0.04, -js.vy * 0.0065));
+      vmAirY.current += (vmTarget - vmAirY.current) * (1 - Math.exp(-dt * 14));
+      airAmt.current = js.grounded || js.mantle ? 0 : 1;
+    }
     if (moving) bobPhase.current += dt * (adsCur.current > 0.5 ? 6 : 9);
     if (moving && sim.time - footstepAt.current > (adsCur.current > 0.5 ? 0.62 : 0.42)) {
       audio.footstep();
@@ -1873,7 +1956,7 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
     const swayYaw = Math.sin(swayT.current * 0.63) * 0.0038 * swayAmt;
     const swayRoll = Math.sin(swayT.current * 0.51) * 0.0075 * swayAmt;
 
-    const eyeY = THREE.MathUtils.lerp(EYE_STAND, EYE_CROUCH, crouchCur.current)
+    const eyeY = feetVis.current - landDip.current + THREE.MathUtils.lerp(EYE_STAND, EYE_CROUCH, crouchCur.current)
       + Math.sin(swayT.current * 2.1) * 0.011 * swayAmt;
     const lean = leanCur.current;
     const cam = camera as THREE.PerspectiveCamera;
@@ -1882,7 +1965,7 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
     let leanX = lean * 0.45;
     for (let t = 1; t > 0.001; t -= 0.2) {
       const lx = leanX * t;
-      if (!blocked(pos.current.x + cosY * lx, pos.current.z - sinY * lx, 0.12)) { leanX = lx; break; }
+      if (!blocked(pos.current.x + cosY * lx, pos.current.z - sinY * lx, 0.12, solid)) { leanX = lx; break; }
       if (t - 0.2 <= 0.001) leanX = 0;
     }
     cam.position.set(
@@ -1891,10 +1974,14 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
       pos.current.z - sinY * leanX + shoveZ.current,
     );
     const sh = shake.current;
+    // Climbing: the view tips down toward your hands on the ledge and rolls a
+    // touch with the effort, then comes back up as you stand. Landing: a nod.
+    const climbArc = Math.sin(Math.PI * climbP.current);
     cam.rotation.set(
-      pitch.current + recoilP.current + swayPitch + staggerP.current + (Math.random() - 0.5) * sh * 0.5,
+      pitch.current + recoilP.current + swayPitch + staggerP.current + (Math.random() - 0.5) * sh * 0.5
+        - climbArc * 0.2 - landNod.current,
       yaw.current + recoilY.current + swayYaw + staggerY.current + (Math.random() - 0.5) * sh * 0.5,
-      -lean * 0.14 + swayRoll + (Math.random() - 0.5) * sh,
+      -lean * 0.14 + swayRoll + (Math.random() - 0.5) * sh + climbArc * 0.05,
       'YXZ',
     );
     const adsFov = THREE.MathUtils.lerp(55, 42, adsCur.current);
@@ -1967,7 +2054,8 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
      */
     const handsGroup = activeMesh.getObjectByName('hands');
     if (handsGroup) handsGroup.visible = adsCur.current < 0.45;
-    swapRaise.current = Math.max(0, swapRaise.current - dt * 2.4);
+    // Matches the sim's SWAP_TIME (0.18s): the new weapon is fully up the moment it can fire.
+    swapRaise.current = Math.max(0, swapRaise.current - dt / SWAP_TIME);
     const vm = vmRef.current;
     // While the weapon is on the deck it must not also be in your hands.
     if (vm) vm.visible = !dropPhysics.current.active && !tpp;
@@ -1977,7 +2065,11 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
       // bob: a gentle walk figure-8 on the viewmodel when moving
       local.x += Math.sin(bobPhase.current) * BOB * (moving ? 1 : 0);
       local.y += Math.abs(Math.cos(bobPhase.current)) * BOB * (moving ? 1 : 0);
-      local.y -= swapRaise.current * 0.22;                  // dips down as it's raised
+      local.y -= swapRaise.current * swapRaise.current * 0.22; // dips in from below, easing out as it settles
+      local.y += vmAirY.current;                            // trails the body in the air
+      // Hands are busy on the ledge: the weapon drops away and swings aside mid-climb.
+      const climbW = Math.sin(Math.PI * climbP.current);
+      local.y -= climbW * 0.2; local.x += climbW * 0.07;
       local.z += recoilP.current * 2.2; // kick back toward the camera on fire
       // WALL PULLBACK: retract the viewmodel toward the eye when a wall is close ahead,
       // so the barrel can't poke through geometry when you press up against it. Cast the
@@ -2012,15 +2104,18 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
     if (selfG) {
       selfG.visible = tpp && !dropPhysics.current.active;
       if (tpp) {
-        selfG.position.set(pos.current.x, 0, pos.current.z);
+        selfG.position.set(pos.current.x, feetVis.current, pos.current.z);
         // The rig faces +Z at rotation 0; the camera looks down -Z at yaw 0.
         selfG.rotation.set(0, yaw.current + Math.PI, 0);
         const rig = selfRig.current;
         if (rig) {
+          // In the air the legs stop running (the tuck is the jump); climbing has its own pose.
+          const inAir = airAmt.current > 0 || climbP.current > 0;
           selfMoveDir.current = driveOperatorLocomotion(rig, {
-            alive: selfAlive, fwd: moving ? mf : 0, right: moving ? ms : 0, speed,
+            alive: selfAlive, fwd: moving && !inAir ? mf : 0, right: moving && !inAir ? ms : 0, speed,
             crouch: crouchCur.current, ads: adsCur.current > 0.5,
           }, selfMoveDir.current);
+          rig.setAir(selfAlive ? airAmt.current : 0, selfAlive && climbP.current > 0 ? 1 : 0);
         }
         // Tracers, flash and laser come out of the rifle you can see.
         const bodyMuzzle = selfG.getObjectByName('muzzle');
@@ -2094,7 +2189,8 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
     if (wantToggle.current || ct.toggle) { sim.toggleAttachment(wantToggle.current ?? ct.toggle!); wantToggle.current = null; ct.toggle = null; }
     cam.getWorldDirection(fwd);
     const input: FpsInput = {
-      firing: held('Space') || mouseBtn.current.has(0) || ct.fire,
+      // Hands on a ledge can't fire.
+      firing: (held('Space') || mouseBtn.current.has(0) || ct.fire) && !jumpState.current.mantle,
       wantReload: wantReload.current,
       // Always from the EYE. In first person that IS the camera; in third person
       // the camera is behind you, and firing from it would let you shoot from a
@@ -2104,6 +2200,7 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
       adsFactor: adsCur.current,
       moving,
       crouched: crouchCur.current > 0.5,
+      airborne: !jumpState.current.grounded,
     };
     wantReload.current = false;
 
@@ -2319,12 +2416,12 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
       lastCoopBroadcastAt.current = now;
       const poses: Record<string, CoopPose> = {};
       for (const [wallet, peer] of coop.latestPeerInputs?.current ?? []) {
-        poses[wallet] = { dirX: peer.dirX, dirY: peer.dirY, dirZ: peer.dirZ, firing: !!peer.firing, crouch: peer.crouch ?? 0 };
+        poses[wallet] = { dirX: peer.dirX, dirY: peer.dirY, dirZ: peer.dirZ, firing: !!peer.firing, crouch: peer.crouch ?? 0, feet: feetFromEye(peer.y, peer.crouch ?? 0) };
       }
       coop.sendHostState?.({
         ...snap,
         hostPos: { x: eyeV.x, z: eyeV.z, eyeY: eyeV.y },
-        hostPose: { dirX: fwd.x, dirY: fwd.y, dirZ: fwd.z, firing: input.firing && snap.playerAlive, crouch: crouchCur.current },
+        hostPose: { dirX: fwd.x, dirY: fwd.y, dirZ: fwd.z, firing: input.firing && snap.playerAlive, crouch: crouchCur.current, feet: feetVis.current },
         poses,
       });
     }
@@ -2387,7 +2484,7 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
         for (const [wallet, peer] of coop.latestPeerInputs?.current ?? []) {
           const c = sim.getCombatant(wallet);
           seen.push({ id: wallet, src: peer, x: peer.x, z: peer.z, alive: c?.alive ?? true,
-            pose: { dirX: peer.dirX, dirY: peer.dirY, dirZ: peer.dirZ, firing: !!peer.firing, crouch: peer.crouch ?? 0 } });
+            pose: { dirX: peer.dirX, dirY: peer.dirY, dirZ: peer.dirZ, firing: !!peer.firing, crouch: peer.crouch ?? 0, feet: feetFromEye(peer.y, peer.crouch ?? 0) } });
         }
       } else {
         const hostSnap = coop.latestHostSnapshot?.current;
@@ -2429,7 +2526,9 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
         const rx = a.x + (b.x - a.x) * f;
         const rz = a.z + (b.z - a.z) * f;
         const pose = b.pose;
-        g.position.set(rx, 0, rz);
+        // Jumps and crate-tops travel with them, blended like their position.
+        const rf = (a.pose.feet ?? 0) + ((b.pose.feet ?? 0) - (a.pose.feet ?? 0)) * f;
+        g.position.set(rx, rf, rz);
 
         // Facing = where they aim (the rig faces +Z at rotation 0).
         const flat = Math.hypot(pose.dirX, pose.dirZ);
@@ -2453,11 +2552,17 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
           // Same body language as your own third-person soldier: strafes,
           // back-pedal, crouch and crouch-shuffle, clips paced to real speed.
           // The camera-convention helper wants yaw with 0 = -Z; the rig's is +Z.
-          const [fwdAmt, rightAmt] = speed > 0.25 ? worldToLocalFwdRight(yaw + Math.PI, v.x, v.z) : [0, 0];
+          // In the air? Their feet height is changing fast (a jump or a fall) —
+          // standing still on a crate top is not airborne.
+          const prevF = mateFeet.current.get(mate.id) ?? rf;
+          mateFeet.current.set(mate.id, rf);
+          const mateAir = Math.abs(rf - prevF) / Math.max(dt, 1e-3) > 0.6;
+          const [fwdAmt, rightAmt] = speed > 0.25 && !mateAir ? worldToLocalFwdRight(yaw + Math.PI, v.x, v.z) : [0, 0];
           mateDir.current.set(mate.id, driveOperatorLocomotion(rig, {
             alive: b.alive, fwd: fwdAmt / WALK, right: rightAmt / WALK, speed: WALK,
             crouch: pose.crouch, ads: false,
           }, mateDir.current.get(mate.id) ?? 'forward'));
+          rig.setAir(b.alive && mateAir ? 1 : 0, 0);
           // Their rifle points where they aim, up and down included.
           if (b.alive) aimOperatorAlong(rig, tmp.set(pose.dirX, pose.dirY, pose.dirZ)); else rig.setAim(null);
         }
@@ -3048,8 +3153,8 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
 
   // ── helpers bound to refs ──
   /** True if a point (inflated by `pad`) sits inside any wall or crate. */
-  function blocked(x: number, z: number, pad: number): boolean {
-    for (const c of COLLIDERS) {
+  function blocked(x: number, z: number, pad: number, boxes: readonly CoverBox[] = COLLIDERS): boolean {
+    for (const c of boxes) {
       if (Math.abs(x - c.x) < c.w / 2 + pad && Math.abs(z - c.z) < c.d / 2 + pad) return true;
     }
     return false;
@@ -3058,9 +3163,9 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
   /** Last-resort eject if the body is already buried in geometry (shoved off a corpse,
    *  clamped into a wall). Normal movement never reaches an inside state because
    *  slideMove blocks at the entry face; this only catches the degenerate cases. */
-  function ejectFromGeometry(x: number, z: number): { x: number; z: number } {
+  function ejectFromGeometry(x: number, z: number, boxes: readonly CoverBox[] = COLLIDERS): { x: number; z: number } {
     let cx = x, cz = z;
-    for (const c of COLLIDERS) {
+    for (const c of boxes) {
       const hx = c.w / 2 + PLAYER_R, hz = c.d / 2 + PLAYER_R;
       const dx = cx - c.x, dz = cz - c.z;
       if (Math.abs(dx) < hx && Math.abs(dz) < hz) {
@@ -3075,9 +3180,11 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
   /** Move the player from their CURRENT position (ox,oz) toward (x,z), sliding along
    *  walls so they can never pass through one. Takes the origin, not just the target,
    *  because blocking has to know which face the body is entering (see slideMove). */
-  function clampAndSlide(ox: number, oz: number, x: number, z: number): { x: number; z: number } {
+  function clampAndSlide(ox: number, oz: number, x: number, z: number, boxes: readonly CoverBox[] = COLLIDERS): { x: number; z: number } {
     // Swept slide against every wall + crate — solid, no tunnelling on a slow frame.
-    let [cx, cz] = slideMove(ox, oz, x, z, PLAYER_R, COLLIDERS);
+    // `boxes` is what's solid at the player's current FEET height: standing on a
+    // crate, the crate is floor and must not shove you off it.
+    let [cx, cz] = slideMove(ox, oz, x, z, PLAYER_R, boxes);
     if (endless) {
       // The endless chain runs toward -Z without end, so the authored arena box below
       // would pin the player at z = -17.6 and stall them in room 1. Bound them to the
@@ -3103,7 +3210,7 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
       if (d < rr && d > 1e-4) { cx = e.x + (dx / d) * rr; cz = e.z + (dz / d) * rr; }
     }
     // Being shoved off a body (or clamped) must not leave us inside a wall.
-    ({ x: cx, z: cz } = ejectFromGeometry(cx, cz));
+    ({ x: cx, z: cz } = ejectFromGeometry(cx, cz, boxes));
     return { x: cx, z: cz };
   }
 
@@ -3469,10 +3576,16 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
     if (voQueue.current.length && now >= voUntil.current) {
       const line = voQueue.current.shift()!;
       audio.vo(line.id, line.speaker);
-      const meta = SPEAKER_META[line.speaker];
-      if (h.subName) { h.subName.textContent = meta.name; h.subName.style.color = meta.color; }
-      if (h.subText) h.subText.textContent = line.text;
-      if (h.subWrap) h.subWrap.style.opacity = '1';
+      // Voice only — no on-screen caption. Players found the radio text covering
+      // the fight distracting, so the lines are heard, not shown. (The caption
+      // element is kept and simply never revealed; set SHOW_STORY_CAPTIONS to
+      // bring it back.)
+      if (SHOW_STORY_CAPTIONS) {
+        const meta = SPEAKER_META[line.speaker];
+        if (h.subName) { h.subName.textContent = meta.name; h.subName.style.color = meta.color; }
+        if (h.subText) h.subText.textContent = line.text;
+        if (h.subWrap) h.subWrap.style.opacity = '1';
+      }
       voStartedAt.current = now;
       voCurrentId.current = line.id;
       voUntil.current = now + Math.max(2.8, line.text.length * 0.055); // read-speed guess
@@ -3509,6 +3622,7 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
     completeAt.current = -99;
     advanced.current = false;
     pos.current.set(START[0], EYE_STAND, START[1]);
+    jumpState.current = initialJumpState(); feetVis.current = 0;
     yaw.current = 0; pitch.current = 0;
     vignetteHit.current = 0;
     if (hud.current.down) hud.current.down.style.opacity = '0';
@@ -3583,6 +3697,10 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
         <pointLight position={[0, 2.6, -4]} intensity={theme.practicalIntensity} distance={10} decay={2} color={theme.practical} />
         <pointLight position={[-3, 2.6, -13]} intensity={theme.practicalIntensity * 0.9} distance={9} decay={2} color={theme.practical} />
       </>}
+
+      {/* the land past the walls: hills rising above them, tree lines, houses, and
+          grass on the floor. Scenery only — nothing in it collides (see Outskirts). */}
+      <Outskirts style={outskirtsStyle} endless={endless} minimal={minimal} viewZ={viewZOf} />
 
       {/* burned ground */}
       {/* endless rides this plane along under the player (see the endless flow), so
@@ -4278,7 +4396,7 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
 
   // Mobile is a first-class target (Marvy's note): a left move-stick, a right
   // look-pad, and fire/ADS/reload buttons write into this, read by FpsWorld.
-  const controls = useRef<Controls>({ moveX: 0, moveY: 0, lookX: 0, lookY: 0, aim: loadAimSettings(), view: loadCameraView(), fire: false, ads: false, crouch: false, reload: false, fireMode: false, swap: false, toggle: null, lockCycle: false, tapAimX: null, tapAimY: null });
+  const controls = useRef<Controls>({ moveX: 0, moveY: 0, lookX: 0, lookY: 0, aim: loadAimSettings(), view: loadCameraView(), fire: false, ads: false, crouch: false, reload: false, fireMode: false, swap: false, jump: false, toggle: null, lockCycle: false, tapAimX: null, tapAimY: null });
   const audio = useMemo(() => new FpsAudio(), []);
   useEffect(() => () => audio.dispose(), [audio]);
 
@@ -4666,6 +4784,8 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
   };
   const lookId = useRef<number | null>(null);
   const lookLast = useRef({ x: 0, y: 0 });
+  const lookLastAt = useRef(0);   // when the last look-pad move arrived (ms)
+  const lookSpeed = useRef(0);    // smoothed finger speed on the look pad (px/s)
   // Tap-vs-drag on the aim surface: a short, still touch is a "tap an enemy to lock it";
   // anything that moves is a look-drag.
   const lookStartPos = useRef({ x: 0, y: 0, t: 0 });
@@ -4709,13 +4829,22 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
     const t = e.changedTouches[0];
     lookId.current = t.identifier;
     lookLast.current = { x: t.clientX, y: t.clientY };
+    lookLastAt.current = performance.now(); lookSpeed.current = 0;
     lookStartPos.current = { x: t.clientX, y: t.clientY, t: performance.now() };
     lookMoved.current = false;
   };
   const lookMove = (e: React.TouchEvent) => {
     for (const t of Array.from(e.changedTouches)) if (t.identifier === lookId.current) {
-      controls.current.lookX += t.clientX - lookLast.current.x;
-      controls.current.lookY += t.clientY - lookLast.current.y;
+      const ddx = t.clientX - lookLast.current.x, ddy = t.clientY - lookLast.current.y;
+      // Finger speed, smoothed over a few events so one noisy sample can't spike it.
+      const nowMs = performance.now();
+      const dtMs = Math.max(4, nowMs - lookLastAt.current);
+      lookLastAt.current = nowMs;
+      lookSpeed.current += (Math.hypot(ddx, ddy) / (dtMs / 1000) - lookSpeed.current) * 0.5;
+      // Fast flicks turn further (horizontal mostly — a flick up/down is rarely a turn).
+      const g = touchFlickGain(lookSpeed.current);
+      controls.current.lookX += ddx * g;
+      controls.current.lookY += ddy * (1 + (g - 1) * 0.35);
       lookLast.current = { x: t.clientX, y: t.clientY };
       if (Math.hypot(t.clientX - lookStartPos.current.x, t.clientY - lookStartPos.current.y) > 10) {
         lookMoved.current = true;
@@ -5103,7 +5232,7 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
         </div>
         {!isTouch && (
           <div style={{ position: 'absolute', right: 26, top: 20, fontSize: 11, lineHeight: 1.7, textAlign: 'right', color: '#c3d1de', textShadow: '0 0 4px #000', background: 'rgba(0,0,0,.4)', padding: '6px 10px', borderRadius: 4 }}>
-            WASD move · MOUSE / ARROWS look<br />SPACE fire · SHIFT ads · T target · Q/E lean · C crouch · R reload · B fire-mode<br />1 / 2 or X swap weapon · N nvg · F light · L laser · O optic · V view · M ops · ESC release mouse
+            WASD move · MOUSE / ARROWS look<br />SPACE fire · SHIFT ads · T target · Q/E lean · C crouch · Z jump · R reload · B fire-mode<br />1 / 2 or X swap weapon · N nvg · F light · L laser · O optic · V view · M ops · ESC release mouse
           </div>
         )}
 
@@ -5223,6 +5352,8 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
             onPointerLeave={(e) => { pressFx(e.currentTarget as HTMLElement, false, '#8fb8d0'); paintCrouchBtn(controls.current.crouch); }}
             onPointerCancel={(e) => { pressFx(e.currentTarget as HTMLElement, false, '#8fb8d0'); paintCrouchBtn(controls.current.crouch); }}
             style={{ ...touchBtn('#8fb8d0', 52), ...controlStyle('crouch', layout), fontSize: 9, letterSpacing: 0 }}>CROUCH</div>
+          <div {...tap('#7ee0ff', () => { controls.current.jump = true; })}
+            style={{ ...touchBtn('#7ee0ff', 52), ...controlStyle('jump', layout), fontSize: 10, letterSpacing: 0.5 }}>JUMP</div>
           {/* secondary actions — a slim column hugging the right edge, up off the gun */}
           <div {...tap('#ffb454', () => { controls.current.reload = true; })}
             style={{ ...touchBtn('#ffb454', 44), ...controlStyle('reload', layout) }}><Icon name="refresh" size={19} /></div>
