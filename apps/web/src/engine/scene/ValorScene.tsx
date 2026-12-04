@@ -798,7 +798,7 @@ function PerfHud({ hud }: { hud: React.MutableRefObject<Hud> }) {
   return null;
 }
 
-function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, onComplete, onDeath, pausedRef, gateRef, accountRank, accountXp, equippedGun, equippedAmmo, equippedMods, fieldKit, endlessOpts, coop, supplies, onSupplyUsed }: {
+function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, onComplete, onDeath, pausedRef, gateRef, accountRank, accountXp, equippedGun, equippedSidearm, equippedAmmo, equippedMods, fieldKit, endlessOpts, coop, supplies, onSupplyUsed }: {
   hud: React.MutableRefObject<Hud>; controls: React.MutableRefObject<Controls>;
   // lowSpec = touch device (drives touch input/aim-assist). lightFx = drop the
   // expensive postprocessing. minimal = the aggressive tier for a struggling
@@ -833,6 +833,7 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
   coop?: CoopOpts;
   supplies?: { plates: number; grenades: number };
   onSupplyUsed?: (kind: 'plate' | 'grenade') => void;
+  equippedSidearm?: GunId;
 }) {
   const { camera, gl, scene } = useThree();
   // Read at fight start only (a re-fetch mid-fight must not rebuild the sim).
@@ -861,7 +862,10 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
   const hasChosenGun = !!equippedGun && equippedGun !== STARTER_GUN_ID;
   const PRIMARY: GunId = hasChosenGun ? equippedGun! : mission.gun;
   const GUN = PRIMARY;
-  const LOADOUT = useMemo<GunId[]>(() => [PRIMARY, mission.secondary ?? 'sidearm'], [PRIMARY, mission.secondary]);
+  // The swap: an op's authored secondary (an SMG, a rifle) where it has one;
+  // otherwise YOUR pistol — the Longhorn if you equipped it, else the service sidearm.
+  const SECONDARY: GunId = mission.secondary && mission.secondary !== 'sidearm' ? mission.secondary : (equippedSidearm ?? 'sidearm');
+  const LOADOUT = useMemo<GunId[]>(() => [PRIMARY, SECONDARY], [PRIMARY, SECONDARY]);
   const endless = !!mission.endless;
   // In endless the collider set is LIVE: rooms are appended ahead of the player and
   // pruned behind them, so this array is mutated in place rather than rebuilt. Every
@@ -4641,7 +4645,11 @@ function GauntletRunController({ walletAddress }: { walletAddress: string }) {
   return null;
 }
 
-export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, resumeLevel, walletAddress, accountRank, accountXp, equippedGun, equippedAmmo, equippedMods, fieldKit, onExit, endless, seasonal, coop, supplies, onSupplyUsed }: {
+export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, resumeLevel, walletAddress, accountRank, accountXp, equippedGun, equippedSidearm, equippedAmmo, equippedMods, fieldKit, onExit, endless, seasonal, coop, supplies, onSupplyUsed }: {
+  /** The pistol the player swaps to (an equipped bought pistol, else the service
+   *  sidearm). Replaces the default sidearm swap; an op's authored secondary
+   *  (an SMG, a rifle) still wins. */
+  equippedSidearm?: GunId;
   /** Armor plates and grenades the player BOUGHT, brought into this fight (capped
    *  to what can be carried). Read once when a fight starts. */
   supplies?: { plates: number; grenades: number };
@@ -5307,7 +5315,7 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
         <AdaptiveDpr />
         {perfOn && <PerfHud hud={hud} />}
         <Suspense fallback={null}>
-          <FpsWorld key={`${mode}-${missionIndex}-${runNonce}`} hud={hud} controls={controls} audio={audio} lowSpec={isTouch} lightFx={lightFx} minimal={minimal} mission={mission} onComplete={handleComplete} onDeath={handleDeath} pausedRef={menuOpenRef} gateRef={gateRef} accountRank={accountRank} accountXp={accountXp} equippedGun={equippedGun} equippedAmmo={equippedAmmo} equippedMods={equippedMods} fieldKit={fieldKit} endlessOpts={mode === 'endless' ? endless : undefined} coop={mode === 'endless' ? coop : undefined} supplies={supplies} onSupplyUsed={onSupplyUsed} />
+          <FpsWorld key={`${mode}-${missionIndex}-${runNonce}`} hud={hud} controls={controls} audio={audio} lowSpec={isTouch} lightFx={lightFx} minimal={minimal} mission={mission} onComplete={handleComplete} onDeath={handleDeath} pausedRef={menuOpenRef} gateRef={gateRef} accountRank={accountRank} accountXp={accountXp} equippedGun={equippedGun} equippedSidearm={equippedSidearm} equippedAmmo={equippedAmmo} equippedMods={equippedMods} fieldKit={fieldKit} endlessOpts={mode === 'endless' ? endless : undefined} coop={mode === 'endless' ? coop : undefined} supplies={supplies} onSupplyUsed={onSupplyUsed} />
         </Suspense>
       </Canvas>
 

@@ -8,7 +8,7 @@ import { usePlayerStore } from '@/stores/usePlayerStore'
 import { useResolvedAuth } from '@/hooks/useResolvedAuth'
 import { useCoopSocket } from '@/hooks/useCoopSocket'
 import { useEndlessProgress } from '@/hooks/useEndlessProgress'
-import { equippedGunId, equippedAmmoId, equippedAttachments } from '@/lib/guns'
+import { equippedGunId, equippedSidearmId, equippedAmmoId, equippedAttachments } from '@/lib/guns'
 import { retryImport } from '@/lib/retryImport'
 import LoadingScreen from '@/components/ui/LoadingScreen'
 import type { CoopHostSnapshot, CoopOpts, CoopRemoteInput } from '@/engine/scene/ValorScene'
@@ -91,6 +91,7 @@ export default function CoopLobbyPage() {
   }, [searchParams])
 
   const equippedGun = useMemo(() => equippedGunId(inventory), [inventory])
+  const equippedSidearm = useMemo(() => equippedSidearmId(inventory), [inventory])
   const equippedAmmo = useMemo(() => equippedAmmoId(inventory), [inventory])
   const equippedMods = useMemo(() => equippedAttachments(inventory), [inventory])
 
@@ -208,6 +209,7 @@ export default function CoopLobbyPage() {
           accountRank={player?.rank}
           accountXp={player?.xp}
           equippedGun={equippedGun}
+          equippedSidearm={equippedSidearm}
           equippedAmmo={equippedAmmo}
           equippedMods={equippedMods}
           onExit={onExit}

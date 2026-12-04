@@ -11,7 +11,7 @@ import { useEndlessProgress } from '@/hooks/useEndlessProgress';
 import WaveBoard from '@/components/battle/WaveBoard';
 import { useMyGroup } from '@/hooks/useGroups';
 import IdentityVerification from '@/components/onboarding/IdentityVerification';
-import { equippedGunId, equippedAmmoId, equippedAttachments } from '@/lib/guns';
+import { equippedGunId, equippedSidearmId, equippedAmmoId, equippedAttachments } from '@/lib/guns';
 import { retryImport } from '@/lib/retryImport';
 import { AnimatePresence } from 'framer-motion';
 import LoadoutModal from '@/components/battle/LoadoutModal';
@@ -76,6 +76,7 @@ export default function SeasonalPage() {
   const [, setTick] = useState(0); // drives the once-a-second countdown re-render
 
   const equippedGun = useMemo(() => equippedGunId(inventory), [inventory]);
+  const equippedSidearm = useMemo(() => equippedSidearmId(inventory), [inventory]);
   const equippedAmmo = useMemo(() => equippedAmmoId(inventory), [inventory]);
   const equippedMods = useMemo(() => equippedAttachments(inventory), [inventory]);
 
@@ -140,6 +141,7 @@ export default function SeasonalPage() {
           accountRank={player.rank}
           accountXp={player.xp}
           equippedGun={equippedGun}
+          equippedSidearm={equippedSidearm}
           equippedAmmo={equippedAmmo}
           equippedMods={equippedMods}
           fieldKit={fieldKit}

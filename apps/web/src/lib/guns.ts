@@ -1,4 +1,5 @@
 import { STARTER_GUN_ID, type GunId } from '@/engine/combat'
+import { GUN_CLASS } from '@/engine/combat/GunStats'
 import {
   ATTACHMENT_CATALOG,
   type AmmoId,
@@ -52,9 +53,19 @@ export function isGunItem(itemId: string): boolean {
  * free starter sidearm. (Engine `GunStats` are looked up from the returned id.)
  */
 export function equippedGunId(inventory: InventoryItem[]): GunId {
-  const equipped = inventory.find((i) => i.equipped && ITEM_ID_TO_GUN[i.item_id])
+  // The PRIMARY: an equipped gun that isn't a pistol (pistols take the swap slot).
+  const equipped = inventory.find((i) => i.equipped && ITEM_ID_TO_GUN[i.item_id] && GUN_CLASS[ITEM_ID_TO_GUN[i.item_id]] !== 'pistol')
   return equipped ? ITEM_ID_TO_GUN[equipped.item_id] : STARTER_GUN_ID
 }
+
+/** The pistol you swap to: an equipped bought pistol, else the service sidearm. */
+export function equippedSidearmId(inventory: InventoryItem[]): GunId {
+  const equipped = inventory.find((i) => i.equipped && ITEM_ID_TO_GUN[i.item_id] && GUN_CLASS[ITEM_ID_TO_GUN[i.item_id]] === 'pistol')
+  return equipped ? ITEM_ID_TO_GUN[equipped.item_id] : 'sidearm'
+}
+
+/** Which loadout slot a gun takes: the pistol slot, or the primary. */
+export const gunSlot = (g: GunId): 'pistol' | 'primary' => (GUN_CLASS[g] === 'pistol' ? 'pistol' : 'primary')
 
 /**
  * Join between marketplace ammo/attachment items and the engine's typed Loadout

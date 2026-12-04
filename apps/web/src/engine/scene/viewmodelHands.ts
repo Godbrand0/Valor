@@ -67,7 +67,7 @@ export const WEAPON_VIEW: Record<GunId, { scale: number; z: number; y: number }>
   seraph_lmg:      { scale: 1.0, z: -0.03, y: 0.005 },
   ember_halo:      { scale: 1.0, z: -0.02, y: 0.008 },
   breacher:        { scale: 1.0, z: -0.04, y: 0.006 },  // long: pushed out so the muzzle clears frame
-  longhorn:        { scale: 1.0, z: 0.11, y: -0.018 },  // a big pistol, held in close
+  longhorn:        { scale: 1.12, z: 0.09, y: 0.035 },  // a big pistol: up into view, the cylinder and hammer on show
 };
 
 

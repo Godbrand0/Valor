@@ -7,7 +7,8 @@ import type { Item, InventoryItem } from '@/types'
 import { usePlayerStore } from '@/stores/usePlayerStore'
 import { useAchievements } from '@/hooks/useAchievements'
 import { useActiveWalletClient } from '@/hooks/useActiveWalletClient'
-import { PLAYER_SENT_PURCHASES, purchaseCalldata, trySendFromPlayer } from '@/lib/playerTx'
+import { PLAYER_SENT_PURCHASES, purchaseCalldata, trySendFromPlayer, newPayKey, trySendPoolPayment } from '@/lib/playerTx'
+import { useSpender } from '@/hooks/useTransferOut'
 import { chainSpendConfig } from '@/editions/chain'
 import { edition } from '@/editions'
 
@@ -61,6 +62,7 @@ export function usePurchaseItem(walletAddress: string | undefined) {
 
   const config = useConfig()
   const walletClient = useActiveWalletClient()
+  const { data: payee } = useSpender()
 
   const purchase = async (item: Item): Promise<string> => {
     if (!walletAddress) throw new Error('Not signed in')
@@ -76,6 +78,12 @@ export function usePurchaseItem(walletAddress: string | undefined) {
 
     const MARKETPLACE_CONTRACT = spend.marketplace
     const CURRENCY = spend.currency
+    // A gun with no on-chain listing (the class weapons) is paid straight to the
+    // reward pool, like a supply pack: the permit's spender is the payments
+    // spender (relay, or the pool once player payments are live), not the market.
+    const chargedOffchain = item.on_chain_id === null && item.category === 'weapon' && item.price_g > 0
+    if (chargedOffchain && !payee?.address) throw new Error('Purchases are unavailable right now')
+    const SPENDER = chargedOffchain ? payee!.address : MARKETPLACE_CONTRACT
 
     setPendingItemId(item.id)
     try {
@@ -117,7 +125,7 @@ export function usePurchaseItem(walletAddress: string | undefined) {
         primaryType: 'Permit',
         message: {
           owner:    walletAddress as `0x${string}`,
-          spender:  MARKETPLACE_CONTRACT,
+          spender:  SPENDER,
           value:    amount,
           nonce,
           deadline,
@@ -131,10 +139,19 @@ export function usePurchaseItem(walletAddress: string | undefined) {
       // gas), so the player is the transaction sender. Magic signs silently; an
       // external wallet shows one send prompt. If that is rejected or fails, the
       // permit is still unused and the relay sends it, as before.
-      const sentHash = PLAYER_SENT_PURCHASES && item.on_chain_id !== null
+      let pay_key: string | undefined
+      let sentHash = PLAYER_SENT_PURCHASES && item.on_chain_id !== null
         ? await trySendFromPlayer(walletClient, walletAddress as `0x${string}`, MARKETPLACE_CONTRACT,
             purchaseCalldata(walletAddress as `0x${string}`, BigInt(item.on_chain_id), deadline, Number(v), r, s))
         : undefined
+      // A charged off-chain gun with player payments live: the player's own wallet
+      // pays the pool; the server falls back to the relay with this permit.
+      if (chargedOffchain && payee?.kind === 'pool') {
+        pay_key = newPayKey()
+        sentHash = await trySendPoolPayment(walletClient, walletAddress as `0x${string}`, payee.address, {
+          purpose: 'item', key: pay_key, to: payee.address, amount, permitValue: amount, deadline, v: Number(v), r, s,
+        })
+      }
 
       // Send to backend — it verifies the player's tx, or relays purchaseWithPermit itself
       const res = await fetch(`${API}/items/${item.id}/purchase-relay`, {
@@ -147,6 +164,7 @@ export function usePurchaseItem(walletAddress: string | undefined) {
           r,
           s,
           tx_hash: sentHash,
+          pay_key,
         }),
       })
 
