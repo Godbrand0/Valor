@@ -110,7 +110,9 @@ const ROW_COLS: &str = "id, kind, record_id, wallet, to_addr, data, meta, status
 pub async fn pending_for(db: &sqlx::PgPool, wallet: &str) -> Vec<Value> {
     let rows: Vec<(Uuid, String, String, String, bool)> = sqlx::query_as(
         "SELECT id, kind, to_addr, data,
-                (kind = 'character' OR meta->>'player_sends' = 'true') AS player_sends
+                -- COALESCE: with no flag the comparison is NULL, not false, and a NULL here
+                -- fails the whole read (every player got an empty list on 2026-12-04).
+                COALESCE(kind = 'character' OR meta->>'player_sends' = 'true', false) AS player_sends
          FROM onchain_outbox
          WHERE wallet = $1 AND status = 'issued' AND created_at > now() - interval '6 days'
          ORDER BY created_at ASC LIMIT 50",
@@ -118,7 +120,10 @@ pub async fn pending_for(db: &sqlx::PgPool, wallet: &str) -> Vec<Value> {
     .bind(wallet)
     .fetch_all(db)
     .await
-    .unwrap_or_default();
+    .unwrap_or_else(|e| {
+        tracing::error!("outbox: pending list for {} failed: {}", wallet, e);
+        Vec::new()
+    });
     // `player_sends`: an external wallet sends this one itself (one prompt); every other
     // record it hands to the relay. Magic wallets send all of them, silently.
     rows.into_iter().map(|(id, kind, to, data, ps)| json!({"id": id, "kind": kind, "to": to, "data": data, "player_sends": ps})).collect()
