@@ -247,7 +247,8 @@ pub fn configure_routes(cfg: &mut web::ServiceConfig) {
         )
         .service(
             web::scope("/campaigns")
-                .route("/referrals/current", web::get().to(campaigns::current)),
+                .route("/referrals/current", web::get().to(campaigns::current))
+                .route("/referrals/all-time", web::get().to(campaigns::all_time)),
         )
         .service(
             web::scope("/ambassadors")

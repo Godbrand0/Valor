@@ -1,27 +1,21 @@
 'use client'
 
 import { AnimatePresence, motion } from 'framer-motion'
-import { Clock, Medal, Users } from 'lucide-react'
-import { useReferralCampaign } from '@/hooks/useReferralCampaign'
+import { Medal, Users } from 'lucide-react'
+import { useReferralLeaderboard } from '@/hooks/useReferralCampaign'
 
 interface Props { currentWallet: string | undefined }
 
 const MEDAL_COLOR = ['#FFD700', '#C0C0C0', '#CD7F32']
 const short = (w: string) => `${w.slice(0, 6)}…${w.slice(-4)}`
 
-function formatCountdown(endsAt: string): string {
-  const diff = new Date(endsAt).getTime() - Date.now()
-  if (diff <= 0) return 'Campaign ended'
-  const days = Math.floor(diff / 86_400_000)
-  if (days > 0) return `Ends in ${days}d ${Math.floor((diff % 86_400_000) / 3_600_000)}h`
-  const hours = Math.floor(diff / 3_600_000)
-  const minutes = Math.floor((diff % 3_600_000) / 60_000)
-  return `Ends in ${hours}h ${minutes}m`
-}
-
-export default function CampaignLeaderboardTable({ currentWallet }: Props) {
-  const { data, isLoading } = useReferralCampaign()
-  const campaign = data?.campaign ?? null
+/**
+ * A standing referral board — every verified referral ever recorded, always
+ * live. Unlike the old campaign board this is never tied to a start/end
+ * window, so there's always somewhere to see who's referring, campaign or not.
+ */
+export default function ReferralLeaderboardTable({ currentWallet }: Props) {
+  const { data, isLoading } = useReferralLeaderboard()
   const entries = data?.leaderboard ?? []
   const me = currentWallet?.toLowerCase()
   const myEntry = me ? entries.find(e => e.wallet_address.toLowerCase() === me) : undefined
@@ -36,33 +30,8 @@ export default function CampaignLeaderboardTable({ currentWallet }: Props) {
     )
   }
 
-  if (!campaign) {
-    return (
-      <div className="p-6 rounded-xl text-center text-slate-500 text-sm"
-        style={{ background: 'rgba(8,8,14,0.9)', border: '1px solid rgba(42,42,58,0.6)' }}>
-        No referral campaign is running right now.
-      </div>
-    )
-  }
-
   return (
     <div className="flex flex-col gap-3">
-      <div className="flex items-center justify-between gap-3 p-3 rounded-xl"
-        style={{ background: 'rgba(59,130,246,0.08)', border: '1px solid rgba(59,130,246,0.25)' }}>
-        <div className="min-w-0">
-          <p className="text-white font-black text-sm truncate">{campaign.name}</p>
-          <p className="text-slate-500 text-xs">
-            Referrals from {new Date(campaign.starts_at).toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' })} count toward this board
-          </p>
-        </div>
-        <div className="flex items-center gap-1.5 text-xs font-bold shrink-0" style={{ color: campaign.ended ? '#64748b' : '#3b82f6' }}>
-          <Clock size={13} />
-          {campaign.upcoming
-            ? `Starts ${new Date(campaign.starts_at).toLocaleDateString()}`
-            : formatCountdown(campaign.ends_at)}
-        </div>
-      </div>
-
       {myEntry && (
         <div className="p-3 rounded-xl text-sm font-black text-amber-400 text-center"
           style={{ background: 'rgba(234,179,8,0.08)', border: '1px solid rgba(234,179,8,0.25)' }}>
@@ -71,7 +40,7 @@ export default function CampaignLeaderboardTable({ currentWallet }: Props) {
       )}
 
       {entries.length === 0 ? (
-        <p className="text-slate-500 text-sm text-center py-6">No referrals yet this campaign — be the first to recruit.</p>
+        <p className="text-slate-500 text-sm text-center py-6">No referrals recorded yet — be the first to recruit.</p>
       ) : (
         <AnimatePresence initial={false}>
           {entries.map((e) => {
