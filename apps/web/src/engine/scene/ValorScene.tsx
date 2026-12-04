@@ -14,7 +14,7 @@ import { ImpactFX, type ImpactSurface } from '../vfx/ImpactFX';
 import { useImpactTextures } from '../vfx/useImpactTextures';
 import { DroppedWeapon } from '../vfx/DroppedWeapon';
 import {
-  FpsSim,
+  FpsSim, FPS_TUNING,
   xpForKill, rankForXp, xpIntoRank, xpBarSize, rankUpsBetween, gReward, careerXpFor, XP_REWARD, rayAABB, aabbOfCover, slideMove, type FpsInput, type Vec3, type Rank, type Attachment,
 } from '../fps';
 import { RANK_COLORS } from '../../lib/constants';
@@ -41,6 +41,7 @@ import { ControlLayoutEditor } from '../ui/ControlLayoutEditor';
 import { placeCamera, aimPointInfo, aimDirFromEye, loadCameraView, saveCameraView, type CameraView } from '../camera/thirdPerson';
 import type { MoveDir } from '../animation/AnimationStateMachine';
 import { driveOperatorLocomotion, aimOperatorAlong, localToWorldXZ, worldToLocalFwdRight } from './operatorLocomotion';
+import { HEALTH_BAR_RANGE, HEALTH_BAR_Y, HEALTH_BAR_POOL, healthBarColor, healthBarScale, healthBarOpacity, stepDamageTrail } from './enemyHealthBar';
 
 /**
  * Valor clone · slice 1 graybox (docs/the plan.md).
@@ -656,6 +657,10 @@ interface Hud {
   hitDir: HTMLDivElement | null;
   down: HTMLDivElement | null;
   arrows: Array<HTMLDivElement | null>;
+  /** Over-the-head enemy health bars: the bar, its pale damage trail, its fill. */
+  barRoot: Array<HTMLDivElement | null>;
+  barTrail: Array<HTMLDivElement | null>;
+  barFill: Array<HTMLDivElement | null>;
   objText: HTMLDivElement | null;
   survEnd: HTMLDivElement | null;
   survEndText: HTMLDivElement | null;
@@ -1645,6 +1650,10 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
   const arrowWp = useMemo(() => new THREE.Vector3(), []);
   const arrowCs = useMemo(() => new THREE.Vector3(), []);
   const lockVec = useMemo(() => new THREE.Vector3(), []); // scratch for world→screen projection
+  // Enemy health bars: each enemy's damage-trail value by id, and when they last ticked.
+  const barTrails = useRef<Map<number, number>>(new Map());
+  const barTickAt = useRef(0);
+  const barPicks = useRef<Array<{ i: number; dist: number }>>([]);
   const feel = GUN_FEEL[GUN];
 
   useFrame((frame, rawDt) => {
@@ -2555,6 +2564,69 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
           rig.setTint(e.phase >= 3 ? 0xff2a1e : 0x6a1414, Math.min(0.75, base + bossFlash.current * 0.35));
         } else rig.setTint(0x000000, 0);
       }
+    }
+
+    // ── enemy health bars ──
+    // A small bar over each enemy you can actually see, so you can tell who is
+    // nearly down. Only for the living, in range, on screen and in plain sight
+    // from the camera — a bar through a wall would give away where they are
+    // hiding. Bosses have their own big bar on the HUD. Nearest first, so the
+    // pool goes to the ones that matter.
+    {
+      const bars = hud.current.barRoot;
+      const barDt = Math.min(0.1, Math.max(0, now - barTickAt.current));
+      barTickAt.current = now;
+      const cover = sim.getCover();
+      const cx = cam.position.x, cy = cam.position.y, cz = cam.position.z;
+      const picks = barPicks.current;
+      picks.length = 0;
+      for (let i = 0; i < liveEnemies.length; i++) {
+        const e = liveEnemies[i];
+        if (!e.alive || e.boss || e.maxHp <= 0) continue;
+        const dist = Math.hypot(e.x - cx, e.z - cz);
+        if (dist > HEALTH_BAR_RANGE) continue;
+        picks.push({ i, dist });
+      }
+      picks.sort((a, b) => a.dist - b.dist);
+      const seen = new Set<number>();
+      let bi = 0;
+      for (const { i, dist } of picks) {
+        if (bi >= bars.length) break;
+        const e = liveEnemies[i];
+        arrowWp.set(e.x, HEALTH_BAR_Y, e.z);
+        arrowCs.copy(arrowWp).applyMatrix4(cam.matrixWorldInverse);
+        if (arrowCs.z > -0.3) continue; // behind the camera
+        // Line of sight from the camera to the head: any wall or crate in the
+        // way hides the bar.
+        const hx = e.x - cx, hy = FPS_TUNING.HEAD_Y - cy, hz = e.z - cz;
+        const hl = Math.hypot(hx, hy, hz) || 1;
+        const o: Vec3 = [cx, cy, cz], d: Vec3 = [hx / hl, hy / hl, hz / hl];
+        let blocked = false;
+        for (const c of cover) {
+          const t = rayAABB(o, d, aabbOfCover(c));
+          if (t !== null && t < hl - 0.35) { blocked = true; break; }
+        }
+        if (blocked) continue;
+        arrowWp.project(cam);
+        if (Math.abs(arrowWp.x) > 1.02 || arrowWp.y > 1.02 || arrowWp.y < -1.02) continue;
+        const el = bars[bi], fill = hud.current.barFill[bi], trailEl = hud.current.barTrail[bi];
+        bi++;
+        if (!el || !fill || !trailEl) continue;
+        const frac = Math.max(0, Math.min(1, e.hp / e.maxHp));
+        const trail = stepDamageTrail(barTrails.current.get(e.id) ?? frac, frac, barDt);
+        barTrails.current.set(e.id, trail);
+        seen.add(e.id);
+        el.style.opacity = String(healthBarOpacity(frac, dist));
+        el.style.left = `${(arrowWp.x * 0.5 + 0.5) * 100}%`;
+        el.style.top = `${(-arrowWp.y * 0.5 + 0.5) * 100}%`;
+        el.style.transform = `translate(-50%,-100%) scale(${healthBarScale(dist).toFixed(3)})`;
+        fill.style.width = `${(frac * 100).toFixed(1)}%`;
+        fill.style.background = healthBarColor(frac);
+        trailEl.style.width = `${(trail * 100).toFixed(1)}%`;
+      }
+      for (let j = bi; j < bars.length; j++) { const el = bars[j]; if (el) el.style.opacity = '0'; }
+      // Forget trails for enemies no longer shown, so one that reappears starts clean.
+      for (const id of barTrails.current.keys()) if (!seen.has(id)) barTrails.current.delete(id);
     }
 
     // ── low-HP heartbeat ── (effectiveSnap: real broadcast hp for a co-op
@@ -4193,6 +4265,7 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
     root: null, ammo: null, fireMode: null, weapon: null, loadout: null, attachments: null, nvgTint: null, scope: null, reload: null, reloadBar: null, reloadHint: null, hit: null,
     ch: { t: null, b: null, l: null, r: null, c: null }, lock: null, kills: null,
     healthFill: null, refills: null, vignette: null, hitDir: null, down: null, arrows: [],
+    barRoot: [], barTrail: [], barFill: [],
     objText: null, survEnd: null, survEndText: null, waveHud: null, waveLabel: null, waveRooms: null, waveDone: null, waveDoneText: null, waveDoneSub: null, objArrow: null, briefing: null, complete: null, perf: null,
     lockReticle: null,
     adsBtn: null,
@@ -4879,6 +4952,15 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
 
         {/* directional damage indicator */}
         <div ref={(r) => { hud.current.hitDir = r; }} style={{ position: 'absolute', left: '50%', top: '50%', width: 64, height: 300, marginLeft: -32, marginTop: -150, opacity: 0, pointerEvents: 'none', transformOrigin: '50% 50%', background: 'linear-gradient(to top, transparent 62%, rgba(255,64,44,.9) 100%)', transition: 'opacity .1s' }} />
+
+        {/* over-the-head enemy health bars (placed every frame — see "enemy health bars") */}
+        {Array.from({ length: HEALTH_BAR_POOL }, (_, i) => (
+          <div key={`hb${i}`} ref={(r) => { hud.current.barRoot[i] = r; }}
+            style={{ position: 'absolute', left: 0, top: 0, width: 46, height: 6, opacity: 0, pointerEvents: 'none', transformOrigin: '50% 100%', borderRadius: 3, background: 'rgba(6,8,12,.72)', boxShadow: '0 0 0 1px rgba(0,0,0,.85), 0 1px 4px rgba(0,0,0,.6)', overflow: 'hidden' }}>
+            <div ref={(r) => { hud.current.barTrail[i] = r; }} style={{ position: 'absolute', left: 0, top: 0, bottom: 0, width: '100%', background: 'rgba(255,240,220,.75)' }} />
+            <div ref={(r) => { hud.current.barFill[i] = r; }} style={{ position: 'absolute', left: 0, top: 0, bottom: 0, width: '100%', background: '#4ade80', boxShadow: 'inset 0 1px 0 rgba(255,255,255,.35)' }} />
+          </div>
+        ))}
 
         {/* off-screen threat arrows */}
         {[0, 1, 2, 3].map((i) => (
