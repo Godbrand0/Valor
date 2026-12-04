@@ -715,7 +715,8 @@ pub async fn create_player(
                         let class = player.character_class.clone().unwrap_or_default();
                         let id = ethers::utils::keccak256(format!("character:{}", wallet).as_bytes());
                         let tx = chain.sign_character(id, addr, &class, &player.character_name);
-                        crate::services::outbox::issue(&state.db, &tx, &wallet, json!({})).await;
+                        crate::services::outbox::issue_after(&state.db, &tx, &wallet, json!({}),
+                            crate::services::outbox::PLAYER_SENDS_GRACE_SECS).await;
                         return HttpResponse::Ok().json(player);
                     }
                     let addr_str = wallet.clone();

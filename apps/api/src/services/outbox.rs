@@ -32,6 +32,10 @@ const MAX_ATTEMPTS: i32 = 10;
 
 fn hex32(b: [u8; 32]) -> String { format!("0x{}", hex::encode(b)) }
 
+/// Grace for a record an external-wallet player signs by tapping the in-app "Sign" banner
+/// (their wallet can only be opened from a tap), so they have time to see it and tap.
+pub const PLAYER_SENDS_GRACE_SECS: i64 = 15 * 60;
+
 /// How long a winner gets to claim a prize themselves before the relay sends it.
 pub const PRIZE_GRACE_SECS: i64 = 24 * 60 * 60;
 
@@ -73,7 +77,7 @@ pub async fn issue_milestone(db: &sqlx::PgPool, chain: &ChainWriter, wallet: &st
     if !chain.signed_records_live() { return; }
     let Ok(addr) = wallet.parse::<Address>() else { return };
     let tx = chain.sign_attempt(ethers::utils::keccak256(key.as_bytes()), addr, mode);
-    issue(db, &tx, wallet, json!({"player_sends": true})).await;
+    issue_after(db, &tx, wallet, json!({"player_sends": true}), PLAYER_SENDS_GRACE_SECS).await;
 }
 
 /// Is this record still waiting in the outbox? The reward sweeps skip such rows so
