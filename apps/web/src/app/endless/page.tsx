@@ -130,7 +130,7 @@ export default function EndlessPage() {
           equippedAmmo={equippedAmmo}
           equippedMods={equippedMods}
           fieldKit={fieldKit}
-          onExit={() => setPlaying(false)}
+          onExit={() => { progress.exit(); setPlaying(false) }}
         />
       </div>
     );

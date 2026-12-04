@@ -192,6 +192,7 @@ pub fn configure_routes(cfg: &mut web::ServiceConfig) {
                 .route("/start", web::post().to(endless::start_endless))
                 .route("/wave", web::post().to(endless::endless_wave))
                 .route("/end", web::post().to(endless::end_endless))
+                .route("/exit", web::post().to(endless::exit_endless))
                 .route("/progress", web::get().to(endless::get_progress))
                 .route("/board", web::get().to(endless::get_board))
                 .route("/death", web::post().to(endless::record_death))

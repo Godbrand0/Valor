@@ -112,7 +112,7 @@ export default function SeasonalPage() {
 
   // Leaving banks nothing extra: every cleared wave was already saved as it happened,
   // so the board is up to date the moment they walk away.
-  const leave = useCallback(() => { setPhase('lobby'); void refresh(); }, [refresh]);
+  const leave = useCallback(() => { progress.exit(); setPhase('lobby'); void refresh(); }, [refresh, progress]);
 
   // Wait for auth status and playerSynced before redirecting — otherwise a hard
   // reload whose wallet-reconnect or player-sync hasn't landed yet gets mistaken
