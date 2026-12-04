@@ -42,7 +42,9 @@ export default function CommunityPicker() {
               <Link href={`/groups/${g.slug}`} className="block text-sm font-bold text-white truncate hover:text-amber-400">{g.name}</Link>
               {g.members >= 5 && <p className="text-[10px] text-slate-500">{g.members.toLocaleString()} members</p>}
             </div>
-            {joined ? (
+            {joined && mine.locked ? (
+              <span className="text-[10px] text-slate-500">Locked for {mine.locked.season}</span>
+            ) : joined ? (
               <button onClick={leave} disabled={busy !== null}
                 className="px-3 py-1.5 rounded-lg text-xs font-bold text-slate-300 border border-white/10 disabled:opacity-40">
                 {busy === 'leave' ? '…' : 'Leave'}

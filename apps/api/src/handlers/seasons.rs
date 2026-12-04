@@ -506,7 +506,7 @@ pub async fn payout(req: HttpRequest, state: web::Data<AppState>, path: web::Pat
     let attempted = rows.len();
     let mut paid = 0u32;
     for (wallet, amount) in rows {
-        if settle_season_payout(&state.db, &chain, season_id, &wallet, amount.max(0) as u64).await {
+        if settle_season_payout(&state.db, &chain, season_id, &wallet, amount.max(0) as u64, None).await {
             paid += 1;
         }
     }
@@ -528,12 +528,13 @@ pub async fn payout(req: HttpRequest, state: web::Data<AppState>, path: web::Pat
 /// Distribute one season prize on-chain + reconcile the row/ledger. Mirrors the
 /// first-clear bounty settle: an on-chain `ref` keyed to (season, wallet) makes every
 /// re-attempt idempotent, and an already-used ref reconciles to paid without gas.
-async fn settle_season_payout(
+pub(crate) async fn settle_season_payout(
     db: &sqlx::PgPool,
     chain: &crate::services::chain::ChainWriter,
     season_id: Uuid,
     wallet: &str,
     amount: u64,
+    landed_tx: Option<String>,
 ) -> bool {
     let Ok(addr) = wallet.parse::<Address>() else { return false; };
 
@@ -552,6 +553,29 @@ async fn settle_season_payout(
         left -= take;
     }
 
+
+    // Player-sent path: each unpaid chunk becomes a signed claim the winner's own
+    // wallet sends (services/outbox.rs); the relay sends it after a day if they
+    // haven't. While any chunk is still waiting, the prize isn't paid yet; once the
+    // last lands, the outbox calls back in here and the loop below reconciles it.
+    if chain.signed_records_live() {
+        let mut waiting = false;
+        for (i, chunk) in chunks.iter().enumerate() {
+            let reference = ethers::utils::keccak256(format!("season_payout:{}:{}:{}", season_id, wallet, i).as_bytes());
+            if chain.reward_ref_used(reference).await.unwrap_or(false) { continue; }
+            match chain.sign_reward(false, addr, *chunk, reference) {
+                Some(tx) => {
+                    crate::services::outbox::issue_after(db, &tx, wallet,
+                        serde_json::json!({"source": "season", "season_id": season_id.to_string(), "amount": chunk, "total": amount, "chunk": i}),
+                        crate::services::outbox::PRIZE_GRACE_SECS).await;
+                    waiting = true;
+                }
+                None => { waiting = false; break; } // pool missing / blocked: use the relay path below
+            }
+        }
+        if waiting { return false; }
+    }
+
     let mut last_hash: Option<String> = None;
     let mut all_ok = true;
     for (i, chunk) in chunks.iter().enumerate() {
@@ -561,7 +585,7 @@ async fn settle_season_payout(
         let already = chain.reward_ref_used(reference).await.unwrap_or(false);
         // Some(hash) = paid by THIS settle; None = landed in an earlier tx we no longer know.
         let result = if already {
-            Ok(Some(None))
+            Ok(Some(landed_tx.clone()))
         } else {
             chain.distribute_reward(addr, *chunk, reference).await.map(|r| r.map(Some))
         };
@@ -603,6 +627,16 @@ async fn settle_season_payout(
                 .bind(season_id).bind(wallet).execute(db).await;
             false
         }
+    }
+}
+
+/// Once no prize of the season is left unpaid, mark the season paid. Called when a
+/// player's own prize claim lands (services/outbox.rs).
+pub(crate) async fn mark_season_paid_if_done(db: &sqlx::PgPool, season_id: Uuid) {
+    let remaining: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM season_payouts WHERE season_id = $1 AND status <> 'paid'")
+        .bind(season_id).fetch_one(db).await.unwrap_or(1);
+    if remaining == 0 {
+        let _ = sqlx::query("UPDATE seasons SET payout_status = 'paid' WHERE id = $1").bind(season_id).execute(db).await;
     }
 }
 

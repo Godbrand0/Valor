@@ -111,6 +111,10 @@ export function useSurvivalRearm(walletAddress: string | undefined) {
         throw new NeedArmError()
       }
       if (!res.ok) throw new Error((body?.error as string) ?? 'Re-arm failed')
+      // The player's own wallet pays this re-arm through the pool in the background
+      // (components/layout/OnchainOutbox.tsx); nudge it to send now rather than at its
+      // next poll.
+      if (body?.player_pays) globalThis.dispatchEvent?.(new Event('valor:outbox'))
       return { cost_g: body.cost_g ?? 0, remaining_allowance_g: body.remaining_allowance_g ?? 0 }
     } finally {
       setPending(false)

@@ -12,6 +12,12 @@ export interface GroupInfo {
   name: string
 }
 
+/** Set while a group season runs: nobody can leave their group until it ends. */
+export interface GroupLock {
+  season: string
+  ends_at: string | null
+}
+
 export interface GroupPublic extends GroupInfo {
   description: string
   members: number
@@ -91,10 +97,11 @@ export function useMyGroup(wallet: string | undefined) {
 
   const query = useQuery({
     queryKey: key,
-    queryFn: async (): Promise<GroupInfo | null> => {
+    queryFn: async (): Promise<{ group: GroupInfo | null; locked: GroupLock | null }> => {
       const res = await fetch(`${API}/players/${wallet}/group`)
       if (!res.ok) throw new Error('Could not load group')
-      return (await res.json()).group ?? null
+      const json = await res.json()
+      return { group: json.group ?? null, locked: json.locked ?? null }
     },
     enabled: !!wallet,
     staleTime: 30_000,
@@ -117,13 +124,16 @@ export function useMyGroup(wallet: string | undefined) {
   const leave = useCallback(async () => {
     if (!wallet) return
     const res = await authedFetch(`/players/${wallet}/group`, { method: 'DELETE' }, wallet, walletClient)
-    if (!res.ok) throw new Error('Could not leave')
+    if (!res.ok) {
+      const json = await res.json().catch(() => ({}))
+      throw new Error((json as { error?: string }).error ?? 'Could not leave')
+    }
     await queryClient.invalidateQueries({ queryKey: key })
     await queryClient.invalidateQueries({ queryKey: ['group'] })
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [wallet, walletClient, queryClient])
 
-  return { group: query.data ?? null, loading: query.isLoading, join, leave }
+  return { group: query.data?.group ?? null, locked: query.data?.locked ?? null, loading: query.isLoading, join, leave }
 }
 
 // A join link followed before the player has a profile has to survive sign-in and

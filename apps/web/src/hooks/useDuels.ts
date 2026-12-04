@@ -7,7 +7,8 @@ import { readContract } from '@wagmi/core'
 import { parseUnits, parseSignature } from 'viem'
 import { G_TOKEN_ADDRESS } from '@/lib/constants'
 import { useActiveWalletClient } from '@/hooks/useActiveWalletClient'
-import { useRelayAddress } from '@/hooks/useTransferOut'
+import { useSpender } from '@/hooks/useTransferOut'
+import { newPayKey, trySendPoolPayment } from '@/lib/playerTx'
 import { magicCanSign, describeSigningError } from '@/lib/magic'
 import { useResolvedAuth } from '@/hooks/useResolvedAuth'
 import { requirePermitDomain } from '@/editions/chain'
@@ -53,6 +54,9 @@ export interface MyDuel {
   challenger_score: number | null
   opponent_score: number | null
   mode: DuelMode
+  /** Times each side restarted an unfinished wave-race run (see max_resumes). */
+  challenger_resumes?: number
+  opponent_resumes?: number
 }
 
 export interface DuelsList {
@@ -69,6 +73,14 @@ export interface DuelsList {
   max_stake_g: number
   /** House cut in basis points (50 = 0.5%). */
   house_cut_bps: number
+  /** Share of a staked duel kept when its challenger closes it before anyone accepts. */
+  cancel_fee_bps?: number
+  /** Share of each stake kept on a draw, an expired open duel, or one never played. */
+  no_result_fee_bps?: number
+  /** Open duels one player may have at once. */
+  max_open_duels?: number
+  /** Times a player may restart an unfinished wave-race run. */
+  max_resumes?: number
   /** The API accepts free (stake 0) duels. Absent on an older API — the UI then
    *  hides "Free", the same contract check `stake_tiers` already is. */
   free_allowed?: boolean
@@ -166,7 +178,8 @@ export function useDuels(walletAddress: string | undefined) {
   const queryClient = useQueryClient()
   const config = useConfig()
   const walletClient = useActiveWalletClient()
-  const { data: relayAddress } = useRelayAddress()
+  const { data: spender } = useSpender()
+  const relayAddress = spender?.address
   const { source } = useResolvedAuth()
   const [pending, setPending] = useState(false)
 
@@ -270,9 +283,21 @@ export function useDuels(walletAddress: string | undefined) {
     }
 
     const { v, r, s } = parseSignature(rawSig)
-    return { deadline: Number(deadline), v: Number(v), r, s }
+    const permit = { deadline: Number(deadline), v: Number(v), r, s }
+    // Player payments: the player's own wallet pays the stake through the pool, so it
+    // is their transaction. On any failure the server has the relay take it with this
+    // same permit; a stake paid for a refused duel is refunded.
+    if (spender?.kind === 'pool') {
+      const pay_key = newPayKey()
+      const tx_hash = await trySendPoolPayment(walletClient, walletAddress as `0x${string}`, spender.address, {
+        purpose: 'duel_stake', key: pay_key, to: spender.address, amount, permitValue: amount,
+        deadline, v: Number(v), r, s,
+      })
+      return { ...permit, pay_key, tx_hash }
+    }
+    return permit
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [walletAddress, walletClient, relayAddress, config, source])
+  }, [walletAddress, walletClient, spender, config, source])
 
   /** `invitedWallet` reserves the duel for one specific friend instead of
    *  opening it to anyone — see the `invited_wallet` column on the API side.
@@ -321,6 +346,18 @@ export function useDuels(walletAddress: string | undefined) {
     } finally { setPending(false) }
   }, [walletAddress, signStake, authedPost, refresh])
 
+  /** Play your wave-race run in a duel you left before finishing it: a fresh run on a
+   *  new token (the server caps how many times). */
+  const resumeDuel = useCallback(async (id: string): Promise<DuelRun> => {
+    if (!walletAddress) throw new Error('Not signed in')
+    setPending(true)
+    try {
+      const run = await authedPost<DuelRun>(`/duels/${id}/resume`, { wallet: walletAddress })
+      refresh()
+      return run
+    } finally { setPending(false) }
+  }, [walletAddress, authedPost, refresh])
+
   /**
    * Quick Match: take the oldest public Face-Off at this stake whose creator is
    * in the arena right now, or — if nobody is waiting — open one and wait to be
@@ -362,6 +399,6 @@ export function useDuels(walletAddress: string | undefined) {
     error: list.error instanceof Error ? list.error.message : null,
     pending,
     freeAllowed: list.data?.free_allowed === true,
-    createDuel, acceptDuel, quickMatch, submitScore, cancelDuel, refresh,
+    createDuel, acceptDuel, resumeDuel, quickMatch, submitScore, cancelDuel, refresh,
   }
 }

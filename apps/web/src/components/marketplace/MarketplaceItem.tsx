@@ -8,6 +8,8 @@ import type { Item } from '@/types'
 import { ITEM_RARITY_COLORS } from '@/lib/constants'
 import { formatGDollarNumber } from '@/utils/format'
 import { usePurchaseItem } from '@/hooks/useMarketplace'
+import { useEquipItem } from '@/hooks/useEquipItem'
+import { equipPlan } from '@/lib/guns'
 import { usePlayerStore } from '@/stores/usePlayerStore'
 import { edition } from '@/editions'
 import { useGBalance } from '@/hooks/useGBalance'
@@ -91,7 +93,14 @@ export default function MarketplaceItem({ item, walletAddress }: Props) {
   const isLimited    = item.total_supply !== null
   const isSoldOut    = isLimited && (item.remaining_supply ?? 0) <= 0
   const isPending    = pendingItemId === item.id
-  const alreadyOwned = inventory.some((i) => i.item_id === item.id)
+  const owned        = inventory.find((i) => i.item_id === item.id)
+  const alreadyOwned = owned !== undefined
+  // Guns, ammo and attachments get a one-tap Equip once owned (just bought,
+  // gifted, or bought from another player) — no trip to the Loadout needed.
+  const equippable   = alreadyOwned && equipPlan(inventory, item.id) !== null
+  const { equip, pendingId: equipPendingId } = useEquipItem(walletAddress)
+  const equipping    = equipPendingId === item.id
+  const [equipFailed, setEquipFailed] = useState(false)
 
   async function handleConfirm() {
     setError(null)
@@ -232,15 +241,35 @@ export default function MarketplaceItem({ item, walletAddress }: Props) {
         </div>
 
         {error && <p className="text-red-400 text-xs">{error}</p>}
+        {equipFailed && <p className="text-red-400 text-xs">Couldn&apos;t equip it. Try again, or use the Loadout.</p>}
         {purchased && (
           <p className="text-green-400 text-xs">✓ Purchased</p>
         )}
 
         {/* Action button — plus Gift, which works whether or not you own it */}
         <div className="flex gap-2">
-        {alreadyOwned ? (
-          <div className="flex-1 py-2 text-center text-xs font-bold text-green-400 bg-green-500/10 rounded-lg border border-green-500/20">
-            ✓ Owned
+        {alreadyOwned && owned?.equipped && equippable ? (
+          <div className="flex-1 py-2 text-center text-xs font-bold rounded-lg border"
+            style={{ color: rarityColor, background: `${rarityColor}14`, borderColor: `${rarityColor}40` }}>
+            ✓ Equipped
+          </div>
+        ) : alreadyOwned ? (
+          <div className="flex-1 flex gap-2">
+            <div className="flex-1 py-2 text-center text-xs font-bold text-green-400 bg-green-500/10 rounded-lg border border-green-500/20">
+              ✓ Owned
+            </div>
+            {equippable && (
+              <motion.button
+                onClick={async () => { setEquipFailed(false); if (!(await equip(item.id))) setEquipFailed(true) }}
+                disabled={equipping}
+                whileTap={{ scale: 0.95 }}
+                aria-label={`Equip ${item.name}`}
+                className="shrink-0 px-3 rounded-lg text-xs font-black text-black disabled:opacity-60"
+                style={{ background: rarityColor }}
+              >
+                {equipping ? 'Equipping…' : 'Equip'}
+              </motion.button>
+            )}
           </div>
         ) : (
           <motion.button
