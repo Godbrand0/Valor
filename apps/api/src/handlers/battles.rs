@@ -629,6 +629,11 @@ async fn finalize_fight(
     let battle_id = Uuid::new_v4();
     let winner = if won { wallet } else { "bot" };
     persist_battle(state, battle_id, wallet, "bot", Some(winner), award.xp_earned, 0, true, rounds_data, record_on_chain, mode, COUNTS).await;
+    // The player's own "run finished" record for this fight (sent even on an external wallet).
+    if let Some(chain) = state.chain.as_ref() {
+        crate::services::outbox::issue_milestone(&state.db, chain, wallet,
+            &format!("run_finish:fight:{}", battle_id), "run_finish").await;
+    }
     Ok(FightOutcome {
         won,
         xp_earned: award.xp_earned,

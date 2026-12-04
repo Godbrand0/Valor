@@ -65,6 +65,17 @@ pub async fn issue_after(db: &sqlx::PgPool, tx: &SignedTx, wallet: &str, meta: V
     }
 }
 
+/// A record the player's OWN wallet should send even on an external wallet (MetaMask,
+/// WalletConnect), where every send is a prompt: one per run or duel step, so the
+/// player counts as active; the per-wave records stay with the relay for them.
+/// An AttemptStarted with `mode` (e.g. `run_finish`), keyed by `key` so it lands once.
+pub async fn issue_milestone(db: &sqlx::PgPool, chain: &ChainWriter, wallet: &str, key: &str, mode: &str) {
+    if !chain.signed_records_live() { return; }
+    let Ok(addr) = wallet.parse::<Address>() else { return };
+    let tx = chain.sign_attempt(ethers::utils::keccak256(key.as_bytes()), addr, mode);
+    issue(db, &tx, wallet, json!({"player_sends": true})).await;
+}
+
 /// Is this record still waiting in the outbox? The reward sweeps skip such rows so
 /// they never race a player who is about to send it.
 pub async fn is_open(db: &sqlx::PgPool, kind: SignedKind, id: [u8; 32]) -> bool {
@@ -97,8 +108,10 @@ const ROW_COLS: &str = "id, kind, record_id, wallet, to_addr, data, meta, status
 
 /// The records a wallet should send now, oldest first.
 pub async fn pending_for(db: &sqlx::PgPool, wallet: &str) -> Vec<Value> {
-    let rows: Vec<(Uuid, String, String, String)> = sqlx::query_as(
-        "SELECT id, kind, to_addr, data FROM onchain_outbox
+    let rows: Vec<(Uuid, String, String, String, bool)> = sqlx::query_as(
+        "SELECT id, kind, to_addr, data,
+                (kind = 'character' OR meta->>'player_sends' = 'true') AS player_sends
+         FROM onchain_outbox
          WHERE wallet = $1 AND status = 'issued' AND created_at > now() - interval '6 days'
          ORDER BY created_at ASC LIMIT 50",
     )
@@ -106,7 +119,9 @@ pub async fn pending_for(db: &sqlx::PgPool, wallet: &str) -> Vec<Value> {
     .fetch_all(db)
     .await
     .unwrap_or_default();
-    rows.into_iter().map(|(id, kind, to, data)| json!({"id": id, "kind": kind, "to": to, "data": data})).collect()
+    // `player_sends`: an external wallet sends this one itself (one prompt); every other
+    // record it hands to the relay. Magic wallets send all of them, silently.
+    rows.into_iter().map(|(id, kind, to, data, ps)| json!({"id": id, "kind": kind, "to": to, "data": data, "player_sends": ps})).collect()
 }
 
 /// The player's wallet sent the record; remember its hash. Only the owning wallet

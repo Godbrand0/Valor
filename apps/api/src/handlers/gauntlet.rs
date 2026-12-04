@@ -252,6 +252,12 @@ pub async fn submit_run(state: web::Data<AppState>, req: HttpRequest, body: web:
         false, // does not count toward wins/losses, same as Endless wave-clears
     ).await;
 
+    // The player's own "run finished" record (sent even on an external wallet).
+    if let Some(chain) = state.chain.as_ref() {
+        crate::services::outbox::issue_milestone(&state.db, chain, &wallet,
+            &format!("run_finish:gauntlet:{}", body.run_token), "run_finish").await;
+    }
+
     // Their best this season, for the result screen.
     let best: i32 = sqlx::query_scalar(
         "SELECT COALESCE(MAX(waves), 0) FROM survival_runs WHERE wallet_address = $1 AND status = 'submitted' AND week_key = $2",

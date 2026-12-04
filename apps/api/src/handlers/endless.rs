@@ -578,12 +578,20 @@ pub async fn record_death(state: web::Data<AppState>, body: web::Json<DeathReque
     let wallet = normalize_wallet(&body.wallet);
     let season = body.season_id.unwrap_or(CAMPAIGN_ENDLESS);
 
-    let _ = sqlx::query(
+    let deaths: Option<i32> = sqlx::query_scalar(
         "UPDATE endless_progress SET deaths = deaths + 1, updated_at = now()
-         WHERE wallet_address = $1 AND season_id = $2",
+         WHERE wallet_address = $1 AND season_id = $2
+         RETURNING deaths",
     )
     .bind(&wallet).bind(season)
-    .execute(&state.db).await;
+    .fetch_optional(&state.db).await.ok().flatten();
+
+    // A death ends the run: the player's own "run finished" record (one per death, so
+    // one per run), which they send even on an external wallet so they count as active.
+    if let (Some(chain), Some(d)) = (state.chain.as_ref(), deaths) {
+        crate::services::outbox::issue_milestone(&state.db, chain, &wallet,
+            &format!("run_finish:{}:{}:{}", wallet, season, d), "run_finish").await;
+    }
 
     // Dying IS playing. This path writes a battle row but never calls
     // award_player — which is the only thing that advances last_active — so a
