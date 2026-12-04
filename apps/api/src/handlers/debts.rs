@@ -54,6 +54,12 @@ pub struct SettleRequest {
     pub v: u8,
     pub r: String,
     pub s: String,
+    /// Player payments (services/payments.rs): the client's key, and the hash if the
+    /// player's own wallet already sent it.
+    #[serde(default)]
+    pub pay_key: Option<String>,
+    #[serde(default)]
+    pub tx_hash: Option<String>,
 }
 
 // ── POST /players/{wallet}/settle-debt ────────────────────────────────────────
@@ -109,18 +115,34 @@ pub async fn settle_debt(
         None => return HttpResponse::ServiceUnavailable().json(json!({"error": "Reward pool not configured"})),
     };
 
-    // Move the G$: player → reward pool (recirculates as prize money).
-    let hash = match chain
-        .transfer_g_for(from, pool, owed_wei, body.deadline, body.v, &body.r, &body.s)
-        .await
-    {
-        Ok(h) => h,
-        Err(e) => {
-            tracing::warn!("settle-debt transfer failed for {}: {}", wallet, e);
-            return HttpResponse::BadRequest().json(json!({"error": e}));
+    // Move the G$: player → reward pool (recirculates as prize money). With player
+    // payments live, the player's own wallet pays through the pool (services/payments.rs).
+    let hash_str = if chain.payments_live() {
+        let key = body.pay_key.clone().filter(|k| crate::services::payments::valid_key(k))
+            .unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
+        let signed = crate::services::payments::Permit { value: owed_wei, deadline: body.deadline, v: body.v, r: &body.r, s: &body.s };
+        match crate::services::payments::take(
+            &state.db, chain, "debt", &wallet, &key, pool, owed_wei, Address::zero(), U256::zero(),
+            body.tx_hash.as_deref(), &signed,
+        ).await {
+            Ok(h) => h,
+            Err(e) => {
+                tracing::warn!("settle-debt payment failed for {}: {}", wallet, e);
+                return HttpResponse::BadRequest().json(json!({"error": e}));
+            }
+        }
+    } else {
+        match chain
+            .transfer_g_for(from, pool, owed_wei, body.deadline, body.v, &body.r, &body.s)
+            .await
+        {
+            Ok(h) => format!("{:?}", h),
+            Err(e) => {
+                tracing::warn!("settle-debt transfer failed for {}: {}", wallet, e);
+                return HttpResponse::BadRequest().json(json!({"error": e}));
+            }
         }
     };
-    let hash_str = format!("{:?}", hash);
 
     // The G$ moved — clear the debt and record the real spend. Both are best-effort
     // after the confirmed transfer (mirrors the rest of the codebase's post-tx writes).

@@ -156,16 +156,25 @@ pub async fn rearm(state: web::Data<AppState>, req: HttpRequest, body: web::Json
 
     let need = g_wei(cost);
 
+    // Re-arms granted but not yet paid on-chain still draw on the allowance and
+    // balance, so count them before granting another.
+    let pending_g: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(amount), 0)::bigint FROM survival_rearms WHERE wallet_address = $1 AND status = 'pending'
+           AND created_at > now() - interval '1 day'",
+    )
+    .bind(&wallet).fetch_one(&state.db).await.unwrap_or(0);
+    let pending = g_wei(pending_g.max(0) as u64);
+
     // Gate on the LIVE on-chain allowance + balance before charging. Insufficient
     // allowance means their session cap is used up → the client re-arms the session.
-    let allowance = chain.g_allowance(owner).await.unwrap_or_else(|_| U256::zero());
+    let allowance = chain.g_allowance(owner).await.unwrap_or_else(|_| U256::zero()).saturating_sub(pending);
     if allowance < need {
         return HttpResponse::PaymentRequired().json(json!({
             "error": "Session allowance used up — arm more G$ to keep re-arming",
             "need_arm": true, "cost_g": cost,
         }));
     }
-    let balance = chain.g_balance(owner).await.unwrap_or_else(|_| U256::zero());
+    let balance = chain.g_balance(owner).await.unwrap_or_else(|_| U256::zero()).saturating_sub(pending);
     if balance < need {
         return HttpResponse::PaymentRequired().json(json!({
             "error": "Not enough G$ for this re-arm", "cost_g": cost,
@@ -196,6 +205,25 @@ pub async fn rearm(state: web::Data<AppState>, req: HttpRequest, body: web::Json
             })),
             _ => HttpResponse::Conflict().json(json!({"error": "Re-arm already in progress — use a fresh ref"})),
         };
+    }
+
+    // Player payments: grant now, and queue the payment for the player's own wallet to
+    // make through the pool from the allowance they armed (services/outbox.rs). If they
+    // don't within a short grace, the relay takes it from that same allowance.
+    if chain.payments_live() {
+        let reference = crate::services::payments::payment_ref("rearm", &wallet, &body.ref_id);
+        if let Some((tx, relay_data)) = chain.payment_from_allowance(owner, pool, need, reference) {
+            crate::services::outbox::issue_after(&state.db, &tx, &wallet, json!({
+                "purpose": "rearm", "ref_id": body.ref_id, "amount": cost,
+                "relay_data": format!("0x{}", hex::encode(&relay_data)),
+            }), 90).await;
+            tracing::info!("survival re-arm granted: {} {} wave{} -{} G$ (player pays)", wallet, body.action, body.wave, cost);
+            let remaining = ((allowance - need) / U256::exp10(18)).as_u64();
+            return HttpResponse::Ok().json(json!({
+                "ok": true, "action": body.action, "cost_g": cost,
+                "tx_hash": serde_json::Value::Null, "remaining_allowance_g": remaining, "player_pays": true,
+            }));
+        }
     }
 
     match chain.spend_rearm(owner, pool, need).await {
