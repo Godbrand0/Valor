@@ -13,7 +13,7 @@ import type { CSSProperties } from 'react';
  * the stock layout renders exactly as it did before this existed.
  */
 
-export type ControlId = 'move' | 'fire' | 'target' | 'ads' | 'crouch' | 'reload' | 'swap' | 'fireMode' | 'view';
+export type ControlId = 'move' | 'fire' | 'target' | 'ads' | 'crouch' | 'reload' | 'swap' | 'fireMode' | 'view' | 'jump';
 
 export interface ControlPlacement {
   /** Centre X as a fraction of viewport width (0..1). */
@@ -47,6 +47,8 @@ export const CONTROL_DEFS: Record<ControlId, ControlDef> = {
   target: { label: 'TARGET', size: 60, side: 'right', edge: 108, bottom: 92 },
   ads: { label: 'ADS', size: 52, side: 'right', edge: 108, bottom: 30 },
   crouch: { label: 'CROUCH', size: 52, side: 'right', edge: 170, bottom: 30 },
+  /** Above CROUCH, left of TARGET: the right thumb rolls up off ADS/CROUCH onto it. */
+  jump: { label: 'JUMP', size: 52, side: 'right', edge: 176, bottom: 96 },
   reload: { label: 'RELOAD', size: 44, side: 'right', edge: 22, bottom: 116 },
   swap: { label: 'SWAP', size: 44, side: 'right', edge: 22, bottom: 170 },
   fireMode: { label: 'MODE', size: 42, side: 'right', edge: 24, bottom: 222 },

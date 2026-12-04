@@ -86,3 +86,21 @@ describe('control layout', () => {
     expect(loadControlLayout()).toEqual(l);
   });
 });
+
+describe('touch flick acceleration', () => {
+  it('slow drags are 1:1, hard flicks turn up to the max, and it rises smoothly between', async () => {
+    const { touchFlickGain, FLICK_START, FLICK_FULL, FLICK_MAX_GAIN } = await import('../aimSettings');
+    expect(touchFlickGain(0)).toBe(1);
+    expect(touchFlickGain(FLICK_START)).toBe(1);
+    expect(touchFlickGain(FLICK_FULL)).toBeCloseTo(FLICK_MAX_GAIN);
+    expect(touchFlickGain(FLICK_FULL * 5)).toBeCloseTo(FLICK_MAX_GAIN);
+    let prev = 1;
+    for (let v = FLICK_START; v <= FLICK_FULL; v += 50) {
+      const g = touchFlickGain(v);
+      expect(g).toBeGreaterThanOrEqual(prev);
+      expect(g - prev).toBeLessThan(0.12); // no felt kick
+      prev = g;
+    }
+    expect(touchFlickGain(NaN)).toBe(1);
+  });
+});

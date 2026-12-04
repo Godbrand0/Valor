@@ -119,6 +119,9 @@ export interface FpsInput {
   adsFactor: number; // 0 hip .. 1 fully aimed
   moving: boolean;
   crouched: boolean;
+  /** Mid-jump (or falling off a ledge). A body in the air is a hard target: enemy
+   *  rounds aimed at the LOCAL player open their cone by ENEMY.AIRBORNE_SPREAD. */
+  airborne?: boolean;
 }
 
 export type FpsEvent =
@@ -164,8 +167,11 @@ export type Attachment = 'laser' | 'optic' | 'nvg' | 'light';
 
 export type FireMode = 'semi' | 'burst' | 'auto';
 const BURST_COUNT = 3;
-/** Raise time when swapping weapons — you can't fire for this long after a swap. */
-const SWAP_TIME = 0.35;
+/** Raise time when swapping weapons — you can't fire for this long after a swap.
+ *  Was 0.35s, which play-testers found sluggish going rifle ⇄ sidearm mid-fight:
+ *  a quick-draw should feel like one motion. Long enough that swapping can't be
+ *  used to skip a reload's worth of downtime, short enough to read as snappy. */
+export const SWAP_TIME = 0.18;
 /** Which fire modes each weapon offers, first = default. A marksman is not full-auto. */
 export const GUN_FIRE_MODES: Record<GunId, FireMode[]> = {
   sidearm: ['semi'],
@@ -291,6 +297,10 @@ export const FPS_TUNING = {
     BODY_R: 0.55,         // shoulders + rifle: keep them clear of walls, not touching
     WORLD_CLAMP: 18,      // outer safety; walls do the real containment (layouts vary in depth)
     PREFERRED_DIST: 12,   // enemies maneuver to about this range and flank
+    // Shooting at a player who is in the air: their cone opens this much, so a
+    // well-timed jump makes some rounds miss outright. Not immunity — up close
+    // the wider cone still lands.
+    AIRBORNE_SPREAD: 2.1,
     // ── Squad spacing ──
     // Bodies are BODY_R wide; two enemies closer than SPACING (centre to centre)
     // are standing inside each other. Nothing used to know other enemies existed,
@@ -1311,7 +1321,9 @@ export class FpsSim {
     const aim: Vec3 = [px, eyeY - 0.28, pz];
     const dist = Math.hypot(px - from[0], pz - from[2]);
     const t = clamp01((dist - E.NEAR) / Math.max(1, E.FAR - E.NEAR));
-    const spread = (E.SPREAD_NEAR + (E.SPREAD_FAR - E.SPREAD_NEAR) * t) * spreadMult;
+    const airborne = e.targetId === LOCAL_TARGET && !!input.airborne;
+    const spread = (E.SPREAD_NEAR + (E.SPREAD_FAR - E.SPREAD_NEAR) * t) * spreadMult
+      * (airborne ? E.AIRBORNE_SPREAD : 1);
     const dir = jitter(normalize([aim[0] - from[0], aim[1] - from[1], aim[2] - from[2]]), spread, this.rng);
 
     // Trace it: cover eats rounds, otherwise find which part of you it strikes.

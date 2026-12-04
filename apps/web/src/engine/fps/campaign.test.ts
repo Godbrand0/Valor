@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { CAMPAIGN, ZONE_THEMES, themeForMission, SURVIVAL_MISSION, GAUNTLET_MISSION, survivalWaveCount, survivalWaveHp, gauntletWaveCount, gauntletWaveHp } from './campaign';
+import { CAMPAIGN, ZONE_THEMES, themeForMission, SURVIVAL_MISSION, GAUNTLET_MISSION, ENDLESS_MISSION, SEASONAL_MISSION, survivalWaveCount, survivalWaveHp, gauntletWaveCount, gauntletWaveHp } from './campaign';
 import type { CoverBox } from './index';
 
 // A spawned enemy / a standing objective marker must not overlap a wall or a
@@ -161,6 +161,15 @@ describe('gauntlet mode (B2 prestige)', () => {
     for (const e of GAUNTLET_MISSION.enemies) {
       const hit = solids.find((b) => inside(e.pos[0], e.pos[1], b, CLEAR));
       expect(hit, `gauntlet spawn [${e.pos}] overlaps a box`).toBeUndefined();
+    }
+  });
+});
+
+describe('seasonal loadout', () => {
+  it('Endless and the Seasonal Campaign carry a rifle with the pistol as the swap', () => {
+    for (const m of [ENDLESS_MISSION, SEASONAL_MISSION]) {
+      expect(m.gun).toBe('assault_rifle');
+      expect(m.secondary).toBe('sidearm');
     }
   });
 });

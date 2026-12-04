@@ -26,6 +26,18 @@ const GUN_POS = new THREE.Vector3(0, 0, 0.18);
 const CROUCH_HIP = 1.0;
 const CROUCH_KNEE = -1.9;
 const CROUCH_LEAN = 0.5;
+/** Mid-air tuck at full amount (bone-local X, like the crouch): knees drawn up
+ *  under the body, a slight forward lean. No jump clip exists, so this is the jump. */
+const AIR_HIP = 0.85;
+const AIR_KNEE = -1.4;
+const AIR_LEAN = 0.18;
+/** Climbing a ledge: the lead knee comes high onto the lip, the trailing leg hangs
+ *  and pushes, the torso folds over the top. */
+const CLIMB_LEAD_HIP = 1.35;
+const CLIMB_LEAD_KNEE = -1.7;
+const CLIMB_TRAIL_HIP = -0.3;
+const CLIMB_TRAIL_KNEE = -0.55;
+const CLIMB_LEAN = 0.6;
 /** Crouched side-step: steps per second (each a step-out + close), how far the
  *  thighs open (rad), and how much the moving leg lifts (extra knee bend, rad). */
 const SHUFFLE_HZ = 2.2;
@@ -79,6 +91,11 @@ export interface OperatorApi {
    *  bend turns into knees pointing sideways; so a crouched sidestep plays over
    *  the idle stance instead, with the legs stepping out and closing in. */
   setShuffle(side: -1 | 0 | 1): void;
+  /** Procedural airborne pose: `tuck` 0..1 draws the knees up (a jump), `climb`
+   *  0..1 is the ledge-climb pose. Eased internally, so just pass the target.
+   *  Unlike crouch, this does NOT re-ground the body — the feet leaving the floor
+   *  is the point. */
+  setAir(tuck: number, climb: number): void;
   /** Fire a one-shot clip over the top (returns to the looping clip after). */
   playOnce(name: ClipName, timeScale?: number): void;
   /** Emissive tint: the aim telegraph (amber) and the hit flash (red). */
@@ -284,6 +301,10 @@ export const OperatorRig = forwardRef<OperatorApi, { modelPath: string }>(functi
     setShuffle(side) {
       shuffleSide.current = side;
     },
+    setAir(tuck, climb) {
+      airTuckTarget.current = Math.max(0, Math.min(1, tuck));
+      airClimbTarget.current = Math.max(0, Math.min(1, climb));
+    },
     setCrouch(amount) {
       crouch.current = Math.max(0, Math.min(1, amount));
     },
@@ -354,6 +375,8 @@ export const OperatorRig = forwardRef<OperatorApi, { modelPath: string }>(functi
   const aimQ = useRef(new THREE.Quaternion());
   const aimOn = useRef(false);
   const crouch = useRef(0);
+  const airTuck = useRef(0), airTuckTarget = useRef(0);
+  const airClimb = useRef(0), airClimbTarget = useRef(0);
   const shuffleSide = useRef<-1 | 0 | 1>(0);
   const shuffleDir = useRef<-1 | 1>(1);
   const shufflePhase = useRef(0);
@@ -517,6 +540,20 @@ export const OperatorRig = forwardRef<OperatorApi, { modelPath: string }>(functi
         if (Number.isFinite(low)) body.position.y = SKIN_CLEARANCE - low;
       } else {
         body.position.y = lp.standLift;
+      }
+
+      // Airborne / climbing pose, on top of everything above. Eased so a jump
+      // folds the legs in and lands them back out rather than snapping.
+      airTuck.current += (airTuckTarget.current - airTuck.current) * Math.min(1, dt * 12);
+      airClimb.current += (airClimbTarget.current - airClimb.current) * Math.min(1, dt * 14);
+      const tk = airTuck.current, cl = airClimb.current;
+      if ((tk > 0.002 || cl > 0.002) && lp.upL && lp.upR && lp.legL && lp.legR) {
+        const free = 1 - cl; // the climb pose takes over the legs from the tuck
+        lp.upL.rotateX(AIR_HIP * tk * free + CLIMB_LEAD_HIP * cl);
+        lp.legL.rotateX(AIR_KNEE * tk * free + CLIMB_LEAD_KNEE * cl);
+        lp.upR.rotateX(AIR_HIP * 0.8 * tk * free + CLIMB_TRAIL_HIP * cl);
+        lp.legR.rotateX(AIR_KNEE * 0.85 * tk * free + CLIMB_TRAIL_KNEE * cl);
+        if (lp.spine) lp.spine.rotateX(AIR_LEAN * tk * free + CLIMB_LEAN * cl);
       }
     }
 
