@@ -24,7 +24,13 @@ export type GunId =
   // is a genuine upgrade on it — a player paying this much must FEEL it, not read it
   // on a card. Their models are built in code (scene/proceduralGuns.ts) rather than
   // loaded as GLBs.
-  | 'ashfall_carbine' | 'warden_repeater' | 'rift_lance' | 'seraph_lmg' | 'ember_halo';
+  | 'ashfall_carbine' | 'warden_repeater' | 'rift_lance' | 'seraph_lmg' | 'ember_halo'
+  // ── Class weapons: a shotgun and a heavy pistol (built in code, like the seasonals) ──
+  | 'breacher' | 'longhorn';
+
+/** What KIND of weapon it is — decides which loadout slot it takes (a pistol is
+ *  your swap; everything else is a primary) and how it handles. */
+export type GunClass = 'pistol' | 'smg' | 'rifle' | 'shotgun' | 'marksman' | 'lmg';
 
 export interface GunStats {
   id: GunId;
@@ -39,7 +45,44 @@ export interface GunStats {
   critMult: number;        // damage multiplier on a crit
   magazine: number;        // shots before a reload
   reloadTime: number;      // seconds to reload
+  /** Projectiles per trigger pull (a shotgun's buckshot). Default 1. `damage` is
+   *  PER PELLET, so a point-blank shotgun blast is damage × pellets. */
+  pellets?: number;
+  /** Extra cone the pellets spread across (rad), on top of the normal spread. */
+  pelletSpread?: number;
+  /** Seconds to raise it after a swap — light guns snap up, heavy ones don't. */
+  swapTime?: number;
+  /** Movement speed multiplier while carrying it (an LMG is heavy). Default 1. */
+  moveMult?: number;
 }
+
+/** The class of every weapon. */
+export const GUN_CLASS: Record<GunId, GunClass> = {
+  sidearm: 'pistol', longhorn: 'pistol',
+  smg: 'smg',
+  assault_rifle: 'rifle', legendary: 'rifle', ashfall_carbine: 'rifle', warden_repeater: 'rifle', ember_halo: 'rifle',
+  breacher: 'shotgun',
+  marksman: 'marksman', rift_lance: 'marksman',
+  seraph_lmg: 'lmg',
+};
+
+/** Handling by class, for any gun that doesn't set its own. */
+const CLASS_HANDLING: Record<GunClass, { swapTime: number; moveMult: number }> = {
+  pistol:   { swapTime: 0.14, moveMult: 1.06 },
+  smg:      { swapTime: 0.16, moveMult: 1.03 },
+  rifle:    { swapTime: 0.2,  moveMult: 1 },
+  shotgun:  { swapTime: 0.24, moveMult: 0.97 },
+  marksman: { swapTime: 0.28, moveMult: 0.93 },
+  lmg:      { swapTime: 0.36, moveMult: 0.86 },
+};
+
+/** Raise time after a swap and carry weight, from the gun or its class. */
+export function gunHandling(g: GunStats): { swapTime: number; moveMult: number } {
+  const c = CLASS_HANDLING[GUN_CLASS[g.id]];
+  return { swapTime: g.swapTime ?? c.swapTime, moveMult: g.moveMult ?? c.moveMult };
+}
+
+export const isPistol = (id: GunId): boolean => GUN_CLASS[id] === 'pistol';
 
 /**
  * Sustained DPS including reload downtime and expected accuracy/crit — the single
@@ -47,7 +90,10 @@ export interface GunStats {
  */
 export function gunDps(g: GunStats): number {
   const secsPerMag = g.magazine / (g.fireRate / 60) + g.reloadTime;
-  const expectedPerShot = g.damage * g.accuracy * (1 + g.critChance * (g.critMult - 1));
+  // A shotgun's shot is its pellets — but the card number assumes not all of them
+  // land (spread), roughly 70% at its own range.
+  const pelletFactor = g.pellets && g.pellets > 1 ? g.pellets * 0.7 : 1;
+  const expectedPerShot = g.damage * pelletFactor * g.accuracy * (1 + g.critChance * (g.critMult - 1));
   return (g.magazine * expectedPerShot) / secsPerMag;
 }
 
@@ -119,6 +165,23 @@ export const GUN_CATALOG: Record<GunId, GunStats> = {
     id: 'ember_halo', name: 'Ember Halo', tier: 10,
     damage: 44, fireRate: 600, accuracy: 0.92, projectileSpeed: 52, range: 22,
     critChance: 0.20, critMult: 2.0, magazine: 40, reloadTime: 1.7,
+  },
+
+  // ── Class weapons ───────────────────────────────────────────────────────────
+  /** Pump shotgun. Eight pellets: a room-clearer that owns the doorway and is
+   *  useless across a yard. The pump cycle is the fire rate. */
+  breacher: {
+    id: 'breacher', name: 'Breacher 12', tier: 3,
+    damage: 15, fireRate: 72, accuracy: 0.7, projectileSpeed: 30, range: 5,
+    critChance: 0.04, critMult: 1.5, magazine: 6, reloadTime: 2.6,
+    pellets: 8, pelletSpread: 0.075,
+  },
+  /** Heavy revolver for the pistol slot. Six rounds that each hit like a marksman's,
+   *  with the slow, deliberate rhythm of a single-action. */
+  longhorn: {
+    id: 'longhorn', name: 'Longhorn .44', tier: 4,
+    damage: 46, fireRate: 120, accuracy: 0.88, projectileSpeed: 36, range: 11,
+    critChance: 0.18, critMult: 2.0, magazine: 6, reloadTime: 2.3,
   },
 };
 

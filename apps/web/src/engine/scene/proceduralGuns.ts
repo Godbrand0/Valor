@@ -170,7 +170,8 @@ function muzzleBrake(mat: THREE.Material, cutMat: THREE.Material, r = 0.014): TH
 // ── The weapons ──────────────────────────────────────────────────────────────
 
 export type ProceduralGunId =
-  | 'ashfall_carbine' | 'warden_repeater' | 'rift_lance' | 'seraph_lmg' | 'ember_halo';
+  | 'ashfall_carbine' | 'warden_repeater' | 'rift_lance' | 'seraph_lmg' | 'ember_halo'
+  | 'breacher' | 'longhorn';
 
 /**
  * ASHFALL CARBINE — a compact bullpup. Magazine BEHIND the grip, which is what makes
@@ -343,7 +344,92 @@ function emberHalo(): THREE.Group {
   return g;
 }
 
+/**
+ * BREACHER 12 — pump shotgun. Long smooth barrel over a magazine tube, a ribbed
+ * pump fore-end riding that tube, a tall receiver with a loading port, walnut
+ * furniture. The fore-end is a named part (`pump`) so the scene can rack it back
+ * after every shot — the pump IS this gun's character.
+ */
+function breacher(): THREE.Group {
+  const g = new THREE.Group();
+  const walnut = MAT.polymer(0x5a3520);
+  walnut.roughness = 0.6;
+  const steel = MAT.steel(0x18191c);
+  const receiverMat = MAT.alloy(0x2a2b2f);
+  const cut = MAT.cut();
+  const brass = MAT.alloy(0xb08d48);
+
+  g.add(place(roundedBox(0.05, 0.075, 0.2, 0.01, receiverMat), 0, 0.01, -0.04));      // receiver
+  g.add(place(roundedBox(0.052, 0.022, 0.07, 0.004, cut), 0, -0.012, -0.02));         // loading port
+  g.add(place(tube(0.012, 0.012, 0.5, steel), 0, 0.028, 0.3));                        // barrel
+  g.add(place(tube(0.011, 0.011, 0.42, steel), 0, -0.004, 0.26));                     // magazine tube
+  g.add(place(tube(0.0125, 0.0125, 0.02, steel), 0, -0.004, 0.47));                   // tube cap
+  g.add(place(new THREE.Mesh(new THREE.SphereGeometry(0.004, 8, 6), brass), 0, 0.044, 0.545)); // bead sight
+  g.add(place(roundedBox(0.012, 0.022, 0.05, 0.003, steel), 0, 0.015, 0.53));         // barrel clamp
+  // The pump: a ribbed walnut fore-end around the tube, named so it can be racked.
+  const pump = new THREE.Group();
+  pump.name = 'pump';
+  pump.add(roundedBox(0.046, 0.044, 0.15, 0.012, walnut));
+  for (let i = 0; i < 6; i++) pump.add(place(new THREE.Mesh(new THREE.BoxGeometry(0.048, 0.004, 0.006), cut), 0, -0.016, -0.05 + i * 0.02));
+  g.add(place(pump, 0, -0.006, 0.22));
+  // Trigger guard + grip + stock (pistol-grip stock, one walnut piece).
+  g.add(place(roundedBox(0.008, 0.03, 0.06, 0.003, steel), 0, -0.04, -0.03));
+  g.add(place(pistolGrip(walnut, 0.36), 0, -0.07, -0.1));
+  const stock = roundedBox(0.044, 0.07, 0.26, 0.016, walnut);
+  stock.rotation.x = 0.09;
+  g.add(place(stock, 0, -0.02, -0.27));
+  g.add(place(roundedBox(0.046, 0.09, 0.024, 0.008, MAT.polymer(0x111113)), 0, -0.03, -0.405)); // recoil pad
+  return g;
+}
+
+/**
+ * LONGHORN .44 — a heavy double-action revolver. A full-lug barrel, a fluted
+ * cylinder (named `cylinder` so it turns a chamber per shot), an exposed hammer
+ * (`hammer`, so it cocks back) and a wood grip. Nothing on it is a box with a
+ * colour: the cylinder is what says "revolver" at a glance.
+ */
+function longhorn(): THREE.Group {
+  const g = new THREE.Group();
+  const steel = MAT.steel(0x2a2c31);
+  steel.roughness = 0.18;
+  const frameMat = MAT.alloy(0x3b3d44);
+  const wood = MAT.polymer(0x6b3a1e);
+  wood.roughness = 0.55;
+  const cut = MAT.cut();
+
+  g.add(place(roundedBox(0.03, 0.05, 0.075, 0.006, frameMat), 0, 0.012, -0.005));    // frame
+  g.add(place(tube(0.009, 0.009, 0.16, steel), 0, 0.026, 0.115));                    // barrel
+  g.add(place(roundedBox(0.016, 0.018, 0.155, 0.004, steel), 0, 0.012, 0.115));     // full underlug
+  g.add(place(roundedBox(0.006, 0.01, 0.012, 0.002, steel), 0, 0.04, 0.188));        // front sight
+  g.add(place(roundedBox(0.008, 0.006, 0.12, 0.002, cut), 0, 0.036, 0.11));          // vent rib line
+  // Cylinder: six flutes around it, named so the scene can index it per shot.
+  const cyl = new THREE.Group();
+  cyl.name = 'cylinder';
+  const drum = new THREE.Mesh(new THREE.CylinderGeometry(0.021, 0.021, 0.042, 18), steel);
+  drum.rotation.x = Math.PI / 2;
+  cyl.add(drum);
+  for (let i = 0; i < 6; i++) {
+    const a = (i / 6) * Math.PI * 2;
+    cyl.add(place(new THREE.Mesh(new THREE.BoxGeometry(0.004, 0.004, 0.036), cut), Math.cos(a) * 0.0205, Math.sin(a) * 0.0205, 0));
+  }
+  g.add(place(cyl, 0, 0.018, 0.018));
+  // Hammer, pivoting at its base.
+  const hammer = new THREE.Group();
+  hammer.name = 'hammer';
+  hammer.add(place(roundedBox(0.008, 0.026, 0.01, 0.002, steel), 0, 0.012, -0.004));
+  g.add(place(hammer, 0, 0.032, -0.042));
+  // Trigger guard and the grip.
+  g.add(place(roundedBox(0.006, 0.026, 0.038, 0.003, frameMat), 0, -0.024, 0.012));
+  const grip = roundedBox(0.032, 0.085, 0.04, 0.014, wood);
+  grip.rotation.x = 0.42;
+  g.add(place(grip, 0, -0.04, -0.045));
+  g.add(place(roundedBox(0.03, 0.012, 0.028, 0.004, frameMat), 0, -0.081, -0.064));  // butt cap
+  return g;
+}
+
 const BUILDERS: Record<ProceduralGunId, () => THREE.Group> = {
+  breacher,
+  longhorn,
   ashfall_carbine: ashfallCarbine,
   warden_repeater: wardenRepeater,
   rift_lance: riftLance,

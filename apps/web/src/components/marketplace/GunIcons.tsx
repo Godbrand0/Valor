@@ -273,6 +273,66 @@ function Legendary({ size = 48, color = 'currentColor', className }: GunIconProp
   )
 }
 
+/** Pump shotgun: long barrel over a magazine tube, ribbed pump, pistol-grip stock. */
+function Shotgun({ size = 48, color = 'currentColor', className }: GunIconProps) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 100 100" fill="none" className={className}>
+      <g transform="translate(2, 34)">
+        {/* Barrel + magazine tube */}
+        <rect x="0" y="6" width="56" height="5" rx="2" fill={color} opacity={0.8} />
+        <rect x="6" y="12" width="42" height="5" rx="2" fill={color} opacity={0.6} />
+        {/* Bead sight */}
+        <circle cx="2" cy="5" r="1.4" fill={color} opacity={0.9} />
+        {/* Pump fore-end, ribbed */}
+        <rect x="14" y="10" width="22" height="9" rx="3" fill={color} opacity={0.85} />
+        {[18, 22, 26, 30].map(x => (
+          <line key={x} x1={x} y1="11" x2={x} y2="18" stroke="black" strokeWidth="0.9" opacity={0.25} />
+        ))}
+        {/* Receiver + loading port */}
+        <path d="M54 4 L70 4 Q72 4, 72 6 L72 19 L54 19 Z" fill={color} opacity={0.9} />
+        <rect x="58" y="13" width="9" height="3" rx="1" fill="black" opacity={0.25} />
+        {/* Trigger guard + grip */}
+        <path d="M60 19 Q60 26, 66 26 L70 26" stroke={color} strokeWidth="2" fill="none" opacity={0.55} />
+        <path d="M70 18 L78 18 L76 34 Q75.5 36, 73 36 L69 36 Z" fill={color} opacity={0.85} />
+        {/* Stock + recoil pad */}
+        <path d="M72 6 L94 9 L94 22 L76 20 Z" fill={color} opacity={0.75} />
+        <rect x="93" y="8" width="4" height="15" rx="1.5" fill={color} opacity={0.5} />
+      </g>
+    </svg>
+  )
+}
+
+/** Heavy revolver: long barrel with underlug, fluted cylinder, hammer, wood grip. */
+function Revolver({ size = 48, color = 'currentColor', className }: GunIconProps) {
+  return (
+    <svg width={size} height={size} viewBox="0 0 100 100" fill="none" className={className}>
+      <g transform="translate(6, 20)">
+        {/* Barrel + full underlug */}
+        <rect x="0" y="16" width="42" height="6" rx="1.5" fill={color} opacity={0.85} />
+        <rect x="2" y="22" width="38" height="5" rx="1.5" fill={color} opacity={0.6} />
+        {/* Front sight */}
+        <rect x="3" y="12" width="3" height="5" rx="0.5" fill={color} opacity={0.8} />
+        {/* Cylinder with flutes */}
+        <rect x="42" y="14" width="18" height="16" rx="4" fill={color} opacity={0.9} />
+        {[46, 51, 56].map(x => (
+          <line key={x} x1={x} y1="16" x2={x} y2="28" stroke="black" strokeWidth="1.2" opacity={0.25} />
+        ))}
+        {/* Frame + hammer */}
+        <path d="M60 14 L70 14 L72 30 L60 30 Z" fill={color} opacity={0.8} />
+        <path d="M68 14 L74 8 L76 10 L71 16 Z" fill={color} opacity={0.7} />
+        {/* Trigger guard + trigger */}
+        <path d="M52 30 Q52 40, 59 40 L64 40 Q67 40, 67 35 L67 30" stroke={color} strokeWidth="2.3" fill="none" opacity={0.55} />
+        <path d="M60 31 L58 38 L61 38 Z" fill={color} opacity={0.7} />
+        {/* Grip (raked) */}
+        <path d="M66 28 L76 28 Q82 44, 84 56 Q84 60, 80 60 L72 60 Q69 60, 69 57 Z" fill={color} opacity={0.85} />
+        {[36, 41, 46, 51, 56].map(y => (
+          <line key={y} x1="70" y1={y} x2="80" y2={y} stroke={color} strokeWidth="0.7" opacity={0.2} />
+        ))}
+      </g>
+    </svg>
+  )
+}
+
 const GUN_ICON_MAP: Record<GunId, (props: GunIconProps) => ReactElement> = {
   sidearm: Sidearm,
   smg: SMG,
@@ -286,6 +346,8 @@ const GUN_ICON_MAP: Record<GunId, (props: GunIconProps) => ReactElement> = {
   rift_lance: Legendary,
   seraph_lmg: AssaultRifle,
   ember_halo: Legendary,
+  breacher: Shotgun,
+  longhorn: Revolver,
 }
 
 export function GunIcon({ gunId, ...props }: GunIconProps & { gunId: GunId }) {

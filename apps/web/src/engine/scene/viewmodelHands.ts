@@ -66,6 +66,8 @@ export const WEAPON_VIEW: Record<GunId, { scale: number; z: number; y: number }>
   rift_lance:      { scale: 1.0, z: -0.07, y: 0.012 },
   seraph_lmg:      { scale: 1.0, z: -0.03, y: 0.005 },
   ember_halo:      { scale: 1.0, z: -0.02, y: 0.008 },
+  breacher:        { scale: 1.0, z: -0.04, y: 0.006 },  // long: pushed out so the muzzle clears frame
+  longhorn:        { scale: 1.0, z: 0.11, y: -0.018 },  // a big pistol, held in close
 };
 
 
@@ -353,6 +355,8 @@ const GRIP: Record<GunId, GripTune> = {
   rift_lance:      { fire: -0.11, support: 0.16 },
   seraph_lmg:      { fire: -0.10, support: 0.14, scale: 1.06 },
   ember_halo:      { fire: -0.09, support: 0.15 },
+  breacher:        { fire: -0.14, support: 0.17 },   // support hand on the pump
+  longhorn:        { fire: -0.05, support: null, scale: 0.96 },
 };
 
 

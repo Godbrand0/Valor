@@ -331,6 +331,79 @@ export class FpsAudio {
     body.stop(now + shot.bodyDur + 0.02);
   }
 
+  /** A short filtered noise click — the building block of every mechanical sound. */
+  private click(at: number, freq: number, q: number, vol: number, dur: number): void {
+    const ctx = this.ctx;
+    if (!ctx) return;
+    const src = ctx.createBufferSource();
+    src.buffer = this.noise(dur);
+    const bp = ctx.createBiquadFilter();
+    bp.type = 'bandpass';
+    bp.frequency.value = freq;
+    bp.Q.value = q;
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(vol, at);
+    g.gain.exponentialRampToValueAtTime(0.001, at + dur);
+    src.connect(bp).connect(g).connect(this.gunBus);
+    src.start(at);
+    src.stop(at + dur + 0.01);
+  }
+
+  /**
+   * The gun's working parts after a shot: a shotgun's pump (shuck-shuck), a bolt
+   * gun's bolt (click-clack), a revolver's cylinder (a fine tick), an energy
+   * weapon's recharge whine. This is half of what makes guns feel different.
+   */
+  action(kind: 'slide' | 'bolt' | 'pump' | 'cylinder' | 'auto' | 'energy'): void {
+    const ctx = this.ctx;
+    if (!ctx) return;
+    const t = ctx.currentTime;
+    if (kind === 'pump') {
+      this.click(t, 1300, 2.2, 0.55, 0.07);          // pump back
+      this.click(t + 0.004, 3200, 6, 0.25, 0.03);    // the metal in it
+      this.click(t + 0.13, 1700, 2.5, 0.6, 0.08);    // and forward
+      this.click(t + 0.134, 4200, 7, 0.22, 0.025);
+    } else if (kind === 'bolt') {
+      this.click(t, 3400, 5, 0.32, 0.03);            // bolt up
+      this.click(t + 0.09, 1500, 3, 0.45, 0.06);     // back and home
+      this.click(t + 0.16, 2600, 4, 0.35, 0.04);
+    } else if (kind === 'cylinder') {
+      this.click(t, 5200, 9, 0.16, 0.02);            // a chamber indexing round
+    } else if (kind === 'energy') {
+      const o = ctx.createOscillator();
+      o.type = 'triangle';
+      o.frequency.setValueAtTime(520, t);
+      o.frequency.exponentialRampToValueAtTime(1500, t + 0.26);
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.0001, t);
+      g.gain.exponentialRampToValueAtTime(0.06, t + 0.05);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + 0.3);
+      o.connect(g).connect(this.gunBus);
+      o.start(t); o.stop(t + 0.32);
+    }
+  }
+
+  /** A spent case hitting the floor: brass rings high, a plastic shotgun hull thunks. */
+  casing(kind: 'pistol' | 'rifle' | 'shell'): void {
+    const ctx = this.ctx;
+    if (!ctx) return;
+    const t = ctx.currentTime;
+    if (kind === 'shell') {
+      this.click(t, 900 + Math.random() * 200, 3, 0.12, 0.05);
+      return;
+    }
+    const base = kind === 'pistol' ? 5200 : 4300;
+    const o = ctx.createOscillator();
+    o.type = 'sine';
+    o.frequency.value = base + Math.random() * 900;
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.045, t);
+    g.gain.exponentialRampToValueAtTime(0.0005, t + 0.16);
+    o.connect(g).connect(this.gunBus);
+    o.start(t); o.stop(t + 0.18);
+    this.click(t, base * 0.8, 8, 0.05, 0.02);
+  }
+
   /** Synth fallback, used only for the brief window before the samples decode. */
   private synthShot(shot: GunShotAudio): void {
     const ctx = this.ctx;

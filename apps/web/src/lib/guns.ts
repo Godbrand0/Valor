@@ -28,6 +28,9 @@ export const GUN_ITEM_ID: Record<Exclude<GunId, 'sidearm'>, string> = {
   rift_lance:      '88888888-8888-4888-8888-888888888888',
   seraph_lmg:      '99999999-9999-4999-8999-999999999999',
   ember_halo:      'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+  // ── Class weapons — sold off-chain, charged by permit (add_class_guns.sql) ──
+  breacher:        'dddd0001-dddd-4ddd-8ddd-ddddddddd001',
+  longhorn:        'dddd0002-dddd-4ddd-8ddd-ddddddddd002',
 }
 
 const ITEM_ID_TO_GUN: Record<string, GunId> = Object.fromEntries(

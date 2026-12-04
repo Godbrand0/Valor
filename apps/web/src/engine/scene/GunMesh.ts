@@ -50,6 +50,8 @@ const ACCENTS: Record<GunId, { color: number; glow: number }> = {
   rift_lance:      { color: 0x37d0e0, glow: 0.85 }, // rift cyan — an energy weapon
   seraph_lmg:      { color: 0x8e949c, glow: 0.08 }, // gunmetal
   ember_halo:      { color: 0xff8a3a, glow: 0.9 },  // ember — the exotic
+  breacher:        { color: 0x7a4a2a, glow: 0.0 },  // walnut
+  longhorn:        { color: 0x9a9ea6, glow: 0.0 },  // bright steel
 };
 
 /** Molded-polymer furniture: matte with a faint clearcoat sheen, not shiny. */
@@ -322,6 +324,8 @@ const BUILDERS: Record<GunId, () => THREE.Group> = {
   rift_lance: buildLegendary,
   seraph_lmg: buildAssaultRifle,
   ember_halo: buildLegendary,
+  breacher: buildMarksman,   // long gun silhouette for the crate icon
+  longhorn: buildSidearm,
 };
 
 /** Build the real model for a gun tier, with a `muzzle` anchor at the barrel tip. */
