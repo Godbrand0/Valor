@@ -157,8 +157,11 @@ export function ownedFieldKit(inventory: InventoryItem[]): FieldKitId[] {
  */
 export function equipPlan(inventory: InventoryItem[], itemId: string): { off: string[] } | null {
   const others = inventory.filter((i) => i.equipped && i.item_id !== itemId)
-  if (ITEM_ID_TO_GUN[itemId]) {
-    return { off: others.filter((i) => ITEM_ID_TO_GUN[i.item_id]).map((i) => i.item_id) }
+  const gun = ITEM_ID_TO_GUN[itemId]
+  if (gun) {
+    // One primary and one pistol: a gun only replaces one in the SAME slot.
+    const slot = gunSlot(gun)
+    return { off: others.filter((i) => ITEM_ID_TO_GUN[i.item_id] && gunSlot(ITEM_ID_TO_GUN[i.item_id]) === slot).map((i) => i.item_id) }
   }
   if (ITEM_ID_TO_AMMO[itemId]) {
     return { off: others.filter((i) => ITEM_ID_TO_AMMO[i.item_id]).map((i) => i.item_id) }

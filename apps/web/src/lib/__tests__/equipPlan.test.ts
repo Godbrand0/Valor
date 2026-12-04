@@ -16,6 +16,13 @@ describe('equipPlan', () => {
     expect(plan).toEqual({ off: [GUN_ITEM_ID.smg] })
   })
 
+  it('a pistol only replaces a pistol, so you keep a primary AND a pistol', () => {
+    expect(equipPlan(inv([[GUN_ITEM_ID.assault_rifle, true], [GUN_ITEM_ID.longhorn, false]]), GUN_ITEM_ID.longhorn))
+      .toEqual({ off: [] })
+    expect(equipPlan(inv([[GUN_ITEM_ID.assault_rifle, true], [GUN_ITEM_ID.longhorn, true], [GUN_ITEM_ID.breacher, false]]), GUN_ITEM_ID.breacher))
+      .toEqual({ off: [GUN_ITEM_ID.assault_rifle] })
+  })
+
   it('ammo replaces ammo only', () => {
     const plan = equipPlan(inv([
       [GUN_ITEM_ID.smg, true],
