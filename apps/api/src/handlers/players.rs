@@ -715,7 +715,8 @@ pub async fn create_player(
                         let class = player.character_class.clone().unwrap_or_default();
                         let id = ethers::utils::keccak256(format!("character:{}", wallet).as_bytes());
                         let tx = chain.sign_character(id, addr, &class, &player.character_name);
-                        crate::services::outbox::issue(&state.db, &tx, &wallet, json!({})).await;
+                        crate::services::outbox::issue_after(&state.db, &tx, &wallet, json!({}),
+                            crate::services::outbox::PLAYER_SENDS_GRACE_SECS).await;
                         return HttpResponse::Ok().json(player);
                     }
                     let addr_str = wallet.clone();
@@ -905,6 +906,12 @@ pub async fn toggle_equip(
     .await;
 
     match result {
+        // No row means they don't own it (or not yet — e.g. a resale still syncing
+        // from chain). Say so, rather than "success" for an equip that never
+        // happened: the client's one-tap Equip rolls back on a non-2xx.
+        Ok(r) if r.rows_affected() == 0 => {
+            HttpResponse::NotFound().json(json!({"error": "Item not in inventory"}))
+        }
         Ok(_) => HttpResponse::Ok().json(json!({"success": true})),
         Err(e) => {
             tracing::error!("Failed to toggle equip: {}", e);

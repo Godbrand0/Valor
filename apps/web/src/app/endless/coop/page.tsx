@@ -186,8 +186,9 @@ export default function CoopLobbyPage() {
   const onDeath = useCallback((wave: number) => { void progress.reportDeath(wave) }, [progress])
 
   const onExit = useCallback(() => {
+    progress.exit()
     coop.leaveParty()
-  }, [coop])
+  }, [coop, progress])
 
   if (status === 'loading') return <LoadingScreen />
   if (status === 'unauthenticated' || !address) return <Redirect to="/" />

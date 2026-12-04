@@ -390,7 +390,8 @@ async fn record_duel_entry(state: &AppState, duel_id: Uuid, wallet: &str, mode: 
     if !chain.signed_records_live() { return; }
     let id = ethers::utils::keccak256(format!("{mode}:{duel_id}:{wallet}").as_bytes());
     let tx = chain.sign_attempt(id, addr, mode);
-    crate::services::outbox::issue(&state.db, &tx, wallet, json!({"duel_id": duel_id.to_string()})).await;
+    crate::services::outbox::issue_after(&state.db, &tx, wallet, json!({"duel_id": duel_id.to_string(), "player_sends": true}),
+        crate::services::outbox::PLAYER_SENDS_GRACE_SECS).await;
 }
 
 /// Share Valor keeps from each stake when a duel ends without a winner through no

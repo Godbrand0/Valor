@@ -578,12 +578,20 @@ pub async fn record_death(state: web::Data<AppState>, body: web::Json<DeathReque
     let wallet = normalize_wallet(&body.wallet);
     let season = body.season_id.unwrap_or(CAMPAIGN_ENDLESS);
 
-    let _ = sqlx::query(
+    let deaths: Option<i32> = sqlx::query_scalar(
         "UPDATE endless_progress SET deaths = deaths + 1, updated_at = now()
-         WHERE wallet_address = $1 AND season_id = $2",
+         WHERE wallet_address = $1 AND season_id = $2
+         RETURNING deaths",
     )
     .bind(&wallet).bind(season)
-    .execute(&state.db).await;
+    .fetch_optional(&state.db).await.ok().flatten();
+
+    // A death ends the run: the player's own "run finished" record (one per death, so
+    // one per run), which they send even on an external wallet so they count as active.
+    if let (Some(chain), Some(d)) = (state.chain.as_ref(), deaths) {
+        crate::services::outbox::issue_milestone(&state.db, chain, &wallet,
+            &format!("run_finish:{}:{}:{}", wallet, season, d), "run_finish").await;
+    }
 
     // Dying IS playing. This path writes a battle row but never calls
     // award_player — which is the only thing that advances last_active — so a
@@ -622,6 +630,33 @@ pub async fn record_death(state: web::Data<AppState>, body: web::Json<DeathReque
 
     let wave = current_wave(&state.db, &wallet, season).await;
     HttpResponse::Ok().json(json!({ "ok": true, "wave": wave, "waves_completed": wave - 1 }))
+}
+
+// ── POST /endless/exit ────────────────────────────────────────────────────────
+// The player left a run without dying (exit button, closed tab, navigated away).
+// Issues their own "run finished" record for the session so they still count as
+// active; nothing else changes (the session stays resumable, no score is written).
+// Takes the body as raw JSON so the page can send it with navigator.sendBeacon as
+// text/plain, which needs no CORS preflight and survives the page closing.
+pub async fn exit_endless(state: web::Data<AppState>, body: web::Bytes) -> HttpResponse {
+    #[derive(Deserialize)]
+    struct ExitBody { session_id: Uuid }
+    let Ok(b) = serde_json::from_slice::<ExitBody>(&body) else {
+        return HttpResponse::BadRequest().json(json!({"error": "Invalid body"}));
+    };
+    let wallet = match state.endless_sessions.get(&b.session_id).map(|s| s.wallet.clone()) {
+        Some(w) => Some(w),
+        None => sqlx::query_scalar::<_, String>("SELECT wallet FROM endless_sessions WHERE session_id = $1")
+            .bind(b.session_id).fetch_optional(&state.db).await.ok().flatten(),
+    };
+    let Some(wallet) = wallet else {
+        return HttpResponse::Ok().json(json!({"ok": true, "note": "no session"}));
+    };
+    if let Some(chain) = state.chain.as_ref() {
+        crate::services::outbox::issue_milestone(&state.db, chain, &wallet,
+            &format!("run_finish:session:{}", b.session_id), "run_finish").await;
+    }
+    HttpResponse::Ok().json(json!({"ok": true}))
 }
 
 pub async fn end_endless(

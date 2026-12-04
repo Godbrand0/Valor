@@ -13,6 +13,7 @@ import LoadingScreen from '@/components/ui/LoadingScreen'
 import IdentityVerification from '@/components/onboarding/IdentityVerification'
 import CharacterSelectScreen from '@/components/onboarding/CharacterSelectScreen'
 import TutorialArena from '@/components/onboarding/TutorialArena'
+import RegisterOnChain from '@/components/onboarding/RegisterOnChain'
 import { CLASS_DEFINITIONS, CHARACTER_GLB, statVarianceFromWallet } from '@/lib/classes'
 import type { CharacterClass } from '@/lib/classes'
 import CharacterViewer from '@/components/warrior/CharacterViewer'
@@ -24,7 +25,7 @@ function afterSignupPath(): string {
   return getPendingGroup() ? '/profile' : '/'
 }
 
-type Step = 'verify' | 'covenant' | 'select' | 'confirm' | 'tutorial'
+type Step = 'verify' | 'covenant' | 'select' | 'confirm' | 'register' | 'tutorial'
 
 const PREFIXES = ['Iron','Dark','Storm','Ash','Void','Flame','Shadow','Silver','Crimson','Frost','Thunder','Ember','Blood','Death','War']
 const SUFFIXES = ['Blade','Fist','Heart','Walker','Strike','Guard','Born','Wolf','Hawk','Bane','Forge','Rift','Claw','Rage','Fire']
@@ -36,7 +37,7 @@ function deterministicName(wallet: string) {
 }
 
 export default function OnboardingPage() {
-  const { status, address, magicEmail, magicIssuer } = useResolvedAuth()
+  const { status, address, source, magicEmail, magicIssuer } = useResolvedAuth()
   const walletClient    = useActiveWalletClient()
   const router          = useRouter()
   const setPlayer    = usePlayerStore(s => s.setPlayer)
@@ -245,7 +246,10 @@ export default function OnboardingPage() {
       const created = await res.json()
       setPlayer(created)
       setCreatedPlayer(created)
-      setStep('tutorial')
+      // External wallets register the character on-chain themselves, from a tap
+      // (their first own transaction is what counts them as active and onboarded).
+      // Magic wallets send it silently in the background.
+      setStep(source === 'magic' ? 'tutorial' : 'register')
     }
 
     return (
@@ -452,6 +456,11 @@ export default function OnboardingPage() {
         </div>
       </div>
     )
+  }
+
+  // ── Step: REGISTER ON-CHAIN (external wallets) ───────────────────────────────
+  if (step === 'register' && createdPlayer && address) {
+    return <RegisterOnChain wallet={address} walletClient={walletClient} onDone={() => setStep('tutorial')} />
   }
 
   // ── Step: TUTORIAL ───────────────────────────────────────────────────────────

@@ -32,6 +32,10 @@ const MAX_ATTEMPTS: i32 = 10;
 
 fn hex32(b: [u8; 32]) -> String { format!("0x{}", hex::encode(b)) }
 
+/// Grace for a record an external-wallet player signs by tapping the in-app "Sign" banner
+/// (their wallet can only be opened from a tap), so they have time to see it and tap.
+pub const PLAYER_SENDS_GRACE_SECS: i64 = 15 * 60;
+
 /// How long a winner gets to claim a prize themselves before the relay sends it.
 pub const PRIZE_GRACE_SECS: i64 = 24 * 60 * 60;
 
@@ -63,6 +67,17 @@ pub async fn issue_after(db: &sqlx::PgPool, tx: &SignedTx, wallet: &str, meta: V
             false
         }
     }
+}
+
+/// A record the player's OWN wallet should send even on an external wallet (MetaMask,
+/// WalletConnect), where every send is a prompt: one per run or duel step, so the
+/// player counts as active; the per-wave records stay with the relay for them.
+/// An AttemptStarted with `mode` (e.g. `run_finish`), keyed by `key` so it lands once.
+pub async fn issue_milestone(db: &sqlx::PgPool, chain: &ChainWriter, wallet: &str, key: &str, mode: &str) {
+    if !chain.signed_records_live() { return; }
+    let Ok(addr) = wallet.parse::<Address>() else { return };
+    let tx = chain.sign_attempt(ethers::utils::keccak256(key.as_bytes()), addr, mode);
+    issue_after(db, &tx, wallet, json!({"player_sends": true}), PLAYER_SENDS_GRACE_SECS).await;
 }
 
 /// Is this record still waiting in the outbox? The reward sweeps skip such rows so
@@ -97,16 +112,25 @@ const ROW_COLS: &str = "id, kind, record_id, wallet, to_addr, data, meta, status
 
 /// The records a wallet should send now, oldest first.
 pub async fn pending_for(db: &sqlx::PgPool, wallet: &str) -> Vec<Value> {
-    let rows: Vec<(Uuid, String, String, String)> = sqlx::query_as(
-        "SELECT id, kind, to_addr, data FROM onchain_outbox
+    let rows: Vec<(Uuid, String, String, String, bool)> = sqlx::query_as(
+        "SELECT id, kind, to_addr, data,
+                -- COALESCE: with no flag the comparison is NULL, not false, and a NULL here
+                -- fails the whole read (every player got an empty list on 2026-12-04).
+                COALESCE(kind = 'character' OR meta->>'player_sends' = 'true', false) AS player_sends
+         FROM onchain_outbox
          WHERE wallet = $1 AND status = 'issued' AND created_at > now() - interval '6 days'
          ORDER BY created_at ASC LIMIT 50",
     )
     .bind(wallet)
     .fetch_all(db)
     .await
-    .unwrap_or_default();
-    rows.into_iter().map(|(id, kind, to, data)| json!({"id": id, "kind": kind, "to": to, "data": data})).collect()
+    .unwrap_or_else(|e| {
+        tracing::error!("outbox: pending list for {} failed: {}", wallet, e);
+        Vec::new()
+    });
+    // `player_sends`: an external wallet sends this one itself (one prompt); every other
+    // record it hands to the relay. Magic wallets send all of them, silently.
+    rows.into_iter().map(|(id, kind, to, data, ps)| json!({"id": id, "kind": kind, "to": to, "data": data, "player_sends": ps})).collect()
 }
 
 /// The player's wallet sent the record; remember its hash. Only the owning wallet

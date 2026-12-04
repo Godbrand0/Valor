@@ -51,9 +51,17 @@ export async function ensurePlayGas(
   return waitForBalance(account, MIN_PLAY_GAS_WEI / 4n, 30_000)
 }
 
-/** Send one signed record from the player's wallet; resolves once it is mined. */
+/** How long a wallet prompt may stay open before the relay takes the record instead. */
+const PROMPT_TIMEOUT_MS = 90_000
+
+/** Send one signed record from the player's wallet; resolves once it is mined. Gives up
+ *  if the wallet hasn't returned a hash within PROMPT_TIMEOUT_MS (a prompt left open, or
+ *  a wallet that never answers), so nothing waits on it forever. */
 export async function sendPlayerTx(walletClient: WalletClient, account: Address, to: Address, data: Hex): Promise<Hex> {
-  const hash = await walletClient.sendTransaction({ account, chain: activeChain(), to, data })
+  const hash = await Promise.race([
+    walletClient.sendTransaction({ account, chain: activeChain(), to, data }),
+    new Promise<never>((_, reject) => setTimeout(() => reject(new Error('wallet did not answer in time')), PROMPT_TIMEOUT_MS)),
+  ])
   // Wait for it before the next one, so two records never race for the same nonce.
   const receipt = await publicClient().waitForTransactionReceipt({ hash, timeout: 60_000 })
   if (receipt.status !== 'success') throw new Error(`transaction reverted: ${hash}`)

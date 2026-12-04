@@ -4,7 +4,7 @@ import { useState } from 'react'
 import { motion } from 'framer-motion'
 import { Trophy, Users } from 'lucide-react'
 import LeaderboardTable from '@/components/leaderboard/LeaderboardTable'
-import CampaignLeaderboardTable from '@/components/leaderboard/CampaignLeaderboardTable'
+import ReferralLeaderboardTable from '@/components/leaderboard/ReferralLeaderboardTable'
 import { useResolvedAuth } from '@/hooks/useResolvedAuth'
 
 type BoardTab = 'gameplay' | 'campaign'
@@ -59,7 +59,7 @@ export default function LeaderboardPage() {
           className="flex-1 flex items-center justify-center gap-1.5 text-xs font-bold uppercase tracking-wider py-2 rounded-md transition-colors"
           style={tab === 'campaign' ? { background: '#3b82f6', color: '#fff' } : { color: '#94a3b8' }}
         >
-          <Users size={14} /> Campaign Board
+          <Users size={14} /> Referrals
         </button>
       </div>
 
@@ -71,7 +71,7 @@ export default function LeaderboardPage() {
       >
         {tab === 'gameplay'
           ? <LeaderboardTable currentWallet={address} />
-          : <CampaignLeaderboardTable currentWallet={address} />}
+          : <ReferralLeaderboardTable currentWallet={address} />}
       </motion.div>
     </div>
   )

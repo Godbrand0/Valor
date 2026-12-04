@@ -93,6 +93,43 @@ pub async fn current(state: web::Data<AppState>) -> HttpResponse {
     }))
 }
 
+// ── GET /campaigns/referrals/all-time ───────────────────────────────────────
+// Public. A standing referral leaderboard that's never tied to any one
+// campaign's window — unlike `current`, this always reflects every verified
+// referral ever recorded, so the board keeps showing live movement between
+// campaigns (or with no campaign running at all) instead of going quiet.
+pub async fn all_time(state: web::Data<AppState>) -> HttpResponse {
+    let rows: Vec<LeaderboardRow> = sqlx::query_as::<_, LeaderboardRow>(
+        "SELECT r.referrer_wallet AS wallet_address, p.character_name, p.username,
+                COUNT(*)::bigint AS referral_count
+         FROM referrals r
+         LEFT JOIN players p ON p.wallet_address = r.referrer_wallet
+         WHERE r.status <> 'fraud_blocked'
+         GROUP BY r.referrer_wallet, p.character_name, p.username
+         ORDER BY referral_count DESC, MIN(r.created_at) ASC
+         LIMIT 100",
+    )
+    .fetch_all(&state.db)
+    .await
+    .unwrap_or_default();
+
+    let entries: Vec<_> = rows
+        .iter()
+        .enumerate()
+        .map(|(i, r)| {
+            json!({
+                "rank": i + 1,
+                "wallet_address": r.wallet_address,
+                "character_name": r.character_name,
+                "username": r.username,
+                "referral_count": r.referral_count,
+            })
+        })
+        .collect();
+
+    HttpResponse::Ok().json(json!({ "leaderboard": entries }))
+}
+
 #[derive(Deserialize)]
 pub struct CreateReferralCampaignRequest {
     pub name: String,

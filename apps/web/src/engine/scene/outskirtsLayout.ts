@@ -92,7 +92,7 @@ function pickKind(style: OutskirtsStyle, r: number): TreeKind {
 /** Is (x,z) on the compound / corridor, where nothing tall may stand? */
 function onPlayfield(x: number, z: number, opts: OutskirtsOpts): boolean {
   if (Math.abs(x) < INNER + 2.5) return opts.ends ? Math.abs(z) < COMPOUND_HALF_D + 3 : true;
-  return opts.ends && Math.abs(z) < COMPOUND_HALF_D + 3 && Math.abs(x) < INNER + 2.5;
+  return false;
 }
 
 /**

@@ -629,6 +629,14 @@ async fn finalize_fight(
     let battle_id = Uuid::new_v4();
     let winner = if won { wallet } else { "bot" };
     persist_battle(state, battle_id, wallet, "bot", Some(winner), award.xp_earned, 0, true, rounds_data, record_on_chain, mode, COUNTS).await;
+    // The player's own "run finished" record (sent even on an external wallet). Campaign
+    // fights are a minute or two each, so it's at most one per hour of play rather than one
+    // per fight: one prompt an hour on an external wallet is plenty to count them as active.
+    if let Some(chain) = state.chain.as_ref() {
+        let hour = chrono::Utc::now().format("%Y-%m-%dT%H");
+        crate::services::outbox::issue_milestone(&state.db, chain, wallet,
+            &format!("run_finish:fight:{}:{}", wallet, hour), "run_finish").await;
+    }
     Ok(FightOutcome {
         won,
         xp_earned: award.xp_earned,

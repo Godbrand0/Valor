@@ -196,6 +196,7 @@ pub fn configure_routes(cfg: &mut web::ServiceConfig) {
                 .route("/start", web::post().to(endless::start_endless))
                 .route("/wave", web::post().to(endless::endless_wave))
                 .route("/end", web::post().to(endless::end_endless))
+                .route("/exit", web::post().to(endless::exit_endless))
                 .route("/progress", web::get().to(endless::get_progress))
                 .route("/board", web::get().to(endless::get_board))
                 .route("/death", web::post().to(endless::record_death))
@@ -251,7 +252,8 @@ pub fn configure_routes(cfg: &mut web::ServiceConfig) {
         )
         .service(
             web::scope("/campaigns")
-                .route("/referrals/current", web::get().to(campaigns::current)),
+                .route("/referrals/current", web::get().to(campaigns::current))
+                .route("/referrals/all-time", web::get().to(campaigns::all_time)),
         )
         .service(
             web::scope("/ambassadors")
