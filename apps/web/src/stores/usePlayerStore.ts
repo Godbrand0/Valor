@@ -14,6 +14,7 @@ interface PlayerState {
   addInventoryItem: (item: InventoryItem) => void
   removeInventoryItem: (itemId: string) => void
   toggleEquip: (itemId: string) => void
+  setEquipped: (itemId: string, equipped: boolean) => void
   setVerified: (verified: boolean) => void
   setPlayerSynced: (synced: boolean) => void
   setSyncFailed: (failed: boolean) => void
@@ -51,6 +52,10 @@ export const usePlayerStore = create<PlayerState>()(
         set((state) => ({ inventory: [...state.inventory, item] })),
       removeInventoryItem: (itemId) =>
         set((state) => ({ inventory: state.inventory.filter((i) => i.item_id !== itemId) })),
+      setEquipped: (itemId, equipped) =>
+        set((state) => ({
+          inventory: state.inventory.map((i) => (i.item_id === itemId ? { ...i, equipped } : i)),
+        })),
       toggleEquip: (itemId) =>
         set((state) => ({
           inventory: state.inventory.map((i) =>
