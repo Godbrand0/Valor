@@ -54,11 +54,20 @@ export default function OnchainOutbox({ wallet }: { wallet: string }) {
         const body = (await res.json()) as { live: boolean; items: OutboxItem[] }
         if (!body.live) { quietUntil.current = Date.now() + 5 * 60_000; return }
         let gasReady: boolean | null = null
+        const external = source !== 'magic'
+        // External wallets: hand every per-wave record to the relay FIRST, so none of
+        // them waits behind a prompt the player hasn't answered yet.
+        if (external) {
+          for (const item of body.items) {
+            if (stopped || item.player_sends || handled.current.has(item.id)) continue
+            handled.current.add(item.id)
+            await post(`${item.id}/relay`)
+          }
+        }
         for (const item of body.items) {
           if (stopped || handled.current.has(item.id)) continue
+          if (external && !item.player_sends) continue
           handled.current.add(item.id)
-          // External wallets: per-wave records go straight to the relay, no prompt.
-          if (source !== 'magic' && !item.player_sends) { await post(`${item.id}/relay`); continue }
           try {
             if (gasReady === null) gasReady = await ensurePlayGas(account, walletClient)
             if (!gasReady) { await post(`${item.id}/relay`); continue }
