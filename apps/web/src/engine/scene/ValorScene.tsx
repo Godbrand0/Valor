@@ -472,6 +472,9 @@ const FLOOR_W = 22, FLOOR_D = 38;
 /** One unit cube shared by every wall and cover box in the scene. Walls are scaled
  *  copies of it, so streaming a room in or out costs no GPU buffer allocation. */
 const UNIT_BOX = new THREE.BoxGeometry(1, 1, 1);
+/** Most drops / grenades in flight drawn at once. */
+const DROP_POOL = 12;
+const NADE_POOL = 6;
 
 // ── Endless tuning ───────────────────────────────────────────────────────────
 /** Rooms kept generated AHEAD of the player. Two is enough that the next room's
@@ -670,6 +673,19 @@ interface Hud {
   kills: HTMLDivElement | null;
   healthFill: HTMLDivElement | null;
   refills: HTMLDivElement | null;   // second-wind pips under the health bar
+  /** Armor: the blue bar over health, its fill, the blue hit edge. */
+  armorFill: HTMLDivElement | null;
+  armorVignette: HTMLDivElement | null;
+  /** "▮ 2  ● 3": spare plates and grenades carried. */
+  kitCount: HTMLDivElement | null;
+  /** Fitting-a-plate progress under the crosshair. */
+  plateBar: HTMLDivElement | null;
+  plateBarFill: HTMLDivElement | null;
+  /** "+ ARMOR PLATE" pickup callout. */
+  pickupText: HTMLDivElement | null;
+  /** Counts on the mobile GRENADE / PLATE buttons. */
+  grenadeBtn: HTMLDivElement | null;
+  plateBtn: HTMLDivElement | null;
   vignette: HTMLDivElement | null;
   hitDir: HTMLDivElement | null;
   down: HTMLDivElement | null;
@@ -738,6 +754,9 @@ interface Controls {
   swap: boolean;
   /** Touch JUMP button press (edge, consumed each frame). */
   jump: boolean;
+  /** Touch GRENADE / PLATE button presses (edges, consumed each frame). */
+  grenade: boolean;
+  plate: boolean;
   toggle: Attachment | null; // mobile attachment chip → toggle this
   // ── Assisted targeting (mobile) ──
   lockCycle: boolean;          // Target button tapped → acquire nearest / cycle to next
@@ -768,7 +787,7 @@ function PerfHud({ hud }: { hud: React.MutableRefObject<Hud> }) {
   return null;
 }
 
-function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, onComplete, onDeath, pausedRef, gateRef, accountRank, accountXp, equippedGun, equippedAmmo, equippedMods, fieldKit, endlessOpts, coop }: {
+function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, onComplete, onDeath, pausedRef, gateRef, accountRank, accountXp, equippedGun, equippedAmmo, equippedMods, fieldKit, endlessOpts, coop, supplies, onSupplyUsed }: {
   hud: React.MutableRefObject<Hud>; controls: React.MutableRefObject<Controls>;
   // lowSpec = touch device (drives touch input/aim-assist). lightFx = drop the
   // expensive postprocessing. minimal = the aggressive tier for a struggling
@@ -801,8 +820,19 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
   endlessOpts?: EndlessOpts;
   // Co-op Endless (party mode). See `CoopOpts`.
   coop?: CoopOpts;
+  supplies?: { plates: number; grenades: number };
+  onSupplyUsed?: (kind: 'plate' | 'grenade') => void;
 }) {
   const { camera, gl, scene } = useThree();
+  // Read at fight start only (a re-fetch mid-fight must not rebuild the sim).
+  const suppliesAtStart = useRef(supplies);
+  const onSupplyUsedRef = useRef(onSupplyUsed);
+  onSupplyUsedRef.current = onSupplyUsed;
+  // A co-op teammate's own sim has no real enemies (the host's does), so a grenade
+  // or plate there would do nothing and still cost them: host / solo only.
+  const kitEnabled = !coop || coop.isHost;
+  /** Whether this fight has its bought supplies yet. */
+  const suppliesLoaded = useRef(false);
 
   // The one mission this mount runs. The scene remounts (key=missionIndex) to
   // switch, so treating these as constants is safe. Aliased to the old names so
@@ -936,8 +966,12 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
   const sim = useMemo(() => {
     // The op's issued kit (e.g. NVG in the Rift) plus the player's chosen field kit.
     const attachments = [...new Set([...(mission.attachments ?? []), ...(fieldKit ?? [])])];
-    const s = new FpsSim({ loadout: LOADOUT, attachments, ammoId: equippedAmmo, gunMods: equippedMods, enemies: ENEMIES, cover: COLLIDERS, hostage: mission.hostage, respawnEnabled: false });
+    const s = new FpsSim({
+      loadout: LOADOUT, attachments, ammoId: equippedAmmo, gunMods: equippedMods, enemies: ENEMIES, cover: COLLIDERS, hostage: mission.hostage, respawnEnabled: false,
+      supplies: kitEnabled ? suppliesAtStart.current : undefined,
+    });
     s.setAllActive(false); // rooms start dormant; breaching each one wakes it
+    if (kitEnabled && suppliesAtStart.current) suppliesLoaded.current = true;
     if (endless) {
       const seed = endlessOpts?.seed ?? 1;
       const wave = endlessOpts?.startWave ?? 1;
@@ -1242,6 +1276,16 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
   const wantSlot = useRef<number | null>(null); // 1/2 keys pick a slot
   const wantSwap = useRef(false);       // the swap key cycles
   const wantJump = useRef(false);       // the jump key (edge, consumed each frame)
+  const wantGrenade = useRef(false);    // G: throw a grenade (edge)
+  const wantPlate = useRef(false);      // H: fit an armor plate (edge)
+  /** Explosion flash: until when it shows, and where. */
+  const boomUntil = useRef(0);
+  const boomRef = useRef<THREE.Mesh>(null);
+  /** 1 → 0: the blue edge when your armor takes a hit. */
+  const armorFlash = useRef(0);
+  const pickupUntil = useRef(0);
+  const dropRefs = useRef<Array<THREE.Group | null>>([]);
+  const nadeRefs = useRef<Array<THREE.Mesh | null>>([]);
   /** The vertical axis: feet height, vertical speed, grounded (see fps/jump). */
   const jumpState = useRef(initialJumpState());
   /** Feet height as the CAMERA shows it — follows jumpState.feetY, but eases out the
@@ -1483,6 +1527,8 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
       if (e.code === 'Digit2') wantSlot.current = 1;       // sidearm slot
       if (e.code === 'KeyX') wantSwap.current = true;      // swap to the other weapon
       if (e.code === 'KeyZ' && !e.repeat) wantJump.current = true; // jump (Space already fires)
+      if (e.code === 'KeyG' && !e.repeat) wantGrenade.current = true; // throw a grenade
+      if (e.code === 'KeyH' && !e.repeat) wantPlate.current = true;   // fit an armor plate
       if (e.code === 'KeyN') wantToggle.current = 'nvg';   // night vision
       if (e.code === 'KeyF') wantToggle.current = 'light'; // flashlight
       if (e.code === 'KeyL') wantToggle.current = 'laser'; // laser sight
@@ -1597,6 +1643,9 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
     };
     w.__valorWarp = (x: number, z: number) => { pos.current.set(x, EYE_STAND, z); jumpState.current = initialJumpState(); feetVis.current = 0; };
     w.__valorJump = () => { wantJump.current = true; };
+    w.__valorGiveKit = (plates: number, grenades: number) => sim.setSupplies(plates, grenades); // headless: stock the pouch
+    w.__valorThrow = () => { wantGrenade.current = true; };
+    w.__valorKit = () => { const sn = sim.snapshot(); return { armor: sn.armor, plates: sn.platesSpare, grenades: sn.grenades, drops: sn.drops.length, live: sn.liveGrenades.length, kills: sn.stats.kills }; };
     w.__valorFeet = () => ({ ...jumpState.current, vis: feetVis.current });
     w.__valorSkipBriefing = () => { briefingUntil.current = 0; };
     w.__valorXp = () => ({ careerXp: careerXp.current, rank: rankForXp(careerXp.current), intoRank: xpIntoRank(careerXp.current) });
@@ -1702,6 +1751,15 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
   const barTickAt = useRef(0);
   const barPicks = useRef<Array<{ i: number; dist: number }>>([]);
   const feel = GUN_FEEL[GUN];
+
+  // The supplies count can arrive after the fight has started (the query is async):
+  // hand it over the moment it does — once, so a later refetch (after a plate was
+  // used) can't refill the pouch mid-fight.
+  useEffect(() => {
+    if (suppliesLoaded.current || !kitEnabled || !supplies) return;
+    sim.setSupplies(supplies.plates, supplies.grenades);
+    suppliesLoaded.current = true;
+  }, [supplies, sim, kitEnabled]);
 
   useFrame((frame, rawDt) => {
     // Paused for the Operations board, or frozen behind the server-readiness gate:
@@ -2201,8 +2259,12 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
       moving,
       crouched: crouchCur.current > 0.5,
       airborne: !jumpState.current.grounded,
+      wantGrenade: kitEnabled && (wantGrenade.current || ct.grenade) && !jumpState.current.mantle,
+      wantPlate: kitEnabled && (wantPlate.current || ct.plate),
     };
     wantReload.current = false;
+    wantGrenade.current = false; ct.grenade = false;
+    wantPlate.current = false; ct.plate = false;
 
     // ── Co-op Endless (party mode) ──
     if (coop?.isHost) {
@@ -2304,6 +2366,31 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
         spawnBeam(from, ev.impact, true);                          // the line from their gun to you
         spawnBullet(from, ev.impact, ev.hit, true, ev.normal);     // and the round travelling down it
         audio.enemyShot(ev.from); // spatialised: you hear the direction
+      } else if (ev.kind === 'armorHit') {
+        // The plate took it: a hard metallic knock and a blue edge, not a wound.
+        audio.impact('wall', [pos.current.x, 1.2, pos.current.z]);
+        armorFlash.current = 1;
+        if (ev.broke) audio.hitmarker(true); // the crack of the last plate going
+      } else if (ev.kind === 'plateStart') {
+        audio.reloadStart();
+      } else if (ev.kind === 'plateOn') {
+        audio.reloadDone();
+        if (ev.fromStock) onSupplyUsedRef.current?.('plate');
+      } else if (ev.kind === 'pickup') {
+        audio.reward();
+        flashPickup(ev.item === 'plate' ? (ev.applied ? '+ ARMOR PLATE' : '+ SPARE PLATE') : '+ GRENADE');
+      } else if (ev.kind === 'grenadeThrow') {
+        audio.footstep(0.14); // the pin and the swing
+        if (ev.fromStock) onSupplyUsedRef.current?.('grenade');
+      } else if (ev.kind === 'grenadeExplode') {
+        audio.explosion(ev.pos);
+        const d = Math.hypot(ev.pos[0] - pos.current.x, ev.pos[2] - pos.current.z);
+        shake.current = Math.min(0.09, shake.current + Math.max(0, 0.09 - d * 0.008));
+        for (const n of [[0, 1, 0], [1, 0.4, 0], [-1, 0.4, 0], [0, 0.4, 1], [0, 0.4, -1]] as Vec3[]) impactFx.burst(ev.pos, n, 'dirt', 3.2);
+        impactFx.burst(ev.pos, [0, 1, 0], 'concrete', 4);
+        const fl = boomRef.current;
+        if (fl) { fl.position.set(ev.pos[0], ev.pos[1] + 0.4, ev.pos[2]); fl.visible = true; }
+        boomUntil.current = now + 0.16;
       } else if (ev.kind === 'playerHit') {
         // A round landing should MOVE you: the head snaps, the view rolls, and
         // you're shoved off the axis you were shot from.
@@ -2668,6 +2755,44 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
           const base = 0.30 + (e.phase - 1) * 0.11;
           rig.setTint(e.phase >= 3 ? 0xff2a1e : 0x6a1414, Math.min(0.75, base + bossFlash.current * 0.35));
         } else rig.setTint(0x000000, 0);
+      }
+    }
+
+    // ── dropped plates / grenades on the floor, grenades in flight, the blast ──
+    {
+      const drops = snap.drops;
+      for (let i = 0; i < DROP_POOL; i++) {
+        const g = dropRefs.current[i];
+        if (!g) continue;
+        const d = drops[i];
+        if (!d) { g.visible = false; continue; }
+        g.visible = true;
+        // Bob and turn, so a drop catches the eye on a busy floor.
+        g.position.set(d.x, 0.22 + Math.sin(now * 3 + d.id) * 0.05, d.z);
+        g.rotation.set(0, now * 1.6 + d.id, 0);
+        if (g.children[0]) g.children[0].visible = d.kind === 'plate';
+        if (g.children[1]) g.children[1].visible = d.kind === 'grenade';
+      }
+      const live = snap.liveGrenades;
+      for (let i = 0; i < NADE_POOL; i++) {
+        const m = nadeRefs.current[i];
+        if (!m) continue;
+        const gr = live[i];
+        if (!gr) { m.visible = false; continue; }
+        m.visible = true;
+        m.position.set(gr.x, gr.y, gr.z);
+        m.rotation.x += dt * 9; m.rotation.z += dt * 6; // tumbling
+      }
+      const fl = boomRef.current;
+      if (fl) {
+        const left = boomUntil.current - now;
+        fl.visible = left > 0;
+        if (left > 0) {
+          // A hot core that swells and burns out in a sixth of a second.
+          const t = 1 - left / 0.16;
+          fl.scale.setScalar(1 + t * 4.2);
+          (fl.material as THREE.MeshBasicMaterial).opacity = 0.95 * (1 - t) * (1 - t);
+        }
       }
     }
 
@@ -3369,6 +3494,15 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
     window.setTimeout(() => { if (el) el.style.opacity = '0'; }, killed ? 220 : crit ? 180 : 130);
   }
 
+  /** A short "+ ARMOR PLATE" callout under the crosshair. */
+  function flashPickup(text: string) {
+    const el = hud.current.pickupText;
+    if (!el) return;
+    el.textContent = text;
+    el.style.opacity = '1';
+    pickupUntil.current = performance.now() + 1300;
+  }
+
   function updateHud(snap: ReturnType<FpsSim['snapshot']>) {
     const h = hud.current;
     if (h.ammo) {
@@ -3446,6 +3580,25 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
       const frac = Math.max(0, snap.playerHp / snap.maxPlayerHp);
       h.healthFill.style.width = `${frac * 100}%`;
       h.healthFill.style.background = frac > 0.5 ? '#5fd08a' : frac > 0.25 ? '#ffb454' : '#ff4d3d';
+    }
+    // Armor: the blue bar over health. Two halves — one plate is one half.
+    if (h.armorFill) h.armorFill.style.width = `${(snap.armor / snap.maxArmor) * 100}%`;
+    armorFlash.current = Math.max(0, armorFlash.current - 0.06);
+    if (h.armorVignette) h.armorVignette.style.opacity = String(armorFlash.current * 0.8);
+    if (h.kitCount) {
+      const txt = `▮ ${snap.platesSpare}   ● ${snap.grenades}`;
+      if (h.kitCount.textContent !== txt) h.kitCount.textContent = txt;
+    }
+    if (h.grenadeBtn) { const t = String(snap.grenades); if (h.grenadeBtn.dataset.n !== t) { h.grenadeBtn.dataset.n = t; h.grenadeBtn.textContent = `NADE ${t}`; h.grenadeBtn.style.opacity = snap.grenades > 0 ? '1' : '0.4'; } }
+    if (h.plateBtn) { const t = String(snap.platesSpare); if (h.plateBtn.dataset.n !== t) { h.plateBtn.dataset.n = t; h.plateBtn.textContent = `PLATE ${t}`; h.plateBtn.style.opacity = snap.platesSpare > 0 ? '1' : '0.4'; } }
+    if (h.plateBar && h.plateBarFill) {
+      const p = snap.plateProgress;
+      h.plateBar.style.opacity = p >= 0 ? '1' : '0';
+      if (p >= 0) h.plateBarFill.style.width = `${Math.min(1, p) * 100}%`;
+    }
+    if (h.pickupText && pickupUntil.current > 0 && performance.now() > pickupUntil.current) {
+      h.pickupText.style.opacity = '0';
+      pickupUntil.current = 0;
     }
     if (h.vignette) {
       const lowHp = 1 - Math.min(1, snap.playerHp / 35);
@@ -3701,6 +3854,36 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
       {/* the land past the walls: hills rising above them, tree lines, houses, and
           grass on the floor. Scenery only — nothing in it collides (see Outskirts). */}
       <Outskirts style={outskirtsStyle} endless={endless} minimal={minimal} viewZ={viewZOf} />
+
+      {/* armor plates / grenades dropped by the dead (placed per frame) */}
+      {Array.from({ length: DROP_POOL }, (_, i) => (
+        <group key={`drop${i}`} ref={(g) => { dropRefs.current[i] = g; }} visible={false}>
+          <group>
+            <mesh geometry={UNIT_BOX} scale={[0.36, 0.06, 0.28]}>
+              <meshStandardMaterial color="#3a4350" metalness={0.6} roughness={0.45} emissive="#3fb8ff" emissiveIntensity={0.35} />
+            </mesh>
+            <mesh geometry={UNIT_BOX} position={[0, 0.035, 0]} scale={[0.3, 0.012, 0.22]}>
+              <meshBasicMaterial color="#7fd6ff" />
+            </mesh>
+          </group>
+          <mesh>
+            <sphereGeometry args={[0.09, 12, 10]} />
+            <meshStandardMaterial color="#4d5a34" roughness={0.6} emissive="#ffb347" emissiveIntensity={0.25} />
+          </mesh>
+        </group>
+      ))}
+      {/* grenades in flight */}
+      {Array.from({ length: NADE_POOL }, (_, i) => (
+        <mesh key={`nade${i}`} ref={(m) => { nadeRefs.current[i] = m; }} visible={false} castShadow>
+          <sphereGeometry args={[0.075, 10, 8]} />
+          <meshStandardMaterial color="#3f4a2c" roughness={0.55} metalness={0.2} />
+        </mesh>
+      ))}
+      {/* the blast: one hot, fast-growing flash ball */}
+      <mesh ref={boomRef} visible={false}>
+        <sphereGeometry args={[0.5, 16, 12]} />
+        <meshBasicMaterial color="#ff9a3c" transparent opacity={0.9} depthWrite={false} toneMapped={false} blending={THREE.AdditiveBlending} />
+      </mesh>
 
       {/* burned ground */}
       {/* endless rides this plane along under the player (see the endless flow), so
@@ -4318,7 +4501,13 @@ function GauntletRunController({ walletAddress }: { walletAddress: string }) {
   return null;
 }
 
-export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, resumeLevel, walletAddress, accountRank, accountXp, equippedGun, equippedAmmo, equippedMods, fieldKit, onExit, endless, seasonal, coop }: {
+export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, resumeLevel, walletAddress, accountRank, accountXp, equippedGun, equippedAmmo, equippedMods, fieldKit, onExit, endless, seasonal, coop, supplies, onSupplyUsed }: {
+  /** Armor plates and grenades the player BOUGHT, brought into this fight (capped
+   *  to what can be carried). Read once when a fight starts. */
+  supplies?: { plates: number; grenades: number };
+  /** One bought plate was fitted / one bought grenade thrown — deduct it from the
+   *  player's account. Free pickups from enemies never call this. */
+  onSupplyUsed?: (kind: 'plate' | 'grenade') => void;
   /** Boot straight into an ENDLESS run on the generated room chain, bypassing the
    *  campaign entirely. Present for Campaign Endless and the Seasonal Campaign;
    *  absent everywhere else. */
@@ -4383,6 +4572,7 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
     root: null, ammo: null, fireMode: null, weapon: null, loadout: null, attachments: null, nvgTint: null, scope: null, reload: null, reloadBar: null, reloadHint: null, hit: null,
     ch: { t: null, b: null, l: null, r: null, c: null }, lock: null, kills: null,
     healthFill: null, refills: null, vignette: null, hitDir: null, down: null, arrows: [],
+    armorFill: null, armorVignette: null, kitCount: null, plateBar: null, plateBarFill: null, pickupText: null, grenadeBtn: null, plateBtn: null,
     barRoot: [], barTrail: [], barFill: [],
     objText: null, survEnd: null, survEndText: null, waveHud: null, waveLabel: null, waveRooms: null, waveDone: null, waveDoneText: null, waveDoneSub: null, objArrow: null, briefing: null, complete: null, perf: null,
     lockReticle: null,
@@ -4396,7 +4586,7 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
 
   // Mobile is a first-class target (Marvy's note): a left move-stick, a right
   // look-pad, and fire/ADS/reload buttons write into this, read by FpsWorld.
-  const controls = useRef<Controls>({ moveX: 0, moveY: 0, lookX: 0, lookY: 0, aim: loadAimSettings(), view: loadCameraView(), fire: false, ads: false, crouch: false, reload: false, fireMode: false, swap: false, jump: false, toggle: null, lockCycle: false, tapAimX: null, tapAimY: null });
+  const controls = useRef<Controls>({ moveX: 0, moveY: 0, lookX: 0, lookY: 0, aim: loadAimSettings(), view: loadCameraView(), fire: false, ads: false, crouch: false, reload: false, fireMode: false, swap: false, jump: false, grenade: false, plate: false, toggle: null, lockCycle: false, tapAimX: null, tapAimY: null });
   const audio = useMemo(() => new FpsAudio(), []);
   useEffect(() => () => audio.dispose(), [audio]);
 
@@ -4474,6 +4664,9 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
     return () => { cancelled = true; };
   }, [missionIndex, runNonce, mode]);
   const retryConnect = () => gateConnectRef.current?.();
+  // A co-op teammate (not the host) gets no grenade / plate buttons: their own sim
+  // has no real enemies, so the kit would do nothing (see FpsWorld's kitEnabled).
+  const coopNonHost = !!coop && !coop.isHost;
   const mission = mode === 'endless' ? (seasonal ? SEASONAL_MISSION : ENDLESS_MISSION)
     : mode === 'gauntlet' ? GAUNTLET_MISSION
     : mode === 'survival' ? SURVIVAL_MISSION
@@ -4974,7 +5167,7 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
         <AdaptiveDpr />
         {perfOn && <PerfHud hud={hud} />}
         <Suspense fallback={null}>
-          <FpsWorld key={`${mode}-${missionIndex}-${runNonce}`} hud={hud} controls={controls} audio={audio} lowSpec={isTouch} lightFx={lightFx} minimal={minimal} mission={mission} onComplete={handleComplete} onDeath={handleDeath} pausedRef={menuOpenRef} gateRef={gateRef} accountRank={accountRank} accountXp={accountXp} equippedGun={equippedGun} equippedAmmo={equippedAmmo} equippedMods={equippedMods} fieldKit={fieldKit} endlessOpts={mode === 'endless' ? endless : undefined} coop={mode === 'endless' ? coop : undefined} />
+          <FpsWorld key={`${mode}-${missionIndex}-${runNonce}`} hud={hud} controls={controls} audio={audio} lowSpec={isTouch} lightFx={lightFx} minimal={minimal} mission={mission} onComplete={handleComplete} onDeath={handleDeath} pausedRef={menuOpenRef} gateRef={gateRef} accountRank={accountRank} accountXp={accountXp} equippedGun={equippedGun} equippedAmmo={equippedAmmo} equippedMods={equippedMods} fieldKit={fieldKit} endlessOpts={mode === 'endless' ? endless : undefined} coop={mode === 'endless' ? coop : undefined} supplies={supplies} onSupplyUsed={onSupplyUsed} />
         </Suspense>
       </Canvas>
 
@@ -5064,6 +5257,26 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
         <div style={{ position: 'absolute', left: isTouch ? 14 : 26, width: isTouch ? 150 : 220, height: 9, background: 'rgba(0,0,0,.55)', border: '1px solid rgba(255,255,255,.15)', ...(isTouch ? { top: 40 } : { bottom: 46 }) }}>
           <div ref={(r) => { hud.current.healthFill = r; }} style={{ width: '100%', height: '100%', background: '#5fd08a', transition: 'width .12s, background .2s' }} />
         </div>
+        {/* armor — sits on top of health, which it protects. Split down the middle:
+            one plate fills one half. */}
+        <div style={{ position: 'absolute', left: isTouch ? 14 : 26, width: isTouch ? 150 : 220, height: 5, background: 'rgba(0,0,0,.5)', border: '1px solid rgba(120,190,255,.25)', ...(isTouch ? { top: 32 } : { bottom: 58 }) }}>
+          <div ref={(r) => { hud.current.armorFill = r; }} style={{ width: '0%', height: '100%', background: 'linear-gradient(90deg,#3f9cff,#7fd6ff)', transition: 'width .15s', boxShadow: '0 0 6px rgba(80,170,255,.6)' }} />
+          <div style={{ position: 'absolute', left: '50%', top: -1, bottom: -1, width: 2, background: 'rgba(0,0,0,.75)' }} />
+        </div>
+        {/* spare plates + grenades carried */}
+        <div ref={(r) => { hud.current.kitCount = r; }}
+          style={{ position: 'absolute', left: isTouch ? 172 : 254, fontSize: 12, fontWeight: 700, letterSpacing: 1, color: '#bfe3ff', textShadow: '0 0 4px #000', pointerEvents: 'none', whiteSpace: 'pre', ...(isTouch ? { top: 33 } : { bottom: 47 }) }}>▮ 0   ● 0</div>
+        {/* blue edge: the armor took that one */}
+        <div ref={(r) => { hud.current.armorVignette = r; }} style={{ position: 'absolute', inset: 0, opacity: 0, pointerEvents: 'none', boxShadow: 'inset 0 0 120px 30px rgba(60,150,255,.7)' }} />
+        {/* fitting a plate */}
+        <div ref={(r) => { hud.current.plateBar = r; }} style={{ position: 'absolute', left: '50%', top: '58%', transform: 'translateX(-50%)', width: 120, opacity: 0, pointerEvents: 'none', textAlign: 'center', transition: 'opacity .1s' }}>
+          <div style={{ fontSize: 10, letterSpacing: 3, color: '#9fd4ff', marginBottom: 4, textShadow: '0 0 4px #000' }}>PLATING</div>
+          <div style={{ height: 4, background: 'rgba(0,0,0,.55)', border: '1px solid rgba(120,190,255,.3)' }}>
+            <div ref={(r) => { hud.current.plateBarFill = r; }} style={{ width: '0%', height: '100%', background: '#7fd6ff' }} />
+          </div>
+        </div>
+        {/* pickup callout */}
+        <div ref={(r) => { hud.current.pickupText = r; }} style={{ position: 'absolute', left: '50%', top: '64%', transform: 'translateX(-50%)', opacity: 0, transition: 'opacity .25s', pointerEvents: 'none', fontSize: 13, fontWeight: 800, letterSpacing: 3, color: '#9fd4ff', textShadow: '0 0 6px #000' }} />
         {/* second winds left in this attempt — a lit pip each. Sits just under the
             health bar, because it IS a health stat: it is how many more times this
             bar can come back. */}
@@ -5232,7 +5445,7 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
         </div>
         {!isTouch && (
           <div style={{ position: 'absolute', right: 26, top: 20, fontSize: 11, lineHeight: 1.7, textAlign: 'right', color: '#c3d1de', textShadow: '0 0 4px #000', background: 'rgba(0,0,0,.4)', padding: '6px 10px', borderRadius: 4 }}>
-            WASD move · MOUSE / ARROWS look<br />SPACE fire · SHIFT ads · T target · Q/E lean · C crouch · Z jump · R reload · B fire-mode<br />1 / 2 or X swap weapon · N nvg · F light · L laser · O optic · V view · M ops · ESC release mouse
+            WASD move · MOUSE / ARROWS look<br />SPACE fire · SHIFT ads · T target · Q/E lean · C crouch · Z jump · G grenade · H plate · R reload · B fire-mode<br />1 / 2 or X swap weapon · N nvg · F light · L laser · O optic · V view · M ops · ESC release mouse
           </div>
         )}
 
@@ -5354,6 +5567,12 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
             style={{ ...touchBtn('#8fb8d0', 52), ...controlStyle('crouch', layout), fontSize: 9, letterSpacing: 0 }}>CROUCH</div>
           <div {...tap('#7ee0ff', () => { controls.current.jump = true; })}
             style={{ ...touchBtn('#7ee0ff', 52), ...controlStyle('jump', layout), fontSize: 10, letterSpacing: 0.5 }}>JUMP</div>
+          {!coopNonHost && <>
+            <div ref={(r) => { hud.current.grenadeBtn = r; }} {...tap('#ffb347', () => { controls.current.grenade = true; })}
+              style={{ ...touchBtn('#ffb347', 46), ...controlStyle('grenade', layout), fontSize: 8, letterSpacing: 0 }}>NADE 0</div>
+            <div ref={(r) => { hud.current.plateBtn = r; }} {...tap('#7fd6ff', () => { controls.current.plate = true; })}
+              style={{ ...touchBtn('#7fd6ff', 46), ...controlStyle('plate', layout), fontSize: 8, letterSpacing: 0 }}>PLATE 0</div>
+          </>}
           {/* secondary actions — a slim column hugging the right edge, up off the gun */}
           <div {...tap('#ffb454', () => { controls.current.reload = true; })}
             style={{ ...touchBtn('#ffb454', 44), ...controlStyle('reload', layout) }}><Icon name="refresh" size={19} /></div>

@@ -8,6 +8,7 @@ import { useFightRewards } from '@/hooks/useFightRewards';
 import { usePlayerStore } from '@/stores/usePlayerStore';
 import { equippedGunId, equippedAmmoId, equippedAttachments } from '@/lib/guns';
 import { retryImport } from '@/lib/retryImport';
+import { useFightSupplies } from '@/hooks/useSupplies';
 
 // The tactical HUD face (see /dev/verb) — exposed as a CSS var for the scene.
 const tactical = Rajdhani({
@@ -38,6 +39,7 @@ function FightInner() {
   const router = useRouter();
   const { startFight, submitResult, reportLoss } = useFightRewards();
   const walletAddress = usePlayerStore((s) => s.player?.wallet_address);
+  const fightSupplies = useFightSupplies(walletAddress);
   // C1: the real account rank + XP so the in-game HUD reflects true server standing.
   const accountRank = usePlayerStore((s) => s.player?.rank);
   const accountXp = usePlayerStore((s) => s.player?.xp);
@@ -107,6 +109,8 @@ function FightInner() {
         startMission={startMission}
         resumeLevel={pveLevel}
         walletAddress={walletAddress}
+        supplies={fightSupplies.supplies}
+        onSupplyUsed={fightSupplies.onSupplyUsed}
         accountRank={accountRank}
         accountXp={accountXp}
         equippedGun={equippedGun}

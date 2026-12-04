@@ -612,6 +612,52 @@ export class FpsAudio {
     src.start();
   }
 
+  /**
+   * A grenade going off: a deep sub-thump under a burst of filtered noise, with a
+   * debris tail. Spatialised like an enemy shot, so you hear where it was.
+   */
+  explosion(at: [number, number, number]): void {
+    const ctx = this.ctx;
+    if (!ctx) return;
+    const sp = spatialize(this.lx, this.lz, this.lyaw, at[0], at[2]);
+    const t = ctx.currentTime;
+    const pan = ctx.createStereoPanner();
+    pan.pan.value = sp.pan * 0.7;
+    const out = ctx.createGain();
+    out.gain.value = Math.max(0.25, sp.gain) * 1.1;
+    pan.connect(out);
+    out.connect(this.impactBus);
+
+    // The thump: a sine dropping fast from 120 Hz to 38 Hz.
+    const osc = ctx.createOscillator();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(120, t);
+    osc.frequency.exponentialRampToValueAtTime(38, t + 0.45);
+    const og = ctx.createGain();
+    og.gain.setValueAtTime(0.0001, t);
+    og.gain.exponentialRampToValueAtTime(1.0, t + 0.012);
+    og.gain.exponentialRampToValueAtTime(0.0001, t + 0.7);
+    osc.connect(og); og.connect(pan);
+    osc.start(t); osc.stop(t + 0.75);
+
+    // The crack and the debris: white noise through a closing low-pass.
+    const len = Math.floor(ctx.sampleRate * 1.4);
+    const buf = ctx.createBuffer(1, len, ctx.sampleRate);
+    const data = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) data[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, 2.2);
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+    const lp = ctx.createBiquadFilter();
+    lp.type = 'lowpass';
+    lp.frequency.setValueAtTime(Math.min(6000, sp.lowpass * 1.5), t);
+    lp.frequency.exponentialRampToValueAtTime(260, t + 1.2);
+    const ng = ctx.createGain();
+    ng.gain.setValueAtTime(0.9, t);
+    ng.gain.exponentialRampToValueAtTime(0.0001, t + 1.35);
+    src.connect(lp); lp.connect(ng); ng.connect(pan);
+    src.start(t);
+  }
+
   /** You got hit — a low body thud + a sharp sting, centred. */
   hurt(): void {
     const ctx = this.ctx;

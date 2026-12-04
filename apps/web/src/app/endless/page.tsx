@@ -15,6 +15,7 @@ import LoadoutModal from '@/components/battle/LoadoutModal';
 import IdentityVerification from '@/components/onboarding/IdentityVerification';
 import WaveBoard from '@/components/battle/WaveBoard';
 import LoadingScreen from '@/components/ui/LoadingScreen';
+import { useFightSupplies } from '@/hooks/useSupplies';
 
 const tactical = Rajdhani({
   subsets: ['latin'],
@@ -54,6 +55,7 @@ export default function EndlessPage() {
   const inventory = usePlayerStore((s) => s.inventory);
   const playerSynced = usePlayerStore((s) => s.playerSynced);
   const { status, address } = useResolvedAuth();
+  const fightSupplies = useFightSupplies(address);
   const router = useRouter();
   const progress = useEndlessProgress(address); // no season id → Campaign Endless
 
@@ -124,6 +126,8 @@ export default function EndlessPage() {
         <ValorScene
           endless={{ seed, startWave, onWaveCleared, onDeath }}
           walletAddress={address}
+          supplies={fightSupplies.supplies}
+          onSupplyUsed={fightSupplies.onSupplyUsed}
           accountRank={player.rank}
           accountXp={player.xp}
           equippedGun={equippedGun}

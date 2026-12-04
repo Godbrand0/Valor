@@ -13,6 +13,7 @@ import { retryImport } from '@/lib/retryImport'
 import LoadingScreen from '@/components/ui/LoadingScreen'
 import type { CoopHostSnapshot, CoopOpts, CoopRemoteInput } from '@/engine/scene/ValorScene'
 import Redirect from '@/components/ui/Redirect'
+import { useFightSupplies } from '@/hooks/useSupplies';
 
 /** A fixed pseudo-season id, reusing `useEndlessProgress`'s existing
  *  wallet+season_id partition (the same mechanism the real Seasonal
@@ -57,6 +58,7 @@ const ValorScene = dynamic(
  */
 export default function CoopLobbyPage() {
   const { status, address } = useResolvedAuth()
+  const fightSupplies = useFightSupplies(address)
   const router = useRouter()
   const searchParams = useSearchParams()
   const player = usePlayerStore((s) => s.player)
@@ -201,6 +203,8 @@ export default function CoopLobbyPage() {
           endless={{ seed, startWave: 1, onWaveCleared, onDeath }}
           coop={coopOpts}
           walletAddress={address}
+          supplies={fightSupplies.supplies}
+          onSupplyUsed={fightSupplies.onSupplyUsed}
           accountRank={player?.rank}
           accountXp={player?.xp}
           equippedGun={equippedGun}

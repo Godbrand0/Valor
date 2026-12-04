@@ -2,13 +2,14 @@
 
 import { useState } from 'react'
 import { motion } from 'framer-motion'
-import { ShoppingBag, Store, Tag } from 'lucide-react'
+import { ShoppingBag, Store, Tag, Shield } from 'lucide-react'
 import MarketplaceGrid from '@/components/marketplace/MarketplaceGrid'
 import ResaleBrowse from '@/components/marketplace/ResaleBrowse'
+import SuppliesShop from '@/components/marketplace/SuppliesShop'
 import { useGBalance } from '@/hooks/useGBalance'
 import { useResolvedAuth } from '@/hooks/useResolvedAuth'
 
-type MarketTab = 'shop' | 'resale'
+type MarketTab = 'shop' | 'supplies' | 'resale'
 
 export default function MarketplacePage() {
   const { address } = useResolvedAuth()
@@ -48,7 +49,7 @@ export default function MarketplacePage() {
               <h1 className="font-display font-black text-white text-2xl tracking-wide">Marketplace</h1>
             </div>
           </div>
-          <p className="text-slate-500 text-xs">Guns · Ammo · Attachments · buy from the house or trade with other players</p>
+          <p className="text-slate-500 text-xs">Guns · Ammo · Attachments · Armor & grenades · buy from the house or trade with other players</p>
           {gBalance && (
             <div className="flex items-center justify-between px-4 py-3 rounded-xl"
               style={{ background: 'rgba(234,179,8,0.06)', border: '1px solid rgba(234,179,8,0.15)' }}>
@@ -62,8 +63,9 @@ export default function MarketplacePage() {
       {/* Shop vs Player Listings — two different sources (the house's catalogue
           vs another player's resale), kept visually and functionally separate
           instead of stacked under one scroll. */}
-      <div className="flex gap-2">
+      <div className="flex gap-2 overflow-x-auto -mx-1 px-1">
         <TabBtn active={tab === 'shop'} onClick={() => setTab('shop')} label="Shop" Icon={Store} />
+        <TabBtn active={tab === 'supplies'} onClick={() => setTab('supplies')} label="Supplies" Icon={Shield} />
         <TabBtn active={tab === 'resale'} onClick={() => setTab('resale')} label="Player Listings" Icon={Tag} />
       </div>
 
@@ -75,6 +77,8 @@ export default function MarketplacePage() {
       >
         {tab === 'shop' ? (
           <MarketplaceGrid walletAddress={address} />
+        ) : tab === 'supplies' ? (
+          <SuppliesShop walletAddress={address} />
         ) : (
           <ResaleBrowse walletAddress={address} />
         )}

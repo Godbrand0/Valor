@@ -1,0 +1,243 @@
+//! Supplies — armor plates and grenades bought in packs and brought into fights.
+//!
+//! `inventory` is own-it-or-don't; supplies are COUNTS that go down as they're
+//! used, so they live in `player_supplies`. A pack is paid in G$ with one signed
+//! EIP-2612 permit: the relay moves player → reward pool (the same path a debt
+//! settlement takes), then the pack is credited. The game reports each bought
+//! plate fitted / grenade thrown through `use`; free pickups from enemies never
+//! touch this.
+//!
+//!   GET  /players/{wallet}/supplies        → counts + the packs on sale
+//!   POST /players/{wallet}/supplies/buy    → permit for a pack's exact price
+//!   POST /players/{wallet}/supplies/use    → one bought plate/grenade was used
+
+use actix_web::{web, HttpRequest, HttpResponse};
+use ethers::types::{Address, U256};
+use rust_decimal::Decimal;
+use serde::Deserialize;
+use serde_json::json;
+
+use crate::utils::normalize_wallet;
+use crate::AppState;
+
+/// A pack on sale. Prices are whole G$ and server-authoritative: the client's
+/// signed amount must equal this exactly.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Pack {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub plates: i32,
+    pub grenades: i32,
+    pub price_g: u64,
+}
+
+pub const PACKS: [Pack; 4] = [
+    Pack { id: "plates_3",    name: "Armor Plates ×3",  plates: 3,  grenades: 0,  price_g: 15 },
+    Pack { id: "plates_10",   name: "Armor Plates ×10", plates: 10, grenades: 0,  price_g: 45 },
+    Pack { id: "grenades_3",  name: "Frag Grenades ×3", plates: 0,  grenades: 3,  price_g: 20 },
+    Pack { id: "grenades_10", name: "Frag Grenades ×10", plates: 0, grenades: 10, price_g: 60 },
+];
+
+/// Most of either a player can stockpile — a cap on a runaway client, not a
+/// gameplay limit (a fight only lets you carry a few at a time).
+pub const MAX_STOCK: i32 = 99;
+
+pub fn pack(id: &str) -> Option<Pack> {
+    PACKS.iter().copied().find(|p| p.id == id)
+}
+
+fn price_wei(p: &Pack) -> U256 {
+    U256::from(p.price_g) * U256::exp10(18)
+}
+
+async fn counts(db: &sqlx::PgPool, wallet: &str) -> (i32, i32) {
+    sqlx::query_as::<_, (i32, i32)>("SELECT plates, grenades FROM player_supplies WHERE wallet_address = $1")
+        .bind(wallet)
+        .fetch_optional(db)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or((0, 0))
+}
+
+fn packs_json() -> serde_json::Value {
+    json!(PACKS.iter().map(|p| json!({
+        "id": p.id, "name": p.name, "plates": p.plates, "grenades": p.grenades, "price_g": p.price_g,
+    })).collect::<Vec<_>>())
+}
+
+pub async fn get_supplies(state: web::Data<AppState>, path: web::Path<String>) -> HttpResponse {
+    let wallet = normalize_wallet(&path.into_inner());
+    let (plates, grenades) = counts(&state.db, &wallet).await;
+    HttpResponse::Ok().json(json!({ "plates": plates, "grenades": grenades, "packs": packs_json(), "max_stock": MAX_STOCK }))
+}
+
+#[derive(Deserialize)]
+pub struct BuyRequest {
+    pub pack: String,
+    /// The permit's value, in G$ wei — must equal the pack's price exactly.
+    pub amount_wei: String,
+    pub deadline: u64,
+    pub v: u8,
+    pub r: String,
+    pub s: String,
+}
+
+pub async fn buy_pack(
+    state: web::Data<AppState>,
+    path: web::Path<String>,
+    body: web::Json<BuyRequest>,
+) -> HttpResponse {
+    let wallet = normalize_wallet(&path.into_inner());
+    let from: Address = match wallet.parse() {
+        Ok(a) => a,
+        Err(_) => return HttpResponse::BadRequest().json(json!({"error": "Invalid wallet address"})),
+    };
+    let Some(p) = pack(&body.pack) else {
+        return HttpResponse::BadRequest().json(json!({"error": "Unknown pack"}));
+    };
+
+    // Must be a registered player (the tables reference players).
+    let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM players WHERE wallet_address = $1)")
+        .bind(&wallet).fetch_one(&state.db).await.unwrap_or(false);
+    if !exists {
+        return HttpResponse::NotFound().json(json!({"error": "Player not found"}));
+    }
+
+    // Don't take money for supplies we'd then refuse to store.
+    let (have_plates, have_grenades) = counts(&state.db, &wallet).await;
+    if have_plates + p.plates > MAX_STOCK || have_grenades + p.grenades > MAX_STOCK {
+        return HttpResponse::Conflict().json(json!({"error": format!("You can hold at most {} of each", MAX_STOCK)}));
+    }
+
+    let need = price_wei(&p);
+    match U256::from_dec_str(&body.amount_wei) {
+        Ok(signed) if signed == need => {}
+        Ok(_) => return HttpResponse::BadRequest().json(json!({"error": "Signed amount must equal the pack price"})),
+        Err(_) => return HttpResponse::BadRequest().json(json!({"error": "Invalid amount"})),
+    }
+
+    let chain = match state.chain.as_ref() {
+        Some(c) => c,
+        None => return HttpResponse::ServiceUnavailable().json(json!({"error": "Chain relay not available"})),
+    };
+    let pool = match chain.reward_pool_address() {
+        Some(a) => a,
+        None => return HttpResponse::ServiceUnavailable().json(json!({"error": "Reward pool not configured"})),
+    };
+    if !chain.relay_can_pay().await {
+        return HttpResponse::ServiceUnavailable().json(json!({
+            "error": "Valor can't process purchases right now — our relay is out of gas. You have not been charged.",
+            "code": crate::services::chain::RELAY_OUT_OF_GAS,
+        }));
+    }
+
+    // Move the G$ (player → reward pool). The permit's nonce makes this single-use,
+    // so a replayed request can't charge twice.
+    let hash = match chain.transfer_g_for(from, pool, need, body.deadline, body.v, &body.r, &body.s).await {
+        Ok(h) => format!("{:?}", h),
+        Err(e) => {
+            tracing::warn!("supply purchase transfer failed for {} {}: {}", wallet, p.id, e);
+            let msg = if e.contains("permit") { "Signature expired or invalid — try again".to_string() } else { e };
+            return HttpResponse::BadRequest().json(json!({"error": msg}));
+        }
+    };
+
+    // Paid — credit the pack. Logged loudly if it fails, since the G$ has moved.
+    let credited = sqlx::query_as::<_, (i32, i32)>(
+        "INSERT INTO player_supplies (wallet_address, plates, grenades)
+         VALUES ($1, $2, $3)
+         ON CONFLICT (wallet_address) DO UPDATE
+           SET plates = LEAST(player_supplies.plates + EXCLUDED.plates, $4),
+               grenades = LEAST(player_supplies.grenades + EXCLUDED.grenades, $4),
+               updated_at = now()
+         RETURNING plates, grenades",
+    )
+    .bind(&wallet).bind(p.plates).bind(p.grenades).bind(MAX_STOCK)
+    .fetch_one(&state.db)
+    .await;
+    let (plates, grenades) = match credited {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::error!("supply purchase PAID but not credited: {} {} tx={} — {}", wallet, p.id, hash, e);
+            return HttpResponse::InternalServerError().json(json!({"error": "Paid, but crediting failed — contact support", "tx_hash": hash}));
+        }
+    };
+    let amount = Decimal::from(p.price_g);
+    let _ = sqlx::query(
+        "INSERT INTO supply_purchases (wallet_address, pack, plates, grenades, amount_g, tx_hash)
+         VALUES ($1, $2, $3, $4, $5, $6)",
+    )
+    .bind(&wallet).bind(p.id).bind(p.plates).bind(p.grenades).bind(amount).bind(&hash)
+    .execute(&state.db).await;
+    crate::handlers::ledger::insert_ledger_entry(
+        &state.db, &wallet, "supply_purchase", amount, Some(&hash), None,
+        crate::services::chain_id::ChainId::Celo,
+    ).await;
+
+    tracing::info!("supplies: {} bought {} for {} G$ tx={}", wallet, p.id, p.price_g, hash);
+    HttpResponse::Ok().json(json!({ "ok": true, "tx_hash": hash, "plates": plates, "grenades": grenades }))
+}
+
+#[derive(Deserialize)]
+pub struct UseRequest {
+    /// "plate" or "grenade".
+    pub kind: String,
+}
+
+pub async fn use_supply(
+    req: HttpRequest,
+    state: web::Data<AppState>,
+    path: web::Path<String>,
+    body: web::Json<UseRequest>,
+) -> HttpResponse {
+    let wallet = normalize_wallet(&path.into_inner());
+    if let Err(resp) = crate::auth::verify_player_token(&req, &wallet) { return resp; }
+    let col = match body.kind.as_str() {
+        "plate" => "plates",
+        "grenade" => "grenades",
+        _ => return HttpResponse::BadRequest().json(json!({"error": "Unknown supply"})),
+    };
+    // Never below zero: a stray duplicate report just does nothing.
+    let sql = format!(
+        "UPDATE player_supplies SET {col} = GREATEST({col} - 1, 0), updated_at = now()
+         WHERE wallet_address = $1 RETURNING plates, grenades"
+    );
+    let row = sqlx::query_as::<_, (i32, i32)>(&sql).bind(&wallet).fetch_optional(&state.db).await;
+    match row {
+        Ok(Some((plates, grenades))) => HttpResponse::Ok().json(json!({ "plates": plates, "grenades": grenades })),
+        Ok(None) => HttpResponse::Ok().json(json!({ "plates": 0, "grenades": 0 })),
+        Err(e) => {
+            tracing::error!("supply use failed for {}: {}", wallet, e);
+            HttpResponse::InternalServerError().json(json!({"error": "Database error"}))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_pack_is_findable_priced_and_gives_something() {
+        for p in PACKS {
+            assert_eq!(pack(p.id), Some(p));
+            assert!(p.price_g > 0);
+            assert!(p.plates > 0 || p.grenades > 0);
+            assert!(p.plates <= MAX_STOCK && p.grenades <= MAX_STOCK);
+        }
+        assert_eq!(pack("free_stuff"), None);
+    }
+
+    #[test]
+    fn bigger_packs_are_cheaper_per_item() {
+        let per = |id: &str| { let p = pack(id).unwrap(); p.price_g as f64 / (p.plates + p.grenades) as f64 };
+        assert!(per("plates_10") < per("plates_3"));
+        assert!(per("grenades_10") < per("grenades_3"));
+    }
+
+    #[test]
+    fn price_is_whole_g_in_wei() {
+        assert_eq!(price_wei(&pack("plates_3").unwrap()), U256::from(15u64) * U256::exp10(18));
+    }
+}

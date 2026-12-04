@@ -18,6 +18,7 @@ import LoadoutModal from '@/components/battle/LoadoutModal';
 import { Rajdhani } from 'next/font/google';
 import LoadingScreen from '@/components/ui/LoadingScreen';
 import Redirect from '@/components/ui/Redirect';
+import { useFightSupplies } from '@/hooks/useSupplies';
 
 // The tactical HUD face, same as /fight — exposed as a CSS var for the scene.
 const tactical = Rajdhani({
@@ -54,6 +55,7 @@ export default function SeasonalPage() {
   const inventory = usePlayerStore((s) => s.inventory);
   const playerSynced = usePlayerStore((s) => s.playerSynced);
   const { status, address } = useResolvedAuth();
+  const fightSupplies = useFightSupplies(address);
   const router = useRouter();
   const { season, board, loading, refresh } = useSeasonalRun(address);
   const progress = useEndlessProgress(address, season?.id);
@@ -133,6 +135,8 @@ export default function SeasonalPage() {
           seasonal
           endless={{ seed, startWave, onWaveCleared, onDeath }}
           walletAddress={address}
+          supplies={fightSupplies.supplies}
+          onSupplyUsed={fightSupplies.onSupplyUsed}
           accountRank={player.rank}
           accountXp={player.xp}
           equippedGun={equippedGun}
