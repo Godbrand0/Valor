@@ -29,7 +29,7 @@ pub(crate) fn uuid_to_bytes32(id: Uuid) -> [u8; 32] {
 /// Best-effort, matching the surrounding call sites: the transaction is already
 /// mined by the time this runs, so failing to note it down must not look like
 /// the battle failed.
-async fn record_battle_chain_tx(
+pub(crate) async fn record_battle_chain_tx(
     db: &sqlx::PgPool,
     battle_id: Uuid,
     chain: crate::services::chain_id::ChainId,
@@ -463,6 +463,36 @@ pub(crate) async fn award_player(
             // A promotion enrolls the player in the new tier's on-chain pool; a prestige
             // does not (rank is unchanged, they're already in Diamond's pool).
             let promoted_rank: Option<String> = promoted.map(|r| r.to_string());
+            // Player-sent path: the reward and the rank-up record become signed records
+            // the player's own wallet sends (services/outbox.rs); the relay sends them
+            // only if the player doesn't. Pool enrollment stays a relay call.
+            if chain.signed_records_live() {
+                let mut relay_reward = false;
+                if claimed {
+                    let reference = ethers::utils::keccak256(format!("rank_up:{}:{}", wallet_owned, reward_key).as_bytes());
+                    match chain.sign_reward(false, addr, reward_g, reference) {
+                        Some(tx) => {
+                            crate::services::outbox::issue(&db, &tx, &wallet_owned,
+                                serde_json::json!({"source": "rank_up", "rank": reward_key, "amount": reward_g})).await;
+                        }
+                        None => relay_reward = true,
+                    }
+                }
+                if let Some(rank) = promoted_rank.as_deref() {
+                    let id = ethers::utils::keccak256(format!("rank_up:{}:{}", wallet_owned, rank).as_bytes());
+                    let tx = chain.sign_rank_up(id, addr, rank);
+                    crate::services::outbox::issue(&db, &tx, &wallet_owned, serde_json::json!({})).await;
+                }
+                tokio::spawn(async move {
+                    if relay_reward {
+                        settle_rank_up_reward(&db, &chain, &wallet_owned, &reward_key, reward_g, None).await;
+                    }
+                    if let Some(rank) = promoted_rank {
+                        chain.enroll_in_rank_pool(addr, &rank).await;
+                    }
+                });
+                continue;
+            }
             tokio::spawn(async move {
                 // MONEY FIRST. Each of these takes the global tx_lock and waits for its
                 // own confirmation, so whatever runs first delays everything after it —
@@ -472,7 +502,7 @@ pub(crate) async fn award_player(
                 // queueing behind them. Idempotent per (wallet, key) and shared with the
                 // reconcile sweep, so a failure here is re-attempted later.
                 if claimed {
-                    settle_rank_up_reward(&db, &chain, &wallet_owned, &reward_key, reward_g).await;
+                    settle_rank_up_reward(&db, &chain, &wallet_owned, &reward_key, reward_g, None).await;
                 }
                 if let Some(rank) = promoted_rank {
                     chain.record_rank_up(addr, rank.clone()).await;
@@ -551,6 +581,17 @@ pub(crate) async fn persist_battle(
         // Cloned here rather than read inside the task: `state` is a reference and
         // the spawned future outlives this call.
         let db = state.db.clone();
+        // Player-sent path: a signed record the player's own wallet sends (the winner,
+        // or the loser when a bot won); the relay sends it only if they don't.
+        if chain.signed_records_live() {
+            let sender = [winner_addr, loser_addr].into_iter().find(|a| !a.is_zero());
+            if let Some(sender) = sender {
+                let tx = chain.sign_battle(battle_bytes, winner_addr, loser_addr, xp_u8, 0, is_bot);
+                crate::services::outbox::issue(&db, &tx, &format!("{:?}", sender),
+                    serde_json::json!({"battle_id": battle_id.to_string()})).await;
+                return;
+            }
+        }
         tokio::spawn(async move {
             if let Some(hash) = chain.record_battle(battle_bytes, winner_addr, loser_addr, xp_u8, 0, is_bot).await {
                 let hash_str = format!("{:?}", hash);
@@ -1070,8 +1111,22 @@ pub async fn complete_live_fight(
 fn pay_first_clear_bounty(state: &AppState, wallet: String, level: i32, amount: u64) {
     let Some(chain) = state.chain.as_ref().cloned() else { return; };
     let db = state.db.clone();
+    // Player-sent path: a signed claim the player's own wallet sends; the outbox
+    // credits the row once it lands, and the relay sends it if they don't.
+    if chain.signed_records_live() {
+        if let Ok(addr) = wallet.parse::<Address>() {
+            let reference = ethers::utils::keccak256(format!("first_clear:{}:{}", wallet, level).as_bytes());
+            if let Some(tx) = chain.sign_reward(false, addr, amount, reference) {
+                tokio::spawn(async move {
+                    crate::services::outbox::issue(&db, &tx, &wallet,
+                        json!({"source": "first_clear", "level": level, "amount": amount})).await;
+                });
+                return;
+            }
+        }
+    }
     tokio::spawn(async move {
-        settle_first_clear_bounty(&db, &chain, &wallet, level, amount).await;
+        settle_first_clear_bounty(&db, &chain, &wallet, level, amount, None).await;
     });
 }
 
@@ -1085,12 +1140,13 @@ fn pay_first_clear_bounty(state: &AppState, wallet: String, level: i32, amount: 
 /// after the transfer) is reconciled to `paid` without a doomed, gas-wasting retry.
 /// A `failed` row never credited the ledger/lifetime, so crediting them here on a
 /// successful settle cannot double-count.
-async fn settle_first_clear_bounty(
+pub(crate) async fn settle_first_clear_bounty(
     db: &sqlx::PgPool,
     chain: &crate::services::chain::ChainWriter,
     wallet: &str,
     level: i32,
     amount: u64,
+    landed_tx: Option<String>,
 ) -> &'static str {
     let Ok(addr) = wallet.parse::<Address>() else {
         tracing::error!("first-clear bounty: bad wallet {}", wallet);
@@ -1104,7 +1160,7 @@ async fn settle_first_clear_bounty(
     let already_paid = chain.reward_ref_used(reference).await.unwrap_or(false);
     // Some(hash) = paid by THIS settle; None = landed in an earlier tx we no longer know.
     let result = if already_paid {
-        Ok(Some(None))
+        Ok(Some(landed_tx.clone()))
     } else {
         chain.distribute_reward(addr, amount, reference).await.map(|r| r.map(Some))
     };
@@ -1165,21 +1221,34 @@ async fn settle_first_clear_bounty(
 fn pay_op_play_bounty(state: &AppState, battle_id: Uuid, wallet: String, level: i32, amount: u64) {
     let Some(chain) = state.chain.as_ref().cloned() else { return; };
     let db = state.db.clone();
+    if chain.signed_records_live() {
+        if let Ok(addr) = wallet.parse::<Address>() {
+            let reference = ethers::utils::keccak256(format!("op_play:{}:{}", wallet, battle_id).as_bytes());
+            if let Some(tx) = chain.sign_reward(false, addr, amount, reference) {
+                tokio::spawn(async move {
+                    crate::services::outbox::issue(&db, &tx, &wallet,
+                        json!({"source": "op_play", "battle_id": battle_id.to_string(), "level": level, "amount": amount})).await;
+                });
+                return;
+            }
+        }
+    }
     tokio::spawn(async move {
-        settle_op_play_bounty(&db, &chain, battle_id, &wallet, level, amount).await;
+        settle_op_play_bounty(&db, &chain, battle_id, &wallet, level, amount, None).await;
     });
 }
 
 /// Attempt (or re-attempt) the on-chain payout for one pay-per-play op bounty. Mirrors
 /// `settle_first_clear_bounty` exactly, except the idempotency key is the battle id —
 /// every play is its own one-time payout, so replays of the same op each pay once.
-async fn settle_op_play_bounty(
+pub(crate) async fn settle_op_play_bounty(
     db: &sqlx::PgPool,
     chain: &crate::services::chain::ChainWriter,
     battle_id: Uuid,
     wallet: &str,
     level: i32,
     amount: u64,
+    landed_tx: Option<String>,
 ) -> &'static str {
     let Ok(addr) = wallet.parse::<Address>() else {
         tracing::error!("op-play bounty: bad wallet {}", wallet);
@@ -1191,7 +1260,7 @@ async fn settle_op_play_bounty(
     let already_paid = chain.reward_ref_used(reference).await.unwrap_or(false);
     // Some(hash) = paid by THIS settle; None = landed in an earlier tx we no longer know.
     let result = if already_paid {
-        Ok(Some(None))
+        Ok(Some(landed_tx.clone()))
     } else {
         chain.distribute_reward(addr, amount, reference).await.map(|r| r.map(Some))
     };
@@ -1243,12 +1312,13 @@ async fn settle_op_play_bounty(
 /// reconciled without a doomed retry, and the ledger/lifetime are credited only on a
 /// successful settle of a `failed`/`pending` row so they can never double-count.
 /// Shared by the live rank-up path and the reconcile sweep.
-async fn settle_rank_up_reward(
+pub(crate) async fn settle_rank_up_reward(
     db: &sqlx::PgPool,
     chain: &crate::services::chain::ChainWriter,
     wallet: &str,
     rank: &str,
     amount: u64,
+    landed_tx: Option<String>,
 ) -> &'static str {
     let Ok(addr) = wallet.parse::<Address>() else {
         tracing::error!("rank-up reward: bad wallet {}", wallet);
@@ -1260,7 +1330,7 @@ async fn settle_rank_up_reward(
     let already_paid = chain.reward_ref_used(reference).await.unwrap_or(false);
     // Some(hash) = paid by THIS settle; None = landed in an earlier tx we no longer know.
     let result = if already_paid {
-        Ok(Some(None))
+        Ok(Some(landed_tx.clone()))
     } else {
         chain.distribute_reward(addr, amount, reference).await.map(|r| r.map(Some))
     };
@@ -1395,8 +1465,10 @@ async fn run_reconcile_sweep(state: &AppState) -> serde_json::Value {
     let rows: Vec<(String, i32, i64)> = sqlx::query_as(
         "SELECT wallet_address, level, amount
          FROM first_clear_bounties
-         WHERE status = 'failed'
-            OR (status = 'pending' AND created_at < now() - interval '5 minutes')
+         WHERE (status = 'failed'
+            OR (status = 'pending' AND created_at < now() - interval '5 minutes'))
+           -- Not while the player's own signed claim is still waiting (services/outbox.rs).
+           AND NOT EXISTS (SELECT 1 FROM onchain_outbox o WHERE o.status IN ('issued','player_sent','relaying') AND o.wallet = first_clear_bounties.wallet_address AND o.meta->>'source' = 'first_clear' AND (o.meta->>'level')::int = first_clear_bounties.level)
          ORDER BY created_at ASC
          LIMIT 25",
     )
@@ -1407,7 +1479,7 @@ async fn run_reconcile_sweep(state: &AppState) -> serde_json::Value {
     let attempted = rows.len();
     let mut reconciled = 0u32;
     for (wallet, level, amount) in rows {
-        if settle_first_clear_bounty(&state.db, &chain, &wallet, level, amount.max(0) as u64).await == "paid" {
+        if settle_first_clear_bounty(&state.db, &chain, &wallet, level, amount.max(0) as u64, None).await == "paid" {
             reconciled += 1;
         }
     }
@@ -1417,8 +1489,10 @@ async fn run_reconcile_sweep(state: &AppState) -> serde_json::Value {
     let rank_rows: Vec<(String, String, i64)> = sqlx::query_as(
         "SELECT wallet_address, rank, amount
          FROM rank_up_rewards
-         WHERE status = 'failed'
-            OR (status = 'pending' AND created_at < now() - interval '5 minutes')
+         WHERE (status = 'failed'
+            OR (status = 'pending' AND created_at < now() - interval '5 minutes'))
+           -- Not while the player's own signed claim is still waiting (services/outbox.rs).
+           AND NOT EXISTS (SELECT 1 FROM onchain_outbox o WHERE o.status IN ('issued','player_sent','relaying') AND o.wallet = rank_up_rewards.wallet_address AND o.meta->>'source' = 'rank_up' AND o.meta->>'rank' = rank_up_rewards.rank)
          ORDER BY created_at ASC
          LIMIT 25",
     )
@@ -1429,7 +1503,7 @@ async fn run_reconcile_sweep(state: &AppState) -> serde_json::Value {
     let rank_attempted = rank_rows.len();
     let mut rank_reconciled = 0u32;
     for (wallet, rank, amount) in rank_rows {
-        if settle_rank_up_reward(&state.db, &chain, &wallet, &rank, amount.max(0) as u64).await == "paid" {
+        if settle_rank_up_reward(&state.db, &chain, &wallet, &rank, amount.max(0) as u64, None).await == "paid" {
             rank_reconciled += 1;
         }
     }
@@ -1439,8 +1513,10 @@ async fn run_reconcile_sweep(state: &AppState) -> serde_json::Value {
     let play_rows: Vec<(Uuid, String, i32, i64)> = sqlx::query_as(
         "SELECT battle_id, wallet_address, level, amount
          FROM op_play_bounties
-         WHERE status = 'failed'
-            OR (status = 'pending' AND created_at < now() - interval '5 minutes')
+         WHERE (status = 'failed'
+            OR (status = 'pending' AND created_at < now() - interval '5 minutes'))
+           -- Not while the player's own signed claim is still waiting (services/outbox.rs).
+           AND NOT EXISTS (SELECT 1 FROM onchain_outbox o WHERE o.status IN ('issued','player_sent','relaying') AND o.meta->>'source' = 'op_play' AND o.meta->>'battle_id' = op_play_bounties.battle_id::text)
          ORDER BY created_at ASC
          LIMIT 25",
     )
@@ -1451,7 +1527,7 @@ async fn run_reconcile_sweep(state: &AppState) -> serde_json::Value {
     let play_attempted = play_rows.len();
     let mut play_reconciled = 0u32;
     for (battle_id, wallet, level, amount) in play_rows {
-        if settle_op_play_bounty(&state.db, &chain, battle_id, &wallet, level, amount.max(0) as u64).await == "paid" {
+        if settle_op_play_bounty(&state.db, &chain, battle_id, &wallet, level, amount.max(0) as u64, None).await == "paid" {
             play_reconciled += 1;
         }
     }
@@ -1689,6 +1765,15 @@ pub async fn challenge_player(
         let xp_op = xp_opponent.min(255) as u8;
         let db = state.db.clone();
         let battle_uuid = battle_id;
+        // Player-sent path: the winner's own wallet sends the signed record.
+        if chain.signed_records_live() {
+            if let (Some(ch), Some(op)) = (ch_addr, op_addr) {
+                let (winner_addr, loser_addr) = if ch_won { (ch, op) } else { (op, ch) };
+                let tx = chain.sign_battle(battle_bytes, winner_addr, loser_addr, xp_ch, xp_op, false);
+                crate::services::outbox::issue(&db, &tx, &format!("{:?}", winner_addr),
+                    json!({"battle_id": battle_uuid.to_string()})).await;
+            }
+        } else {
         tokio::spawn(async move {
             if let (Some(ch), Some(op)) = (ch_addr, op_addr) {
                 let (winner_addr, loser_addr) = if ch_won { (ch, op) } else { (op, ch) };
@@ -1700,6 +1785,7 @@ pub async fn challenge_player(
                 }
             }
         });
+        }
     }
 
     HttpResponse::Ok().json(json!({

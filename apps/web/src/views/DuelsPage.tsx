@@ -1,6 +1,7 @@
 'use client'
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import dynamic from 'next/dynamic'
 import { useRouter, useSearchParams } from 'next/navigation'
 import { motion, AnimatePresence } from 'framer-motion'
@@ -60,6 +61,23 @@ function Row({ label, value, gold, strong }: {
  * The seed comes from the server on create/accept and is never chosen here — if a
  * challenger could pick it they would pick one they had already practised.
  */
+/** Closing your own staked duel before anyone accepts costs the cancel fee (the API
+ *  reports the rate). Says the exact split and asks first; free duels just close. */
+function confirmCancel(stakeG: number, feeBps: number | undefined, currency: string): boolean {
+  if (stakeG <= 0) return true
+  const fee = Math.floor((stakeG * (feeBps ?? 5000)) / 10_000)
+  const back = stakeG - fee
+  return window.confirm(
+    `Close this duel? You get ${back.toLocaleString()} ${currency} back. ` +
+    `Valor keeps ${fee.toLocaleString()} ${currency} (${((feeBps ?? 5000) / 100).toFixed(0)}%) because you're backing out of your own duel.`,
+  )
+}
+
+function cancelLabel(stakeG: number, feeBps: number | undefined, currency: string): string {
+  const back = stakeG - Math.floor((stakeG * (feeBps ?? 5000)) / 10_000)
+  return `Close duel · get ${back.toLocaleString()} ${currency} back`
+}
+
 export default function DuelsPage() {
   const { status, address } = useResolvedAuth()
   const router = useRouter()
@@ -67,7 +85,7 @@ export default function DuelsPage() {
   const player = usePlayerStore((s) => s.player)
   const playerSynced = usePlayerStore((s) => s.playerSynced)
   const inventory = usePlayerStore((s) => s.inventory)
-  const { duels, loading, pending, signerReady, freeAllowed, createDuel, acceptDuel, submitScore, cancelDuel } = useDuels(address)
+  const { duels, loading, pending, signerReady, freeAllowed, createDuel, acceptDuel, resumeDuel, submitScore, cancelDuel } = useDuels(address)
   const walletClientError = useActiveWalletClientError()
 
   // Arrived here via "Challenge" on a friend's row in /friends — reserves the
@@ -101,6 +119,12 @@ export default function DuelsPage() {
   const beginRun = useCallback((r: DuelRun) => {
     setRun(r); setWaves(0); setResult(null); setPickingLoadout(true)
   }, [])
+
+  // Play your own unfinished wave-race run again (a fresh run on a new token).
+  const onResume = useCallback(async (id: string) => {
+    setError(null)
+    try { beginRun(await resumeDuel(id)) } catch (e) { setError(e instanceof Error ? e.message : 'Could not resume your run') }
+  }, [resumeDuel, beginRun])
 
   const onCreate = useCallback(async (amount: number, invitedWallet?: string) => {
     setError(null)
@@ -144,8 +168,10 @@ export default function DuelsPage() {
 
   // ── The run itself ─────────────────────────────────────────────────────────
   if (playing && run) {
-    return (
-      <div style={{ position: 'fixed', inset: 0 }}>
+    // Full screen like Endless and the campaign: rendered into <body>, above the
+    // site's top bar and bottom tabs, so nothing of the menu shows during the run.
+    return createPortal(
+      <div style={{ position: 'fixed', inset: 0, zIndex: 100, background: '#000' }}>
         <ValorScene
           endless={{
             seed: run.seed,
@@ -168,7 +194,8 @@ export default function DuelsPage() {
           fieldKit={fieldKit}
           onExit={() => { void finishRun(waves, 0) }}
         />
-      </div>
+      </div>,
+      document.body,
     )
   }
 
@@ -206,7 +233,20 @@ export default function DuelsPage() {
   const stakeText = (s: number) => (isFree(s) ? 'Free match · no stake' : `${s.toLocaleString()} ${currency}`)
   // A free duel needs no stake signature, so a wallet that can't sign doesn't block it.
   const canStart = (s: number) => !pending && (isFree(s) || signerReady)
-  const myOpen = duels?.mine.find((d) => d.status === 'open' && d.challenger.toLowerCase() === address.toLowerCase())
+  const me = address.toLowerCase()
+  const myOpens = duels?.mine.filter((d) => d.status === 'open' && d.challenger.toLowerCase() === me) ?? []
+  const maxOpen = duels?.max_open_duels ?? 5
+  const maxResumes = duels?.max_resumes ?? 2
+  const noResultPct = ((duels?.no_result_fee_bps ?? 1000) / 100).toFixed(0)
+  // A wave-race run of yours with no score in yet, and restarts left to play it.
+  const canPlayMyRun = (d: NonNullable<typeof duels>['mine'][number]) => {
+    if (d.mode !== 'wave_race') return false
+    const amChallenger = d.challenger.toLowerCase() === me
+    const myScore = amChallenger ? d.challenger_score : d.opponent_score
+    const used = (amChallenger ? d.challenger_resumes : d.opponent_resumes) ?? 0
+    const live = d.status === 'accepted' || (amChallenger && d.status === 'open')
+    return live && myScore === null && used < maxResumes
+  }
 
   return (
     <div
@@ -274,7 +314,7 @@ export default function DuelsPage() {
             ) : result.draw ? (
               <>
                 <p className="font-display font-black text-white text-lg">Draw</p>
-                <p className="text-slate-400 text-sm">Identical scores — both stakes refunded in full, no cut taken.</p>
+                <p className="text-slate-400 text-sm">Identical scores — both stakes refunded, less Valor's {noResultPct}%.</p>
               </>
             ) : result.winner?.toLowerCase() === address.toLowerCase() ? (
               <>
@@ -302,7 +342,7 @@ export default function DuelsPage() {
         )}
 
         {/* ── Open a duel ──────────────────────────────────────────────────── */}
-        {!myOpen && !result && !confirm && (
+        {myOpens.length < maxOpen && !result && !confirm && (
           <div className="rounded-xl border border-valor-border bg-valor-surface p-5 flex flex-col gap-3">
             <div className="flex items-center justify-between">
               <p className="font-display font-black text-white text-sm uppercase tracking-wider">
@@ -399,8 +439,9 @@ export default function DuelsPage() {
 
             <p className="text-slate-500 text-xs leading-relaxed">
               Your stake leaves your wallet now and is held until the duel resolves.
-              Both fighters run the same map, one life each. A draw refunds both
-              stakes in full and takes no cut.
+              Both fighters run the same map, one life each. A draw, or a duel nobody
+              accepts before it expires, refunds each stake less {noResultPct}%. Closing
+              your own open duel refunds {100 - Number(((duels?.cancel_fee_bps ?? 5000) / 100).toFixed(0))}%.
             </p>
 
             <div className="flex gap-2">
@@ -428,25 +469,36 @@ export default function DuelsPage() {
           </div>
         )}
 
-        {myOpen && (
-          <div className="rounded-xl border border-valor-gold/30 bg-valor-surface p-5 flex flex-col gap-2">
+        {myOpens.map((myOpen) => (
+          <div key={myOpen.id} className="rounded-xl border border-valor-gold/30 bg-valor-surface p-5 flex flex-col gap-2">
             <p className="font-display font-black text-white text-sm uppercase tracking-wider">Your open duel</p>
             <p className="text-slate-400 text-sm">
               {isFree(myOpen.stake_g) ? 'Free duel' : `${myOpen.stake_g.toLocaleString()} ${currency} staked`} — waiting for someone to accept.
             </p>
+            {/* Left before playing your own run? Play it now (a fresh run, capped restarts). */}
+            {canPlayMyRun(myOpen) && (
+              <button
+                onClick={() => { void onResume(myOpen.id) }}
+                disabled={pending}
+                className="mt-1 w-full min-h-12 rounded-xl bg-valor-gold text-black font-bold text-sm hover:bg-valor-gold-light transition-colors disabled:opacity-40"
+              >
+                Play my run
+              </button>
+            )}
             {/* Closing is a REFUND, not a payment, so it needs no signature and
-                stays available even when the wallet can't sign. A real button
-                rather than faint text — it is the only way out of an open duel,
-                and it moves money back to the player. */}
+                stays available even when the wallet can't sign. */}
             <button
-              onClick={() => { setError(null); void cancelDuel(myOpen.id).catch((e) => setError(e.message)) }}
+              onClick={() => {
+                if (!confirmCancel(myOpen.stake_g, duels?.cancel_fee_bps, currency)) return
+                setError(null); void cancelDuel(myOpen.id).catch((e) => setError(e.message))
+              }}
               disabled={pending}
               className="mt-1 w-full min-h-12 rounded-xl border border-valor-border bg-valor-surface-2 text-slate-200 font-bold text-sm hover:border-red-500/60 hover:text-red-300 transition-colors disabled:opacity-40"
             >
-              {pending ? 'Closing…' : isFree(myOpen.stake_g) ? 'Close duel' : 'Close duel & refund my stake'}
+              {pending ? 'Closing…' : isFree(myOpen.stake_g) ? 'Close duel' : cancelLabel(myOpen.stake_g, duels?.cancel_fee_bps, currency)}
             </button>
           </div>
-        )}
+        ))}
 
         {/* ── Challenges from friends ──────────────────────────────────────── */}
         {(duels?.invited.length ?? 0) > 0 && (
@@ -517,6 +569,25 @@ export default function DuelsPage() {
                       <p className="text-slate-500 text-[11px]">{d.challenger_score} — {d.opponent_score}</p>
                     )}
                   </div>
+                  {/* A wave-race run of yours you left unfinished: play it now. */}
+                  {d.status === 'accepted' && canPlayMyRun(d) && (
+                    <button
+                      onClick={() => { void onResume(d.id) }}
+                      disabled={pending}
+                      className="shrink-0 px-2.5 py-1 rounded-md text-[10px] font-bold uppercase tracking-wider text-black bg-valor-gold hover:bg-valor-gold-light transition-colors disabled:opacity-40"
+                    >
+                      Play
+                    </button>
+                  )}
+                  {/* An accepted Face-Off you left before the arena: get back into it. */}
+                  {d.status === 'accepted' && d.mode === 'face_off' && (
+                    <button
+                      onClick={() => router.push(`/faceoff?duel=${d.id}`)}
+                      className="shrink-0 px-2.5 py-1 rounded-md text-[10px] font-bold uppercase tracking-wider text-black bg-valor-gold hover:bg-valor-gold-light transition-colors"
+                    >
+                      Join
+                    </button>
+                  )}
                   <span className={`shrink-0 text-[11px] font-bold uppercase tracking-wider ${
                     won ? 'text-valor-gold' : drew ? 'text-slate-400' : d.status === 'resolved' ? 'text-slate-500' : 'text-slate-400'
                   }`}>

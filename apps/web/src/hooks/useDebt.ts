@@ -5,7 +5,8 @@ import { parseUnits, parseSignature } from 'viem'
 import { useState } from 'react'
 import { G_TOKEN_ADDRESS } from '@/lib/constants'
 import { useActiveWalletClient } from '@/hooks/useActiveWalletClient'
-import { useRelayAddress } from '@/hooks/useTransferOut'
+import { useSpender } from '@/hooks/useTransferOut'
+import { newPayKey, trySendPoolPayment } from '@/lib/playerTx'
 import { requirePermitDomain } from '@/editions/chain'
 import { authedFetch } from '@/lib/playerAuth'
 
@@ -45,7 +46,8 @@ export function useSettleDebt(walletAddress: string | undefined) {
   const queryClient = useQueryClient()
   const config = useConfig()
   const walletClient = useActiveWalletClient()
-  const { data: relayAddress } = useRelayAddress()
+  const { data: spender } = useSpender()
+  const relayAddress = spender?.address
   const [pending, setPending] = useState(false)
 
   const settle = async (owedG: number): Promise<string> => {
@@ -88,10 +90,21 @@ export function useSettleDebt(walletAddress: string | undefined) {
 
       const { v, r, s } = parseSignature(rawSig)
 
+      // Player payments: the player's own wallet repays through the pool; the server
+      // falls back to the relay with this same permit if that doesn't land.
+      let pay_key: string | undefined
+      let sentHash: string | undefined
+      if (spender?.kind === 'pool') {
+        pay_key = newPayKey()
+        sentHash = await trySendPoolPayment(walletClient, walletAddress as `0x${string}`, spender.address, {
+          purpose: 'debt', key: pay_key, to: spender.address, amount, permitValue: amount, deadline, v: Number(v), r, s,
+        })
+      }
+
       const res = await fetch(`${API}/players/${walletAddress}/settle-debt`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ amount_wei: amount.toString(), deadline: Number(deadline), v: Number(v), r, s }),
+        body: JSON.stringify({ amount_wei: amount.toString(), deadline: Number(deadline), v: Number(v), r, s, pay_key, tx_hash: sentHash }),
       })
 
       if (!res.ok) {

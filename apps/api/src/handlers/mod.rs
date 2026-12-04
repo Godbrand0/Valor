@@ -24,6 +24,7 @@ pub mod seasons;
 pub mod ledger;
 pub mod debts;
 pub mod gas;
+pub mod onchain;
 pub mod admin;
 pub mod consistency;
 pub mod client_errors;
@@ -121,9 +122,13 @@ pub fn configure_routes(cfg: &mut web::ServiceConfig) {
                 .route("/{wallet}/freeze-decay", web::post().to(players::freeze_decay))
                 .route("/{wallet}/ledger-summary", web::get().to(ledger::get_ledger_summary))
                 .route("/{wallet}/transfer", web::post().to(ledger::transfer_out))
+                .route("/{wallet}/transfer/quote", web::get().to(ledger::transfer_quote))
                 .route("/{wallet}/debt", web::get().to(debts::get_debt))
                 .route("/{wallet}/settle-debt", web::post().to(debts::settle_debt))
                 .route("/{wallet}/gas-topup", web::post().to(gas::gas_topup))
+                .route("/{wallet}/onchain", web::get().to(onchain::pending))
+                .route("/{wallet}/onchain/{id}/sent", web::post().to(onchain::sent))
+                .route("/{wallet}/onchain/{id}/relay", web::post().to(onchain::relay))
                 .route("/{wallet}/push-subscription", web::post().to(push::subscribe))
                 .route("/{wallet}/push-subscription", web::delete().to(push::unsubscribe))
                 .route("/{wallet}/contact-email", web::get().to(players::get_contact_email_status))
@@ -174,6 +179,7 @@ pub fn configure_routes(cfg: &mut web::ServiceConfig) {
                 .route("", web::post().to(duels::create_duel))
                 .route("/quick-match", web::get().to(duels::quick_match))
                 .route("/{id}/accept", web::post().to(duels::accept_duel))
+                .route("/{id}/resume", web::post().to(duels::resume_duel))
                 .route("/{id}/submit", web::post().to(duels::submit_duel_score))
                 .route("/{id}/cancel", web::post().to(duels::cancel_duel)),
         )

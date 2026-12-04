@@ -206,7 +206,13 @@ pub async fn get_withdraw_fee(
 // in the EIP-2612 permit it signs for a transfer-out.
 pub async fn get_relay_address(state: web::Data<AppState>) -> HttpResponse {
     match state.chain.as_ref() {
-        Some(chain) => HttpResponse::Ok().json(json!({ "address": format!("{:?}", chain.relay_address()) })),
+        // Once player payments are live the permit's spender is the main reward pool:
+        // the player's own wallet then makes the payment through it (services/payments.rs),
+        // with the relay's payFor as the fallback. `kind` tells the app which path it's on.
+        Some(chain) => HttpResponse::Ok().json(json!({
+            "address": format!("{:?}", chain.payment_spender()),
+            "kind": if chain.payments_live() { "pool" } else { "relay" },
+        })),
         None => HttpResponse::ServiceUnavailable().json(json!({"error": "Chain relay not available"})),
     }
 }
@@ -341,6 +347,45 @@ pub struct TransferRequest {
     pub v: u8,
     pub r: String,
     pub s: String,
+    /// Player payments (services/payments.rs): the key from the quote, and the hash
+    /// if the player's own wallet already sent the withdrawal.
+    #[serde(default)]
+    pub pay_key: Option<String>,
+    #[serde(default)]
+    pub tx_hash: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct QuoteQuery {
+    pub amount_wei: String,
+}
+
+// ── GET /players/:wallet/transfer/quote?amount_wei= ──────────────────────────
+// The exact split a withdrawal of `amount_wei` (gross) would use right now: what the
+// destination gets, the fee, and where the fee goes. The player's own wallet sends
+// exactly this through the pool, so the server can verify it to the wei.
+pub async fn transfer_quote(
+    state: web::Data<AppState>,
+    path: web::Path<String>,
+    q: web::Query<QuoteQuery>,
+) -> HttpResponse {
+    let wallet = normalize_wallet(&path.into_inner());
+    let amount: U256 = match U256::from_dec_str(&q.amount_wei) {
+        Ok(a) if !a.is_zero() => a,
+        _ => return HttpResponse::BadRequest().json(json!({"error": "Invalid amount"})),
+    };
+    let bps = withdraw_fee_bps();
+    let (net, fee, discounted) = match fee_discount_for(&state.db, &wallet).await {
+        Some((discount_bps, remaining)) => split_fee_discounted(amount, bps, discount_bps, remaining),
+        None => { let (n, f) = split_fee(amount, bps); (n, f, U256::zero()) }
+    };
+    HttpResponse::Ok().json(json!({
+        "net_wei": net.to_string(), "fee_wei": fee.to_string(), "fee_to": withdraw_fee_address(),
+        "discounted_wei": discounted.to_string(),
+        "pay_key": uuid::Uuid::new_v4().simple().to_string(),
+        "spender": state.chain.as_ref().map(|c| format!("{:?}", c.payment_spender())),
+        "pool_payments": state.chain.as_ref().map(|c| c.payments_live()).unwrap_or(false),
+    }))
 }
 
 pub async fn transfer_out(
@@ -410,6 +455,48 @@ pub async fn transfer_out(
         }
     };
 
+    // Player payments: the withdrawal goes through the pool from the player's own
+    // wallet (verified to the wei), or the relay's payFor with the same signature.
+    if chain.payments_live() {
+        let player_sent = body.tx_hash.is_some();
+        if !player_sent && !chain.relay_can_pay().await {
+            return HttpResponse::ServiceUnavailable().json(json!({
+                "error": "Valor can't send transactions right now — our relay is out of gas. \
+                          Your G$ has not been touched. This is on us, not your wallet; try again shortly.",
+                "code": crate::services::chain::RELAY_OUT_OF_GAS,
+            }));
+        }
+        if !discounted.is_zero() && !reserve_fee_discount(&state.db, &wallet, discounted).await {
+            let (n, f) = split_fee(amount, bps);
+            net = n; fee = f; discounted = U256::zero();
+        }
+        let key = body.pay_key.clone().filter(|k| crate::services::payments::valid_key(k))
+            .unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
+        let signed = crate::services::payments::Permit { value: amount, deadline: body.deadline, v: body.v, r: &body.r, s: &body.s };
+        let taken = crate::services::payments::take(
+            &state.db, chain, "withdraw", &wallet, &key, to, net, fee_to, fee, body.tx_hash.as_deref(), &signed,
+        ).await;
+        let taken = match (taken, body.tx_hash.as_deref()) {
+            (Ok(h), _) => Ok(h),
+            // The player's own withdrawal already moved their G$ but with a split that
+            // no longer matches (their fee discount changed in between). The money has
+            // left their wallet, so record it rather than pretend it didn't happen.
+            (Err(e), Some(h)) if e.contains("not this payment") => {
+                tracing::warn!("withdrawal {} for {} landed with a different split than the server's; recording it", h, wallet);
+                Ok(h.trim().to_lowercase())
+            }
+            (Err(e), _) => Err(e),
+        };
+        match taken {
+            Ok(h) => return finish_transfer_out(&state, &wallet, &body.to, h, net, fee, bps, discounted).await,
+            Err(e) => {
+                if !discounted.is_zero() { release_fee_discount(&state.db, &wallet, discounted).await; }
+                tracing::warn!("transfer-out payment failed for {}: {}", wallet, e);
+                return HttpResponse::BadRequest().json(json!({"error": e}));
+            }
+        }
+    }
+
     // Check the tank BEFORE spending the player's signature. A permit is
     // single-use per nonce, so submitting one we cannot pay for burns their
     // signature and leaves them to sign again for no reason.
@@ -456,7 +543,16 @@ pub async fn transfer_out(
         }
     };
     let hash_str = format!("{:?}", hash);
+    finish_transfer_out(&state, &wallet, &body.to, hash_str, net, fee, bps, discounted).await
+}
 
+/// Ledger + response for a completed withdrawal, whichever path sent it.
+#[allow(clippy::too_many_arguments)]
+async fn finish_transfer_out(
+    state: &web::Data<AppState>, wallet: &str, dest: &str, hash_str: String,
+    net: U256, fee: U256, bps: u64, discounted: U256,
+) -> HttpResponse {
+    let wallet = wallet.to_string();
     // Two rows, because they are two different facts: what the player sent out,
     // and what we took. Recording only the gross would make the fee invisible in
     // the very ledger a player checks when the number looks wrong.
@@ -466,7 +562,7 @@ pub async fn transfer_out(
         "transfer_out",
         wei_to_g(net),
         Some(&hash_str),
-        Some(&normalize_wallet(&body.to)),
+        Some(&normalize_wallet(dest)),
         ChainId::Celo,
     )
     .await;
@@ -485,7 +581,7 @@ pub async fn transfer_out(
 
     tracing::info!(
         "Transfer-out confirmed: {} -> {} net={} fee={} ({} bps, {} wei at the discount rate) tx={}",
-        wallet, body.to, net, fee, bps, discounted, hash_str,
+        wallet, dest, net, fee, bps, discounted, hash_str,
     );
 
     HttpResponse::Ok().json(json!({

@@ -93,6 +93,45 @@ pub struct RelayPurchaseRequest {
     pub v: u8,
     pub r: String,
     pub s: String,
+    /// Set when the player's own wallet already sent purchaseWithPermit (so the
+    /// player, not the relay, is the transaction sender). Verified on-chain below.
+    #[serde(default)]
+    pub tx_hash: Option<String>,
+}
+
+/// A purchase or gift tx the player sent themselves: it must have succeeded and carry
+/// the marketplace's own event for this buyer and item. Ok(None) means it is already
+/// recorded: the on-chain event sync (services/event_listener.rs) got there first and
+/// delivered + ledgered it, so the caller just reports success.
+pub(crate) async fn verify_player_sent(
+    state: &AppState,
+    tx_hash: &str,
+    buyer: Address,
+    recipient: Option<Address>,
+    on_chain_id: i16,
+) -> Result<Option<String>, HttpResponse> {
+    use std::str::FromStr;
+    let hash = tx_hash.trim().to_lowercase();
+    let Ok(h) = ethers::types::H256::from_str(&hash) else {
+        return Err(HttpResponse::BadRequest().json(json!({"error": "Invalid transaction hash"})));
+    };
+    let Some(chain) = state.chain.as_ref() else {
+        return Err(HttpResponse::ServiceUnavailable().json(json!({"error": "Chain not available"})));
+    };
+    match chain.verify_marketplace_tx(h, buyer, recipient, on_chain_id as u64).await {
+        Ok(true) => {
+            let recorded: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM g_ledger WHERE lower(tx_hash) = $1)")
+                .bind(&hash).fetch_one(&state.db).await.unwrap_or(false);
+            if !recorded {
+                // The buyer paid this tx's gas themselves: count it toward their refund.
+                let wallet = format!("{:?}", buyer);
+                crate::services::outbox::note_player_gas(&state.db, chain, &wallet, &hash).await;
+            }
+            Ok(if recorded { None } else { Some(hash) })
+        }
+        Ok(false) => Err(HttpResponse::BadRequest().json(json!({"error": "That transaction is not this purchase"}))),
+        Err(e) => Err(HttpResponse::BadRequest().json(json!({"error": e}))),
+    }
 }
 
 pub async fn purchase_item_relay(
@@ -143,7 +182,20 @@ pub async fn purchase_item_relay(
 
     let tx_hash: String;
 
-    if let Some(on_chain_id) = item.on_chain_id {
+    if let (Some(on_chain_id), Some(sent)) = (item.on_chain_id, body.tx_hash.as_deref()) {
+        // The player's own wallet already bought it on-chain: verify, then deliver.
+        let buyer: Address = match wallet.parse() {
+            Ok(a) => a,
+            Err(_) => return HttpResponse::BadRequest().json(json!({"error": "Invalid wallet address"})),
+        };
+        tx_hash = match verify_player_sent(&state, sent, buyer, None, on_chain_id).await {
+            Ok(Some(h)) => h,
+            Ok(None) => return HttpResponse::Ok().json(json!({
+                "success": true, "item_id": item_id, "wallet_address": wallet, "tx_hash": sent.trim().to_lowercase(),
+            })),
+            Err(resp) => return resp,
+        };
+    } else if let Some(on_chain_id) = item.on_chain_id {
         let buyer: Address = match wallet.parse() {
             Ok(a) => a,
             Err(_) => return HttpResponse::BadRequest().json(json!({"error": "Invalid wallet address"})),

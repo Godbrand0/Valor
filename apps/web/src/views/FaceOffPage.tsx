@@ -61,6 +61,23 @@ function Row({ label, value, gold, strong }: {
  * the same staking lobby Duels already has (reused via useDuels with
  * mode:'face_off') plus handing off to that live connection once accepted.
  */
+/** Closing your own staked duel before anyone accepts costs the cancel fee (the API
+ *  reports the rate). Says the exact split and asks first; free duels just close. */
+function confirmCancel(stakeG: number, feeBps: number | undefined, currency: string): boolean {
+  if (stakeG <= 0) return true
+  const fee = Math.floor((stakeG * (feeBps ?? 5000)) / 10_000)
+  const back = stakeG - fee
+  return window.confirm(
+    `Close this duel? You get ${back.toLocaleString()} ${currency} back. ` +
+    `Valor keeps ${fee.toLocaleString()} ${currency} (${((feeBps ?? 5000) / 100).toFixed(0)}%) because you're backing out of your own duel.`,
+  )
+}
+
+function cancelLabel(stakeG: number, feeBps: number | undefined, currency: string): string {
+  const back = stakeG - Math.floor((stakeG * (feeBps ?? 5000)) / 10_000)
+  return `Close duel · get ${back.toLocaleString()} ${currency} back`
+}
+
 export default function FaceOffPage() {
   const { status, address } = useResolvedAuth()
   const router = useRouter()
@@ -297,6 +314,8 @@ export default function FaceOffPage() {
             // accept wins the race, cancelDuel 409s and we're still here to
             // play the match instead of having already disconnected.
             const id = myOpen.id
+            // 'G$' literal: this runs inside an early return, before `currency` is declared.
+            if (!confirmCancel(myOpen.stake_g, duels?.cancel_fee_bps, 'G$')) return
             setStopWaitError(null)
             setStoppingWait(true)
             void cancelDuel(id).then(() => {
@@ -399,11 +418,14 @@ export default function FaceOffPage() {
           {isFree(myOpen.stake_g) ? 'Free match.' : `${myOpen.stake_g.toLocaleString()} ${currency} staked.`} You&apos;ll drop straight into the arena the moment someone accepts.
         </p>
         <button
-          onClick={() => { setError(null); void cancelDuel(myOpen.id).then(() => setActiveDuel(null)).catch((e) => setError(e.message)) }}
+          onClick={() => {
+            if (!confirmCancel(myOpen.stake_g, duels?.cancel_fee_bps, currency)) return
+            setError(null); void cancelDuel(myOpen.id).then(() => setActiveDuel(null)).catch((e) => setError(e.message))
+          }}
           disabled={pending}
           className="mt-2 text-xs text-slate-500 hover:text-red-300 transition-colors"
         >
-          {pending ? 'Closing…' : isFree(myOpen.stake_g) ? 'Cancel challenge' : 'Cancel & refund my stake'}
+          {pending ? 'Closing…' : isFree(myOpen.stake_g) ? 'Cancel challenge' : cancelLabel(myOpen.stake_g, duels?.cancel_fee_bps, currency)}
         </button>
         {error && <p className="text-red-400 text-xs">{error}</p>}
       </div>
