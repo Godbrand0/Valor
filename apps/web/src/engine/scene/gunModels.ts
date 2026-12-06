@@ -137,18 +137,29 @@ export const GUN_LENGTH: Record<GunId, number> = {
   ...PROCEDURAL_LEN,
 };
 
-/** Load + normalise every gun model. Returns one prototype per tier; clone before
- *  mutating. Suspends while the GLBs load, so mount under a <Suspense>. */
-export function useGunPrototypes(): Record<GunId, THREE.Group> {
-  const gltfs = useGLTF(GUN_IDS.map((id) => GUN_MODEL_URL[id]));
+/**
+ * Load + normalise gun models — by default every one, or just `ids`. Returns one
+ * prototype per requested gun; clone before mutating. Suspends while the GLBs
+ * load, so mount under a <Suspense>.
+ *
+ * A fight passes its LOADOUT (two guns): each GLB carries ~1 MB of embedded
+ * texture, and building all twelve meant fetching, decoding and keeping every
+ * one of them in GPU memory to hold two. The loadout is fixed for a mount (the
+ * scene remounts per op), so nothing outside it can ever be drawn.
+ */
+export function useGunPrototypes(ids: readonly GunId[] = ALL_GUN_IDS): Partial<Record<GunId, THREE.Group>> {
+  const key = ids.join(',');
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const want = useMemo(() => Array.from(new Set(ids)), [key]);
+  const glbIds = want.filter((id): id is Exclude<GunId, ProceduralGunId> => id in GUN_MODEL_URL);
+  const gltfs = useGLTF(glbIds.map((id) => GUN_MODEL_URL[id]));
   return useMemo(() => {
-    const out = {} as Record<GunId, THREE.Group>;
-    GUN_IDS.forEach((id, i) => { out[id] = buildPrototype(gltfs[i].scene, id); });
+    const out: Partial<Record<GunId, THREE.Group>> = {};
+    glbIds.forEach((id, i) => { out[id] = buildPrototype(gltfs[i].scene, id); });
     // Seasonal weapons are assembled here rather than loaded, so they cost no
     // network fetch and are ready on the same frame as the rest.
-    for (const id of PROCEDURAL_IDS) out[id] = buildProceduralGun(id, PROCEDURAL_LEN[id]);
+    for (const id of want) if (id in PROCEDURAL_LEN) out[id] = buildProceduralGun(id as ProceduralGunId, PROCEDURAL_LEN[id as ProceduralGunId]);
     return out;
-  }, [gltfs]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [gltfs, want]);
 }
-
-GUN_IDS.forEach((id) => useGLTF.preload(GUN_MODEL_URL[id]));

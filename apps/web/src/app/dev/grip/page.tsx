@@ -24,7 +24,7 @@ import type { GunId } from '@/engine/combat/GunStats';
 function Weapon({ id, ads, showHands, rig }: { id: GunId; ads: boolean; showHands: boolean; rig: boolean }) {
   const protos = useGunPrototypes();
   const model = useMemo(() => {
-    const g = protos[id].clone(true);
+    const g = protos[id]!.clone(true);
     g.rotateY(Math.PI);                 // same camera-facing turn the viewmodel applies
     g.scale.setScalar(WEAPON_VIEW[id].scale);
     if (showHands) g.add(buildViewmodelHands(id, g, GUN_LENGTH[id]));
