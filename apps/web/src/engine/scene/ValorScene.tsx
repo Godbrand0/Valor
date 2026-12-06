@@ -20,7 +20,8 @@ import {
 import { RANK_COLORS } from '../../lib/constants';
 import { linesFor, SPEAKER_META, type PresenceLine, type PresenceTrigger } from '../story/presence';
 import { GUN_FEEL } from '../combat/GunFeel';
-import { STARTER_GUN_ID, gunHandling, type GunId } from '../combat/GunStats';
+import { STARTER_GUN_ID, gunHandling, GUN_CATALOG, type GunId } from '../combat/GunStats';
+import { GunIcon } from '@/components/marketplace/GunIcons';
 import type { AmmoId, AttachmentId, AttachmentSlot } from '../combat/Loadout';
 import { FpsAudio } from '../audio';
 import { computeEdgeArrow } from '../verb/threatArrow';
@@ -364,8 +365,11 @@ const QUALITY_OPTIONS = [
  * Pause-menu SETTINGS page: graphics, aim speeds and (on touch) the button layout.
  * Every value applies live, so RESUME is the test.
  */
-function SettingsPanel({ isTouch, quality, pickQuality, aim, updateAim, sound, updateSound, view, setView, onCustomize, onBack, onResume }: {
+function SettingsPanel({ isTouch, quality, pickQuality, aim, updateAim, sound, updateSound, view, setView, onCustomize, onBack, onResume, equipment, toggleEquipment }: {
   isTouch: boolean;
+  /** Night vision / flashlight / laser / optic and whether each is on right now. */
+  equipment: { id: Attachment; label: string; key: string; color: string; on: boolean }[];
+  toggleEquipment: (id: Attachment) => void;
   view: CameraView;
   setView: (v: CameraView) => void;
   quality: 'auto' | 'high' | 'low';
@@ -385,6 +389,18 @@ function SettingsPanel({ isTouch, quality, pickQuality, aim, updateAim, sound, u
     <div style={{ width: 'min(92vw, 460px)', display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
       <div style={{ fontSize: 12, letterSpacing: 8, color: '#37d0e0' }}>SETTINGS</div>
 
+      <div style={head}>EQUIPMENT</div>
+      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignSelf: 'flex-start' }}>
+        {equipment.map((c) => (
+          <button key={c.id} onClick={() => toggleEquipment(c.id)} aria-pressed={c.on}
+            style={{ minWidth: 86, padding: '8px 12px', borderRadius: 8, fontFamily: UI_FONT, fontSize: 11, letterSpacing: 2, fontWeight: 700, cursor: 'pointer',
+              border: `1px solid ${c.on ? c.color : 'rgba(255,255,255,.18)'}`, background: c.on ? `${c.color}2e` : 'rgba(8,12,16,.6)', color: c.on ? c.color : '#9fb4c8' }}>
+            {c.label} · {c.on ? 'ON' : 'OFF'}{!isTouch && <span style={{ opacity: 0.5 }}> [{c.key}]</span>}
+          </button>
+        ))}
+      </div>
+      <div style={{ fontSize: 10, color: '#4f5d6a', marginTop: 5, alignSelf: 'flex-start' }}>Takes effect when you resume.</div>
+
       <div style={head}>SOUND</div>
       <div style={{ display: 'flex', alignItems: 'center', gap: 10, alignSelf: 'flex-start' }}>
         <span style={{ fontSize: 10, letterSpacing: 2, color: '#9fb4c8', width: 108 }}>SOUND</span>
@@ -403,7 +419,7 @@ function SettingsPanel({ isTouch, quality, pickQuality, aim, updateAim, sound, u
       <div style={{ alignSelf: 'flex-start' }}>
         <Segmented value={view} options={VIEW_OPTIONS} onPick={setView} />
         <div style={{ fontSize: 10, color: '#4f5d6a', marginTop: 5 }}>
-          {isTouch ? 'Also on the VIEW button in the fight' : 'Also on the V key'} · Face-Off is always first person
+          {isTouch ? 'First or third person' : 'Also on the V key'} · Face-Off is always first person
         </div>
       </div>
 
@@ -694,9 +710,22 @@ interface Hud {
   plateBarFill: HTMLDivElement | null;
   /** "+ ARMOR PLATE" pickup callout. */
   pickupText: HTMLDivElement | null;
-  /** Counts on the mobile GRENADE / PLATE buttons. */
-  grenadeBtn: HTMLDivElement | null;
-  plateBtn: HTMLDivElement | null;
+  /** The weapon dock (bottom centre): one card per carried weapon, its ammo line
+   *  and reload bar; and the plate / grenade cards beside them. */
+  slotCard: Array<HTMLDivElement | null>;
+  slotAmmo: Array<HTMLDivElement | null>;
+  slotMode: Array<HTMLDivElement | null>;
+  slotReload: Array<HTMLDivElement | null>;
+  dockPlate: HTMLDivElement | null;
+  dockPlateCount: HTMLDivElement | null;
+  dockPlateFill: HTMLDivElement | null;
+  dockNade: HTMLDivElement | null;
+  dockNadeCount: HTMLElement | null;
+  /** The touch GRENADE button (dimmed when you have none). */
+  nadeBtn: HTMLDivElement | null;
+  /** Armor plates 1 and 2 as sections of the health bar. */
+  armorP1: HTMLDivElement | null;
+  armorP2: HTMLDivElement | null;
   vignette: HTMLDivElement | null;
   hitDir: HTMLDivElement | null;
   down: HTMLDivElement | null;
@@ -723,6 +752,8 @@ interface Hud {
   adsBtn: HTMLDivElement | null;      // mobile ADS toggle, lit while aiming
   crouchBtn: HTMLDivElement | null;   // mobile crouch toggle, lit while crouched
   attachChips: Record<string, HTMLDivElement | null>; // mobile kit chips, lit while active
+  /** The equipment switched on right now (mirrored from the sim for the pause menu). */
+  activeAttachments: Attachment[];
   rankText: HTMLDivElement | null;
   xpBar: HTMLDivElement | null;
   xpPops: Array<HTMLDivElement | null>;
@@ -771,6 +802,9 @@ interface Controls {
   toggle: Attachment | null; // mobile attachment chip → toggle this
   // ── Assisted targeting (mobile) ──
   lockCycle: boolean;          // Target button tapped → acquire nearest / cycle to next
+  /** A weapon card in the dock was tapped: switch to that slot, or reload if it's
+   *  the one already in your hands. */
+  slotTap: number | null;
   tapAimX: number | null;      // a TAP on the aim surface (screen px) → lock the enemy there
   tapAimY: number | null;
 }
@@ -798,7 +832,7 @@ function PerfHud({ hud }: { hud: React.MutableRefObject<Hud> }) {
   return null;
 }
 
-function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, onComplete, onDeath, pausedRef, gateRef, accountRank, accountXp, equippedGun, equippedSidearm, equippedAmmo, equippedMods, fieldKit, endlessOpts, coop, supplies, onSupplyUsed }: {
+function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, onComplete, onDeath, pausedRef, gateRef, accountRank, accountXp, equippedGun, equippedSidearm, onLoadout, equippedAmmo, equippedMods, fieldKit, endlessOpts, coop, supplies, onSupplyUsed }: {
   hud: React.MutableRefObject<Hud>; controls: React.MutableRefObject<Controls>;
   // lowSpec = touch device (drives touch input/aim-assist). lightFx = drop the
   // expensive postprocessing. minimal = the aggressive tier for a struggling
@@ -834,6 +868,8 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
   supplies?: { plates: number; grenades: number };
   onSupplyUsed?: (kind: 'plate' | 'grenade') => void;
   equippedSidearm?: GunId;
+  /** Tells the HUD which weapons this fight carries, for the weapon dock. */
+  onLoadout?: (ids: GunId[]) => void;
 }) {
   const { camera, gl, scene } = useThree();
   // Read at fight start only (a re-fetch mid-fight must not rebuild the sim).
@@ -866,6 +902,7 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
   // otherwise YOUR pistol — the Longhorn if you equipped it, else the service sidearm.
   const SECONDARY: GunId = mission.secondary && mission.secondary !== 'sidearm' ? mission.secondary : (equippedSidearm ?? 'sidearm');
   const LOADOUT = useMemo<GunId[]>(() => [PRIMARY, SECONDARY], [PRIMARY, SECONDARY]);
+  useEffect(() => { onLoadout?.(LOADOUT); }, [LOADOUT, onLoadout]);
   const endless = !!mission.endless;
   // In endless the collider set is LIVE: rooms are appended ahead of the player and
   // pruned behind them, so this array is mutated in place rather than rebuilt. Every
@@ -2318,6 +2355,11 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
       audio.reloadEnd(); // a crisp mechanical click on the selector
     }
     if (wantSlot.current !== null) { sim.switchGun(wantSlot.current); wantSlot.current = null; }
+    // Dock card tapped: the other weapon → switch to it; the one in your hands → reload.
+    if (ct.slotTap !== null) {
+      if (ct.slotTap === sim.activeSlot) sim.startReload(); else sim.switchGun(ct.slotTap);
+      ct.slotTap = null;
+    }
     if (wantSwap.current || ct.swap) { wantSwap.current = false; ct.swap = false; sim.nextWeapon(); }
     if (wantToggle.current || ct.toggle) { sim.toggleAttachment(wantToggle.current ?? ct.toggle!); wantToggle.current = null; ct.toggle = null; }
     cam.getWorldDirection(fwd);
@@ -3670,6 +3712,7 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
     }
     if (h.nvgTint) h.nvgTint.style.opacity = String(nvgAmt.current);
     if (h.scope) h.scope.style.opacity = String(snap.attachments.includes('optic') ? adsCur.current : 0);
+    h.activeAttachments = snap.attachments as Attachment[];
     if (h.attachments) {
       // one chip per attachment; lit when active, dim + its key when not. A transparent
       // background on the "off" chip used to vanish entirely over bright sky/sand — every
@@ -3726,8 +3769,47 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
       const txt = `▮ ${snap.platesSpare}   ● ${snap.grenades}`;
       if (h.kitCount.textContent !== txt) h.kitCount.textContent = txt;
     }
-    if (h.grenadeBtn) { const t = String(snap.grenades); if (h.grenadeBtn.dataset.n !== t) { h.grenadeBtn.dataset.n = t; h.grenadeBtn.textContent = `NADE ${t}`; h.grenadeBtn.style.opacity = snap.grenades > 0 ? '1' : '0.4'; } }
-    if (h.plateBtn) { const t = String(snap.platesSpare); if (h.plateBtn.dataset.n !== t) { h.plateBtn.dataset.n = t; h.plateBtn.textContent = `PLATE ${t}`; h.plateBtn.style.opacity = snap.platesSpare > 0 ? '1' : '0.4'; } }
+    // Weapon dock: the card in your hands is lit and shows its live ammo; the other
+    // card is dim with the ammo it's holding.
+    for (let i = 0; i < snap.loadout.length; i++) {
+      const card = h.slotCard[i];
+      const active = i === snap.slot;
+      if (card) {
+        const want = active ? '1' : '0';
+        if (card.dataset.on !== want) {
+          card.dataset.on = want;
+          card.style.borderColor = active ? 'rgba(55,208,224,.85)' : 'rgba(255,255,255,.12)';
+          card.style.background = active ? 'linear-gradient(180deg, rgba(55,208,224,.16), rgba(6,10,16,.72))' : 'rgba(6,10,16,.55)';
+          card.style.opacity = active ? '1' : '0.72';
+          card.style.transform = active ? 'translateY(-4px)' : 'none';
+        }
+      }
+      const ammoEl = h.slotAmmo[i];
+      if (ammoEl) {
+        const n = snap.slotAmmo[i] ?? 0, mag = snap.slotMagazine[i] ?? 0;
+        const txt = `${n} / ${mag}`;
+        if (ammoEl.textContent !== txt) ammoEl.textContent = txt;
+        ammoEl.style.color = n === 0 ? '#ff4d3d' : n <= Math.ceil(mag * 0.25) ? '#ffb454' : '#e9edf2';
+      }
+      const modeEl = h.slotMode[i];
+      if (modeEl) {
+        const txt = active ? (snap.reloading ? 'RELOADING' : snap.fireMode.toUpperCase()) : '';
+        if (modeEl.textContent !== txt) modeEl.textContent = txt;
+        modeEl.style.color = snap.reloading ? '#ffb454' : '#8fb8d0';
+      }
+      const rl = h.slotReload[i];
+      if (rl) rl.style.width = active && snap.reloading ? `${Math.round((1 - snap.reloadRemaining / sim.gun.reloadTime) * 100)}%` : '0%';
+    }
+    if (h.dockPlateCount) { const t = String(snap.platesSpare); if (h.dockPlateCount.textContent !== t) h.dockPlateCount.textContent = t; }
+    if (h.dockPlate) h.dockPlate.style.opacity = snap.platesSpare > 0 ? '1' : '0.45';
+    if (h.dockPlateFill) h.dockPlateFill.style.width = snap.plateProgress >= 0 ? `${Math.min(1, snap.plateProgress) * 100}%` : '0%';
+    if (h.dockNadeCount) { const t = String(snap.grenades); if (h.dockNadeCount.textContent !== t) h.dockNadeCount.textContent = t; }
+    if (h.dockNade) h.dockNade.style.opacity = snap.grenades > 0 ? '1' : '0.45';
+    if (h.nadeBtn) h.nadeBtn.style.opacity = snap.grenades > 0 ? '1' : '0.45';
+    // The bar under the dock: health, then plate 1, then plate 2.
+    const half = snap.maxArmor / 2;
+    if (h.armorP1) h.armorP1.style.width = `${Math.min(1, snap.armor / half) * 100}%`;
+    if (h.armorP2) h.armorP2.style.width = `${Math.max(0, Math.min(1, (snap.armor - half) / half)) * 100}%`;
     if (h.plateBar && h.plateBarFill) {
       const p = snap.plateProgress;
       h.plateBar.style.opacity = p >= 0 ? '1' : '0';
@@ -4720,13 +4802,15 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
     root: null, ammo: null, fireMode: null, weapon: null, loadout: null, attachments: null, nvgTint: null, scope: null, reload: null, reloadBar: null, reloadHint: null, hit: null,
     ch: { t: null, b: null, l: null, r: null, c: null }, lock: null, kills: null,
     healthFill: null, refills: null, vignette: null, hitDir: null, down: null, arrows: [],
-    armorFill: null, armorVignette: null, kitCount: null, plateBar: null, plateBarFill: null, pickupText: null, grenadeBtn: null, plateBtn: null,
+    armorFill: null, armorVignette: null, kitCount: null, plateBar: null, plateBarFill: null, pickupText: null,
+    slotCard: [], slotAmmo: [], slotMode: [], slotReload: [], dockPlate: null, dockPlateCount: null, dockPlateFill: null, dockNade: null, dockNadeCount: null, nadeBtn: null, armorP1: null, armorP2: null,
     barRoot: [], barTrail: [], barFill: [],
     objText: null, survEnd: null, survEndText: null, waveHud: null, waveLabel: null, waveRooms: null, waveDone: null, waveDoneText: null, waveDoneSub: null, objArrow: null, briefing: null, complete: null, perf: null,
     lockReticle: null,
     adsBtn: null,
     crouchBtn: null,
     attachChips: {},
+    activeAttachments: [],
     rankText: null, xpBar: null, xpPops: [], rankUp: null, rankUpRank: null, rankUpG: null,
     subWrap: null, subName: null, subText: null,
     bossWrap: null, bossName: null, bossFill: null,
@@ -4734,7 +4818,7 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
 
   // Mobile is a first-class target (Marvy's note): a left move-stick, a right
   // look-pad, and fire/ADS/reload buttons write into this, read by FpsWorld.
-  const controls = useRef<Controls>({ moveX: 0, moveY: 0, lookX: 0, lookY: 0, aim: loadAimSettings(), view: loadCameraView(), fire: false, ads: false, crouch: false, reload: false, fireMode: false, swap: false, jump: false, grenade: false, plate: false, toggle: null, lockCycle: false, tapAimX: null, tapAimY: null });
+  const controls = useRef<Controls>({ moveX: 0, moveY: 0, lookX: 0, lookY: 0, aim: loadAimSettings(), view: loadCameraView(), fire: false, ads: false, crouch: false, reload: false, fireMode: false, swap: false, jump: false, grenade: false, plate: false, toggle: null, lockCycle: false, slotTap: null, tapAimX: null, tapAimY: null });
   const audio = useMemo(() => new FpsAudio(), []);
   useEffect(() => () => audio.dispose(), [audio]);
 
@@ -4990,8 +5074,12 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
   }, [setView]);
   // Pause menu page: the main actions, or the settings panel.
   const [pauseView, setPauseView] = useState<'main' | 'settings'>('main');
+  /** Which equipment is on, for the Settings toggles (read from the fight on pause). */
+  const [equipOn, setEquipOn] = useState<Attachment[]>([]);
   // Mobile HUD layout (positions / sizes / opacity), editable from SETTINGS.
   const [layout, setLayout] = useState<ControlLayout>(loadControlLayout);
+  /** The weapons this fight carries (reported by the world), for the dock. */
+  const [dockGuns, setDockGuns] = useState<GunId[]>([]);
   const [editingLayout, setEditingLayout] = useState(false);
 
   // Auto-detect: PerformanceMonitor flags a machine that can't hold framerate even
@@ -5102,7 +5190,10 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
 
   // C4 · deliberate pause menu. Non-destructive: opening it just freezes the game,
   // so an accidental open is a one-tap RESUME away (unlike the old exit-to-OPS button).
-  const openPause = () => { setPauseView('main'); setPaused(true); try { document.exitPointerLock?.(); } catch { /* ignore */ } };
+  const openPause = () => {
+    setEquipOn([...hud.current.activeAttachments]);
+    setPauseView('main'); setPaused(true); try { document.exitPointerLock?.(); } catch { /* ignore */ }
+  };
   const resume = () => setPaused(false);
   const restartFromPause = () => { setPaused(false); setDebrief(null); setRunNonce((n) => n + 1); };
   const exitToOps = () => { setPaused(false); setSelect(true); };
@@ -5315,7 +5406,7 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
         <AdaptiveDpr />
         {perfOn && <PerfHud hud={hud} />}
         <Suspense fallback={null}>
-          <FpsWorld key={`${mode}-${missionIndex}-${runNonce}`} hud={hud} controls={controls} audio={audio} lowSpec={isTouch} lightFx={lightFx} minimal={minimal} mission={mission} onComplete={handleComplete} onDeath={handleDeath} pausedRef={menuOpenRef} gateRef={gateRef} accountRank={accountRank} accountXp={accountXp} equippedGun={equippedGun} equippedSidearm={equippedSidearm} equippedAmmo={equippedAmmo} equippedMods={equippedMods} fieldKit={fieldKit} endlessOpts={mode === 'endless' ? endless : undefined} coop={mode === 'endless' ? coop : undefined} supplies={supplies} onSupplyUsed={onSupplyUsed} />
+          <FpsWorld key={`${mode}-${missionIndex}-${runNonce}`} hud={hud} controls={controls} audio={audio} lowSpec={isTouch} lightFx={lightFx} minimal={minimal} mission={mission} onComplete={handleComplete} onDeath={handleDeath} pausedRef={menuOpenRef} gateRef={gateRef} accountRank={accountRank} accountXp={accountXp} equippedGun={equippedGun} equippedSidearm={equippedSidearm} equippedAmmo={equippedAmmo} equippedMods={equippedMods} fieldKit={fieldKit} endlessOpts={mode === 'endless' ? endless : undefined} coop={mode === 'endless' ? coop : undefined} supplies={supplies} onSupplyUsed={onSupplyUsed} onLoadout={setDockGuns} />
         </Suspense>
       </Canvas>
 
@@ -5345,40 +5436,16 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
         {/* hitmarker */}
         <div ref={(r) => { hud.current.hit = r; }} style={{ position: 'absolute', left: '50%', top: '50%', transform: 'translate(-50%,-50%)', fontSize: 26, fontWeight: 700, opacity: 0, transition: 'opacity .08s', textShadow: '0 0 3px #000' }}>✕</div>
 
-        {/* attachment strip + ammo/weapon/reload, stacked in ONE flex column so the
-            chip row keeps a fixed gap above the panel no matter how tall the panel's
-            own content gets (the reload block appearing used to push its top edge
-            up into the chips, since each used an independent magic-number `bottom`).
-            On touch the chip strip hides and the panel sits top-right instead,
-            offset LEFT of the right action-button column (≤64px from the edge) so
-            the two can never overlap regardless of screen height. */}
-        <div style={{ position: 'absolute', right: isTouch ? 84 : 26, display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: 14, ...(isTouch ? { top: 10 } : { bottom: 22 }) }}>
-          <div ref={(r) => { hud.current.attachments = r; }} style={{ display: isTouch ? 'none' : 'flex', gap: 6, justifyContent: 'flex-end' }} />
-          <div style={{ textAlign: 'right' }}>
-            <div ref={(r) => { hud.current.weapon = r; }} style={{ fontSize: 13, letterSpacing: 2, fontWeight: 700, color: '#e9edf2', marginBottom: 1 }}>ASSAULT RIFLE</div>
-            <div ref={(r) => { hud.current.loadout = r; }} style={{ fontSize: 10, letterSpacing: 2, color: '#6f7d8c', marginBottom: 3 }}>1 · 2</div>
-            <div ref={(r) => { hud.current.fireMode = r; }} style={{ fontSize: 12, letterSpacing: 3, fontWeight: 700, color: '#8fb8d0', marginBottom: 2 }}>AUTO</div>
-            <div ref={(r) => { hud.current.ammo = r; }} style={{ fontSize: 30, fontWeight: 700, letterSpacing: 1 }}>24 / 24</div>
-            <div ref={(r) => { hud.current.reload = r; }} style={{ opacity: 0, marginTop: 4, fontSize: 12, color: '#ffb454' }}>
-              RELOADING
-              <div style={{ width: 120, height: 3, background: '#333', marginTop: 3, marginLeft: 'auto' }}>
-                <div ref={(r) => { hud.current.reloadBar = r; }} style={{ width: '0%', height: '100%', background: '#ffb454' }} />
-              </div>
+        {/* top-right status: rank / XP, kills, and the attachment toggles (keyboard
+            chips on desktop; the touch chips render with the touch controls). */}
+        <div style={{ position: 'absolute', right: isTouch ? 14 : 22, top: isTouch ? 10 : 16, display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: 6, pointerEvents: 'none' }}>
+          <div style={{ width: isTouch ? 130 : 170 }}>
+            <div ref={(r) => { hud.current.rankText = r; }} style={{ fontSize: 11, letterSpacing: 1.5, fontWeight: 700, color: '#cd7f32', textAlign: 'right', textShadow: '0 0 4px #000' }}>BRONZE · 0 / 1000 XP</div>
+            <div style={{ width: '100%', height: 3, background: '#2b3138', marginTop: 4, borderRadius: 2 }}>
+              <div ref={(r) => { hud.current.xpBar = r; }} style={{ width: '0%', height: '100%', background: '#cd7f32', borderRadius: 2 }} />
             </div>
-            <div ref={(r) => { hud.current.reloadHint = r; }} style={{ marginTop: 4, fontSize: 11, letterSpacing: 1, color: '#6f7d8c' }}>{isTouch ? 'TAP TO RELOAD' : 'PRESS [R] TO RELOAD'}</div>
           </div>
-        </div>
-
-        {/* kills — hidden on touch (the bottom-left is the movement thumb there) */}
-        <div ref={(r) => { hud.current.kills = r; }} style={{ position: 'absolute', left: 26, bottom: 22, fontSize: 13, color: '#9fb4c8', display: isTouch ? 'none' : 'block' }}>KILLS 0   ·   HS 0</div>
-
-        {/* rank + XP toward the next 1000 (the earn loop). On touch it lives TOP-left,
-            clear of the movement thumb (it used to sit under the joystick). */}
-        <div style={{ position: 'absolute', left: isTouch ? 14 : 26, width: isTouch ? 150 : 210, ...(isTouch ? { top: 58 } : { bottom: 48 }) }}>
-          <div ref={(r) => { hud.current.rankText = r; }} style={{ fontSize: 12, letterSpacing: 1.5, fontWeight: 700, color: '#cd7f32' }}>BRONZE · 0 / 1000 XP</div>
-          <div style={{ width: '100%', height: 4, background: '#2b3138', marginTop: 4, borderRadius: 2 }}>
-            <div ref={(r) => { hud.current.xpBar = r; }} style={{ width: '0%', height: '100%', background: '#cd7f32', borderRadius: 2 }} />
-          </div>
+          <div ref={(r) => { hud.current.kills = r; }} style={{ fontSize: 11, letterSpacing: 1, color: '#9fb4c8', textShadow: '0 0 4px #000' }}>KILLS 0   ·   HS 0</div>
         </div>
 
         {/* floating +XP on each kill */}
@@ -5400,20 +5467,6 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
           <div ref={(r) => { hud.current.rankUpG = r; }} style={{ fontSize: 16, fontWeight: 700, color: '#5fe0a8' }}>+20 G$</div>
         </div>
 
-        {/* health bar — the vital stat. On touch it takes the prime top-left slot
-            (it used to sit over the movement thumb); desktop keeps it bottom-left. */}
-        <div style={{ position: 'absolute', left: isTouch ? 14 : 26, width: isTouch ? 150 : 220, height: 9, background: 'rgba(0,0,0,.55)', border: '1px solid rgba(255,255,255,.15)', ...(isTouch ? { top: 40 } : { bottom: 46 }) }}>
-          <div ref={(r) => { hud.current.healthFill = r; }} style={{ width: '100%', height: '100%', background: '#5fd08a', transition: 'width .12s, background .2s' }} />
-        </div>
-        {/* armor — sits on top of health, which it protects. Split down the middle:
-            one plate fills one half. */}
-        <div style={{ position: 'absolute', left: isTouch ? 14 : 26, width: isTouch ? 150 : 220, height: 5, background: 'rgba(0,0,0,.5)', border: '1px solid rgba(120,190,255,.25)', ...(isTouch ? { top: 32 } : { bottom: 58 }) }}>
-          <div ref={(r) => { hud.current.armorFill = r; }} style={{ width: '0%', height: '100%', background: 'linear-gradient(90deg,#3f9cff,#7fd6ff)', transition: 'width .15s', boxShadow: '0 0 6px rgba(80,170,255,.6)' }} />
-          <div style={{ position: 'absolute', left: '50%', top: -1, bottom: -1, width: 2, background: 'rgba(0,0,0,.75)' }} />
-        </div>
-        {/* spare plates + grenades carried */}
-        <div ref={(r) => { hud.current.kitCount = r; }}
-          style={{ position: 'absolute', left: isTouch ? 172 : 254, fontSize: 12, fontWeight: 700, letterSpacing: 1, color: '#bfe3ff', textShadow: '0 0 4px #000', pointerEvents: 'none', whiteSpace: 'pre', ...(isTouch ? { top: 33 } : { bottom: 47 }) }}>▮ 0   ● 0</div>
         {/* blue edge: the armor took that one */}
         <div ref={(r) => { hud.current.armorVignette = r; }} style={{ position: 'absolute', inset: 0, opacity: 0, pointerEvents: 'none', boxShadow: 'inset 0 0 120px 30px rgba(60,150,255,.7)' }} />
         {/* fitting a plate */}
@@ -5425,11 +5478,78 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
         </div>
         {/* pickup callout */}
         <div ref={(r) => { hud.current.pickupText = r; }} style={{ position: 'absolute', left: '50%', top: '64%', transform: 'translateX(-50%)', opacity: 0, transition: 'opacity .25s', pointerEvents: 'none', fontSize: 13, fontWeight: 800, letterSpacing: 3, color: '#9fd4ff', textShadow: '0 0 6px #000' }} />
-        {/* second winds left in this attempt — a lit pip each. Sits just under the
-            health bar, because it IS a health stat: it is how many more times this
-            bar can come back. */}
-        <div ref={(r) => { hud.current.refills = r; }}
-          style={{ position: 'absolute', left: isTouch ? 14 : 26, fontSize: 11, letterSpacing: 3, lineHeight: 1, ...(isTouch ? { top: 54 } : { bottom: 30 }) }} />
+        {/* WEAPON DOCK — bottom centre. Your weapons side by side: tap/click a card
+            to switch to it, tap the one in your hands to reload. Plates and grenades
+            sit beside them; tap to fit / throw. On touch it centres in the gap
+            between the move stick and the action buttons, so it never covers them. */}
+        {dockGuns.length > 0 && !selectOpen && (
+          <div style={{ position: 'absolute', bottom: isTouch ? 10 : 16, left: isTouch ? 'calc(50% - 46px)' : '50%', transform: 'translateX(-50%)', display: 'flex', flexDirection: 'column', alignItems: 'stretch', gap: 5, pointerEvents: 'auto', zIndex: 4 }}>
+            {/* row 1: the weapons, then the plate */}
+            <div style={{ display: 'flex', alignItems: 'stretch', gap: isTouch ? 5 : 6 }}>
+              {dockGuns.map((g, i) => (
+                <div key={`${i}-${g}`} ref={(r) => { hud.current.slotCard[i] = r; }}
+                  role="button" aria-label={`${GUN_CATALOG[g].name}${i === 0 ? ' (primary)' : ' (pistol)'}`}
+                  onMouseDown={(e) => e.stopPropagation()}
+                  onPointerDown={(e) => { e.preventDefault(); e.stopPropagation(); controls.current.slotTap = i; }}
+                  style={{ position: 'relative', width: isTouch ? 132 : 188, height: isTouch ? 36 : 44, display: 'flex', alignItems: 'center', gap: isTouch ? 6 : 9, padding: isTouch ? '0 8px' : '0 11px', borderRadius: 8, border: '1px solid rgba(255,255,255,.12)', background: 'rgba(6,10,16,.55)', backdropFilter: 'blur(4px)', cursor: 'pointer', transition: 'background .12s, border-color .12s, opacity .12s', touchAction: 'none', overflow: 'hidden', boxSizing: 'border-box' }}>
+                  <GunIcon gunId={g} size={isTouch ? 30 : 38} color="#cfe0ea" />
+                  <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', justifyContent: 'center' }}>
+                    <div style={{ fontSize: isTouch ? 7.5 : 9, letterSpacing: 1.2, fontWeight: 700, color: '#9fb4c8', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{GUN_CATALOG[g].name.toUpperCase()}</div>
+                    <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', gap: 4 }}>
+                      <div ref={(r) => { hud.current.slotAmmo[i] = r; }} style={{ fontSize: isTouch ? 13 : 16, fontWeight: 700, lineHeight: 1.15 }}>0 / 0</div>
+                      <div ref={(r) => { hud.current.slotMode[i] = r; }} style={{ fontSize: 7.5, letterSpacing: 1.2, fontWeight: 700 }} />
+                    </div>
+                  </div>
+                  {!isTouch && <span style={{ position: 'absolute', top: 3, right: 5, fontSize: 9, color: '#5d6b78' }}>{i + 1}</span>}
+                  <div style={{ position: 'absolute', left: 0, right: 0, bottom: 0, height: 2 }}>
+                    <div ref={(r) => { hud.current.slotReload[i] = r; }} style={{ width: '0%', height: '100%', background: '#ffb454' }} />
+                  </div>
+                </div>
+              ))}
+              {!coopNonHost && (
+                <div ref={(r) => { hud.current.dockPlate = r; }} role="button" aria-label="Fit an armor plate"
+                  onMouseDown={(e) => e.stopPropagation()}
+                  onPointerDown={(e) => { e.preventDefault(); e.stopPropagation(); controls.current.plate = true; }}
+                  style={{ position: 'relative', width: isTouch ? 56 : 70, height: isTouch ? 36 : 44, display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 5, borderRadius: 8, border: '1px solid rgba(127,214,255,.35)', background: 'rgba(6,10,16,.6)', backdropFilter: 'blur(4px)', cursor: 'pointer', touchAction: 'none', overflow: 'hidden', boxSizing: 'border-box' }}>
+                  <svg width={isTouch ? 16 : 20} height={isTouch ? 16 : 20} viewBox="0 0 24 24" fill="none" stroke="#7fd6ff" strokeWidth="2"><path d="M12 3l7 3v5c0 4.5-3 8-7 10-4-2-7-5.5-7-10V6z" /></svg>
+                  <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start' }}>
+                    <div ref={(r) => { hud.current.dockPlateCount = r; }} style={{ fontSize: isTouch ? 13 : 16, fontWeight: 800, color: '#bfe3ff', lineHeight: 1 }}>0</div>
+                    <div style={{ fontSize: 6.5, letterSpacing: 1, color: '#7fa9c4' }}>{isTouch ? 'PLATE' : 'PLATE H'}</div>
+                  </div>
+                  <div style={{ position: 'absolute', left: 0, right: 0, bottom: 0, height: 2 }}>
+                    <div ref={(r) => { hud.current.dockPlateFill = r; }} style={{ width: '0%', height: '100%', background: '#7fd6ff' }} />
+                  </div>
+                </div>
+              )}
+              {/* Desktop keeps a grenade card here (G); on touch it's a right-side button. */}
+              {!isTouch && !coopNonHost && (
+                <div ref={(r) => { hud.current.dockNade = r; }} role="button" aria-label="Throw a grenade"
+                  onMouseDown={(e) => e.stopPropagation()}
+                  onPointerDown={(e) => { e.preventDefault(); e.stopPropagation(); controls.current.grenade = true; }}
+                  style={{ width: 70, height: 44, display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 5, borderRadius: 8, border: '1px solid rgba(255,179,71,.35)', background: 'rgba(6,10,16,.6)', backdropFilter: 'blur(4px)', cursor: 'pointer', boxSizing: 'border-box' }}>
+                  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#ffb347" strokeWidth="2"><circle cx="12" cy="14" r="6" /><path d="M12 8V5h3M15 5l2-2" /></svg>
+                  <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start' }}>
+                    <div ref={(r) => { hud.current.dockNadeCount = r; }} style={{ fontSize: 16, fontWeight: 800, color: '#ffd9a0', lineHeight: 1 }}>0</div>
+                    <div style={{ fontSize: 6.5, letterSpacing: 1, color: '#c49a5e' }}>NADE G</div>
+                  </div>
+                </div>
+              )}
+            </div>
+            {/* row 2: the health bar, exactly as wide as the row above — health,
+                then plate 1, then plate 2, each its own section. */}
+            <div style={{ display: 'flex', gap: 3, height: isTouch ? 7 : 8 }}>
+              <div style={{ flex: 2, background: 'rgba(0,0,0,.55)', border: '1px solid rgba(255,255,255,.15)', borderRadius: 2, overflow: 'hidden' }}>
+                <div ref={(r) => { hud.current.healthFill = r; }} style={{ width: '100%', height: '100%', background: '#5fd08a', transition: 'width .12s, background .2s' }} />
+              </div>
+              {[0, 1].map((k) => (
+                <div key={k} style={{ flex: 1, background: 'rgba(0,0,0,.5)', border: '1px solid rgba(120,190,255,.25)', borderRadius: 2, overflow: 'hidden' }}>
+                  <div ref={(r) => { if (k === 0) hud.current.armorP1 = r; else hud.current.armorP2 = r; }} style={{ width: '0%', height: '100%', background: 'linear-gradient(90deg,#3f9cff,#7fd6ff)', transition: 'width .15s', boxShadow: '0 0 6px rgba(80,170,255,.6)' }} />
+                </div>
+              ))}
+            </div>
+            <div ref={(r) => { hud.current.refills = r; }} style={{ fontSize: 9, letterSpacing: 3, lineHeight: 1, textAlign: 'center', pointerEvents: 'none' }} />
+          </div>
+        )}
 
         {/* damage vignette (red edges on hit / when low) */}
         <div ref={(r) => { hud.current.vignette = r; }} style={{ position: 'absolute', inset: 0, opacity: 0, pointerEvents: 'none', boxShadow: 'inset 0 0 150px 44px rgba(200,20,10,.85)', transition: 'opacity .09s' }} />
@@ -5461,10 +5581,10 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
         <div ref={(r) => { hud.current.down = r; }} style={{ position: 'absolute', inset: 0, opacity: 0, pointerEvents: 'none', display: 'flex', alignItems: 'center', justifyContent: 'center', background: 'rgba(24,0,0,.5)', color: '#ff5a47', fontSize: 46, fontWeight: 800, letterSpacing: 8 }}>DOWN</div>
 
         {/* objective banner (top-centre) */}
-        <div ref={(r) => { hud.current.objText = r; }} style={{ position: 'absolute', left: '50%', top: 66, transform: 'translateX(-50%)', fontSize: 14, letterSpacing: 2, color: '#37d0e0', textShadow: '0 0 6px #000', opacity: 0, whiteSpace: 'nowrap' }}>OBJECTIVE</div>
+        <div ref={(r) => { hud.current.objText = r; }} style={{ position: 'absolute', left: '50%', top: isTouch ? 12 : 16, transform: 'translateX(-50%)', fontSize: 14, letterSpacing: 2, color: '#37d0e0', textShadow: '0 0 6px #000', opacity: 0, whiteSpace: 'nowrap' }}>OBJECTIVE</div>
 
         {/* boss health bar */}
-        <div ref={(r) => { hud.current.bossWrap = r; }} style={{ position: 'absolute', left: '50%', top: 96, transform: 'translateX(-50%)', width: 360, opacity: 0, transition: 'opacity .3s', textAlign: 'center' }}>
+        <div ref={(r) => { hud.current.bossWrap = r; }} style={{ position: 'absolute', left: '50%', top: isTouch ? 40 : 46, transform: 'translateX(-50%)', width: 360, opacity: 0, transition: 'opacity .3s', textAlign: 'center' }}>
           <div ref={(r) => { hud.current.bossName = r; }} style={{ fontSize: 13, letterSpacing: 4, fontWeight: 700, color: '#e0455a', textShadow: '0 0 6px #000', marginBottom: 4 }}>VALOR</div>
           <div style={{ width: 360, height: 6, background: '#2a1114', border: '1px solid rgba(224,69,90,.4)' }}>
             <div ref={(r) => { hud.current.bossFill = r; }} style={{ width: '100%', height: '100%', background: 'linear-gradient(90deg,#ff4d3d,#e0455a)' }} />
@@ -5484,9 +5604,9 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
         {/* ENDLESS · standing wave readout. There is no mission list out here, so this
             is the ONLY thing telling the player where they are in the run: which wave,
             and how much of it is left. Always on, top-centre, under the crosshair line. */}
-        <div ref={(r) => { hud.current.waveHud = r; }} style={{ position: 'absolute', top: 14, left: '50%', transform: 'translateX(-50%)', display: endless ? 'flex' : 'none', flexDirection: 'column', alignItems: 'center', gap: 2, pointerEvents: 'none', userSelect: 'none' }}>
-          <div ref={(r) => { hud.current.waveLabel = r; }} style={{ fontSize: 15, fontWeight: 800, letterSpacing: 4, color: '#eab308' }}>WAVE 1</div>
-          <div ref={(r) => { hud.current.waveRooms = r; }} style={{ fontSize: 11, letterSpacing: 2, color: '#9fb4c8' }}>ROOM 1 / 2</div>
+        <div ref={(r) => { hud.current.waveHud = r; }} style={{ position: 'absolute', top: isTouch ? 8 : 14, left: '50%', transform: 'translateX(-50%)', display: endless ? 'flex' : 'none', flexDirection: 'column', alignItems: 'center', gap: 2, pointerEvents: 'none', userSelect: 'none' }}>
+          <div ref={(r) => { hud.current.waveLabel = r; }} style={{ fontSize: 13, fontWeight: 800, letterSpacing: 4, color: '#eab308', textShadow: '0 0 6px #000' }}>WAVE 1</div>
+          <div ref={(r) => { hud.current.waveRooms = r; }} style={{ fontSize: 10, letterSpacing: 2, color: '#9fb4c8', textShadow: '0 0 4px #000' }}>ROOM 1 / 2</div>
         </div>
 
         {/* ENDLESS · the wave-cleared beat. Fires the moment the last defender of a
@@ -5533,6 +5653,11 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
               aim={aim} updateAim={updateAim}
               sound={sound} updateSound={updateSound}
               view={view} setView={setView}
+              equipment={ATTACH_CHIPS.map((c) => ({ ...c, on: equipOn.includes(c.id) }))}
+              toggleEquipment={(id) => {
+                controls.current.toggle = id; // applied the moment the fight resumes
+                setEquipOn((cur) => (cur.includes(id) ? cur.filter((x) => x !== id) : [...cur, id]));
+              }}
               onCustomize={() => setEditingLayout(true)}
               onBack={() => setPauseView('main')} onResume={() => { setPauseView('main'); resume(); }}
             />
@@ -5586,23 +5711,6 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
           <MissionSelect current={mode === 'campaign' ? missionIndex : -1} progress={progress} onPick={pickMission} onSurvival={pickSurvival} onGauntlet={pickGauntlet} gauntletUnlocked={gauntletUnlocked} onClose={() => setSelect(false)} />
         )}
 
-        {/* zone / op label (operations are chosen outside the game now). On touch it
-            shifts right to clear the top-left EXIT button. */}
-        <div style={{ position: 'absolute', left: isTouch ? 90 : 150, top: 20, background: 'rgba(0,0,0,.4)', padding: '4px 10px', borderRadius: 4 }}>
-          <span style={{ fontSize: 12, letterSpacing: 2, color: '#c3d1de', textShadow: '0 0 4px #000' }}>{mode === 'endless' ? `Valor · ${seasonal ? 'SEASONAL CAMPAIGN' : 'ENDLESS'} · ${mission.name}` : mode === 'gauntlet' ? 'Valor · GAUNTLET · RANKED' : mode === 'survival' ? 'Valor · SURVIVAL · THE KILL-HOUSE' : `Valor · ${mission.zone} · OP ${missionIndex + 1}/${CAMPAIGN.length}`}</span>
-        </div>
-        {!isTouch && (
-          <div style={{ position: 'absolute', right: 26, top: 20, fontSize: 11, lineHeight: 1.7, textAlign: 'right', color: '#c3d1de', textShadow: '0 0 4px #000', background: 'rgba(0,0,0,.4)', padding: '6px 10px', borderRadius: 4 }}>
-            WASD move · MOUSE / ARROWS look<br />SPACE fire · SHIFT ads · T target · Q/E lean · C crouch · Z jump · G grenade · H plate · R reload · B fire-mode<br />1 / 2 or X swap weapon · N nvg · F light · L laser · O optic · V view · M ops · ESC release mouse
-          </div>
-        )}
-
-        {/* aim hint — desktop only (mobile has visible controls) */}
-        {!isTouch && (
-          <div ref={(r) => { hud.current.lock = r; }} style={{ position: 'absolute', left: '50%', top: '44%', transform: 'translate(-50%,0)', fontSize: 13, color: '#e9edf2', textShadow: '0 0 4px #000', background: 'rgba(0,0,0,.7)', padding: '8px 14px', borderRadius: 6 }}>
-            AIM UP/DOWN: move the mouse (captures on your first keypress) · or use the ARROW KEYS · Esc releases the mouse, then EXIT / ⏸ are top-left
-          </div>
-        )}
       </div>
 
       {/* ── Desktop EXIT / PAUSE — top-left, mirroring the touch cluster ──
@@ -5621,16 +5729,6 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
           grab the mouse again on the way in. */}
       {!isTouch && !selectOpen && !portrait && !paused && !debrief && (
         <div style={{ position: 'absolute', left: 26, top: 16, zIndex: 20, display: 'flex', alignItems: 'center', gap: 8, pointerEvents: 'auto' }}>
-          {onExit && (
-            <button
-              onMouseDown={(e) => e.stopPropagation()}
-              onClick={onExit}
-              title="Leave the fight"
-              style={{ height: 30, display: 'flex', alignItems: 'center', gap: 5, padding: '0 11px 0 8px', borderRadius: 8, background: 'rgba(6,10,16,.55)', border: '1px solid rgba(224,121,111,.4)', color: '#e6a29b', fontFamily: UI_FONT, fontSize: 11, letterSpacing: 2, backdropFilter: 'blur(6px)', cursor: 'pointer' }}
-            >
-              <span style={{ display: 'inline-flex', transform: 'scaleX(-1)' }}><Icon name="chevron" size={14} /></span>EXIT
-            </button>
-          )}
           <button
             onMouseDown={(e) => e.stopPropagation()}
             onClick={openPause}
@@ -5645,23 +5743,13 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
       {/* ── Mobile touch controls — glassy, tucked to the corners ── */}
       {isTouch && !selectOpen && !portrait && !paused && (
         <>
-          {/* C4 pause button — top-centre, ABOVE the aim strip (top:104) so it never
-              eats an aim touch. Safe to mis-tap: pause just freezes + offers RESUME. */}
+          {/* C4 pause button — top-left beside EXIT (top centre now belongs to the
+              health bar), ABOVE the aim strip (top:104) so it never eats an aim
+              touch. Safe to mis-tap: pause just freezes + offers RESUME. */}
           <div onTouchStart={(e) => { e.stopPropagation(); openPause(); }} onClick={openPause}
-            style={{ position: 'absolute', left: '50%', top: 8, transform: 'translateX(-50%)', zIndex: 20, width: 40, height: 34, display: 'flex', alignItems: 'center', justifyContent: 'center', borderRadius: 8, background: 'rgba(6,10,16,.88)', border: '1px solid rgba(255,255,255,.18)', color: '#cfe0ea', pointerEvents: 'auto' }}>
+            style={{ position: 'absolute', left: 10, top: 8, zIndex: 20, width: 40, height: 34, display: 'flex', alignItems: 'center', justifyContent: 'center', borderRadius: 8, background: 'rgba(6,10,16,.88)', border: '1px solid rgba(255,255,255,.18)', color: '#cfe0ea', pointerEvents: 'auto' }}>
             <Icon name="pause" size={18} />
           </div>
-
-          {/* EXIT — top-left. Leaves the fight for the mode-select page (Campaign /
-              PvP / Challenge). In a standalone PWA there's no browser back button, so
-              this is the visible way out. Tucked in the corner, away from the action
-              buttons, so it isn't mis-tapped mid-fight. */}
-          {onExit && (
-            <div onTouchStart={(e) => { e.stopPropagation(); onExit(); }} onClick={onExit}
-              style={{ position: 'absolute', left: 10, top: 8, zIndex: 20, height: 30, display: 'flex', alignItems: 'center', gap: 5, padding: '0 11px 0 8px', borderRadius: 8, background: 'rgba(6,10,16,.88)', border: '1px solid rgba(224,121,111,.4)', color: '#e6a29b', fontFamily: UI_FONT, fontSize: 11, letterSpacing: 2, pointerEvents: 'auto' }}>
-              <span style={{ display: 'inline-flex', transform: 'scaleX(-1)' }}><Icon name="chevron" size={14} /></span>EXIT
-            </div>
-          )}
 
           {/* drag ANYWHERE below the top strip to aim — over the gun included; the
               joystick + action buttons sit on top and capture their own touches */}
@@ -5715,39 +5803,20 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
             style={{ ...touchBtn('#8fb8d0', 52), ...controlStyle('crouch', layout), fontSize: 9, letterSpacing: 0 }}>CROUCH</div>
           <div {...tap('#7ee0ff', () => { controls.current.jump = true; })}
             style={{ ...touchBtn('#7ee0ff', 52), ...controlStyle('jump', layout), fontSize: 10, letterSpacing: 0.5 }}>JUMP</div>
-          {!coopNonHost && <>
-            <div ref={(r) => { hud.current.grenadeBtn = r; }} {...tap('#ffb347', () => { controls.current.grenade = true; })}
-              style={{ ...touchBtn('#ffb347', 46), ...controlStyle('grenade', layout), fontSize: 8, letterSpacing: 0 }}>NADE 0</div>
-            <div ref={(r) => { hud.current.plateBtn = r; }} {...tap('#7fd6ff', () => { controls.current.plate = true; })}
-              style={{ ...touchBtn('#7fd6ff', 46), ...controlStyle('plate', layout), fontSize: 8, letterSpacing: 0 }}>PLATE 0</div>
-          </>}
           {/* secondary actions — a slim column hugging the right edge, up off the gun */}
           <div {...tap('#ffb454', () => { controls.current.reload = true; })}
             style={{ ...touchBtn('#ffb454', 44), ...controlStyle('reload', layout) }}><Icon name="refresh" size={19} /></div>
-          <div {...tap('#5fe0a8', () => { controls.current.swap = true; })}
-            style={{ ...touchBtn('#5fe0a8', 44), ...controlStyle('swap', layout) }}><Icon name="swap" size={19} /></div>
           <div {...tap('#8fb8d0', () => { controls.current.fireMode = true; })}
             style={{ ...touchBtn('#8fb8d0', 42), ...controlStyle('fireMode', layout) }}><Icon name="firemode" size={17} /></div>
-          {/* First / third person. Labelled with the view you'd switch TO. */}
-          <div {...tap('#c9b6ff', toggleView)}
-            aria-label={view === 'third' ? 'Switch to first person' : 'Switch to third person'}
-            style={{ ...touchBtn('#c9b6ff', 40), ...controlStyle('view', layout), fontSize: 9, letterSpacing: 0.5 }}>{view === 'third' ? '1P' : '3P'}</div>
+          {!coopNonHost && (
+            <div ref={(r) => { hud.current.nadeBtn = r; }} {...tap('#ffb347', () => { controls.current.grenade = true; })}
+              aria-label="Throw a grenade"
+              style={{ ...touchBtn('#ffb347', 46), ...controlStyle('grenade', layout), flexDirection: 'column', gap: 0, fontSize: 11, fontWeight: 800 }}>
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#ffb347" strokeWidth="2"><circle cx="12" cy="14" r="6" /><path d="M12 8V5h3M15 5l2-2" /></svg>
+              <span ref={(r) => { hud.current.dockNadeCount = r; }} style={{ lineHeight: 1 }}>0</span>
+            </div>
+          )}
 
-          {/* attachment toggles — compact top-left row, tucked under the rank bar */}
-          <div style={{ position: 'absolute', left: 14, top: 92, display: 'flex', gap: 7 }}>
-            {ATTACH_CHIPS.map((c) => (
-              <div key={c.id} ref={(r) => { hud.current.attachChips[c.id] = r; }}
-                onPointerDown={(e) => { e.preventDefault(); pressFx(e.currentTarget as HTMLElement, true, c.color); controls.current.toggle = c.id; }}
-                onPointerUp={(e) => pressFx(e.currentTarget as HTMLElement, false, c.color)}
-                onPointerLeave={(e) => pressFx(e.currentTarget as HTMLElement, false, c.color)}
-                onPointerCancel={(e) => pressFx(e.currentTarget as HTMLElement, false, c.color)}
-                // The tint gradient is nearly transparent — the blur used to supply the
-                // chip's body. With it gone (touch-only row; see `frost`), the gradient
-                // is composited over a dark solid so the label stays readable against a
-                // bright muzzle flash instead of dissolving into the scene.
-                style={{ width: 46, height: 30, borderRadius: 8, border: `1px solid ${c.color}77`, background: `linear-gradient(180deg, ${c.color}1f, ${c.color}0a), rgba(6,10,16,.82)`, boxShadow: `inset 0 1px 0 ${c.color}33`, display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 9, letterSpacing: 1, fontWeight: 700, color: c.color, touchAction: 'none', WebkitTapHighlightColor: 'transparent', transition: 'transform .11s cubic-bezier(.34,1.56,.64,1), box-shadow .11s, filter .11s, background .12s, border-color .12s' }}>{c.label}</div>
-            ))}
-          </div>
         </>
       )}
 

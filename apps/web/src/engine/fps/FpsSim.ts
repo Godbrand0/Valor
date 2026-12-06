@@ -419,6 +419,8 @@ export class FpsSim {
   activeSlot = 0;
   /** Ammo is tracked PER slot, so swapping never refills the other weapon. */
   private ammoBySlot: number[];
+  /** Each carried weapon's magazine size (after mods) — for the HUD's weapon dock. */
+  private slotMags: number[];
   /** Currently-fitted attachments (the operator's kit, toggled in-mission). */
   readonly attachments = new Set<Attachment>();
   /** The player's equipped ammo (B) — resolves gun stats + drives incendiary burn. */
@@ -514,6 +516,7 @@ export class FpsSim {
     this.ammoId = opts.ammoId ?? 'standard';
     this.gunMods = opts.gunMods ?? {};
     this.ammoBySlot = loadout.map((id) => this.resolveGun(id).magazine);
+    this.slotMags = loadout.map((id) => this.resolveGun(id).magazine);
     this.gun = this.resolveGun(loadout[0]);
     this.fireMode = (GUN_FIRE_MODES[this.gun.id] ?? ['auto'])[0];
     for (const a of opts.attachments ?? []) this.attachments.add(a);
@@ -1981,6 +1984,9 @@ export class FpsSim {
       gunTier: this.gun.tier,
       slot: this.activeSlot,
       loadout: this.loadout.slice(),
+      /** Rounds in each carried weapon, and each one's magazine (the weapon dock). */
+      slotAmmo: this.ammoBySlot.slice(),
+      slotMagazine: this.slotMags.slice(),
       attachments: [...this.attachments],
       playerHp: this.playerHp,
       maxPlayerHp: FPS_TUNING.PLAYER_HP,
