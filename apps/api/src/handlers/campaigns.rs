@@ -93,6 +93,43 @@ pub async fn current(state: web::Data<AppState>) -> HttpResponse {
     }))
 }
 
+// ── GET /campaigns/referrals/all-time ───────────────────────────────────────
+// Public. A standing referral leaderboard that's never tied to any one
+// campaign's window — unlike `current`, this always reflects every verified
+// referral ever recorded, so the board keeps showing live movement between
+// campaigns (or with no campaign running at all) instead of going quiet.
+pub async fn all_time(state: web::Data<AppState>) -> HttpResponse {
+    let rows: Vec<LeaderboardRow> = sqlx::query_as::<_, LeaderboardRow>(
+        "SELECT r.referrer_wallet AS wallet_address, p.character_name, p.username,
+                COUNT(*)::bigint AS referral_count
+         FROM referrals r
+         LEFT JOIN players p ON p.wallet_address = r.referrer_wallet
+         WHERE r.status <> 'fraud_blocked'
+         GROUP BY r.referrer_wallet, p.character_name, p.username
+         ORDER BY referral_count DESC, MIN(r.created_at) ASC
+         LIMIT 100",
+    )
+    .fetch_all(&state.db)
+    .await
+    .unwrap_or_default();
+
+    let entries: Vec<_> = rows
+        .iter()
+        .enumerate()
+        .map(|(i, r)| {
+            json!({
+                "rank": i + 1,
+                "wallet_address": r.wallet_address,
+                "character_name": r.character_name,
+                "username": r.username,
+                "referral_count": r.referral_count,
+            })
+        })
+        .collect();
+
+    HttpResponse::Ok().json(json!({ "leaderboard": entries }))
+}
+
 #[derive(Deserialize)]
 pub struct CreateReferralCampaignRequest {
     pub name: String,
@@ -387,7 +424,7 @@ pub async fn payout(req: HttpRequest, state: web::Data<AppState>, path: web::Pat
     let attempted = rows.len();
     let mut paid = 0u32;
     for (wallet, amount) in rows {
-        if settle_referral_campaign_payout(&state.db, &chain, campaign_id, &wallet, amount.max(0) as u64).await {
+        if settle_referral_campaign_payout(&state.db, &chain, campaign_id, &wallet, amount.max(0) as u64, None).await {
             paid += 1;
         }
     }
@@ -409,12 +446,13 @@ pub async fn payout(req: HttpRequest, state: web::Data<AppState>, path: web::Pat
 /// Mirrors seasons::settle_season_payout, chunked the same way for
 /// ValorRewardPool.MAX_REWARD, and gated by the same fraud blocklist every other
 /// payout rail checks before a distribute_reward call.
-async fn settle_referral_campaign_payout(
+pub(crate) async fn settle_referral_campaign_payout(
     db: &sqlx::PgPool,
     chain: &crate::services::chain::ChainWriter,
     campaign_id: Uuid,
     wallet: &str,
     amount: u64,
+    landed_tx: Option<String>,
 ) -> bool {
     if crate::services::fraud_blocklist::is_blocked_str(wallet) {
         tracing::warn!("referral campaign payout BLOCKED (confirmed fraud wallet): {} owed {} G$, permanently refusing", wallet, amount);
@@ -433,6 +471,29 @@ async fn settle_referral_campaign_payout(
         left -= take;
     }
 
+
+    // Player-sent path: each unpaid chunk becomes a signed claim the winner's own
+    // wallet sends (services/outbox.rs); the relay sends it after a day if they
+    // haven't. While any chunk is still waiting, the prize isn't paid yet; once the
+    // last lands, the outbox calls back in here and the loop below reconciles it.
+    if chain.signed_records_live() {
+        let mut waiting = false;
+        for (i, chunk) in chunks.iter().enumerate() {
+            let reference = ethers::utils::keccak256(format!("referral_campaign_payout:{}:{}:{}", campaign_id, wallet, i).as_bytes());
+            if chain.reward_ref_used(reference).await.unwrap_or(false) { continue; }
+            match chain.sign_reward(false, addr, *chunk, reference) {
+                Some(tx) => {
+                    crate::services::outbox::issue_after(db, &tx, wallet,
+                        serde_json::json!({"source": "referral_campaign", "campaign_id": campaign_id.to_string(), "amount": chunk, "total": amount, "chunk": i}),
+                        crate::services::outbox::PRIZE_GRACE_SECS).await;
+                    waiting = true;
+                }
+                None => { waiting = false; break; } // pool missing / blocked: use the relay path below
+            }
+        }
+        if waiting { return false; }
+    }
+
     let mut last_hash: Option<String> = None;
     let mut all_ok = true;
     for (i, chunk) in chunks.iter().enumerate() {
@@ -441,7 +502,7 @@ async fn settle_referral_campaign_payout(
         );
         let already = chain.reward_ref_used(reference).await.unwrap_or(false);
         let result = if already {
-            Ok(Some(None))
+            Ok(Some(landed_tx.clone()))
         } else {
             chain.distribute_reward(addr, *chunk, reference).await.map(|r| r.map(Some))
         };
@@ -475,4 +536,14 @@ async fn settle_referral_campaign_payout(
     ).await;
     tracing::info!("referral campaign payout paid: {} +{} G$ in {} tx", wallet, amount, chunks.len());
     true
+}
+
+/// Once no prize of the campaign is left unpaid, mark it paid. Called when a
+/// player's own prize claim lands (services/outbox.rs).
+pub(crate) async fn mark_campaign_paid_if_done(db: &sqlx::PgPool, campaign_id: Uuid) {
+    let remaining: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM referral_campaign_payouts WHERE campaign_id = $1 AND status <> 'paid'")
+        .bind(campaign_id).fetch_one(db).await.unwrap_or(1);
+    if remaining == 0 {
+        let _ = sqlx::query("UPDATE referral_campaigns SET payout_status = 'paid' WHERE id = $1").bind(campaign_id).execute(db).await;
+    }
 }

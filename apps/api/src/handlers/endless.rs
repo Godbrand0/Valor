@@ -243,9 +243,14 @@ pub async fn start_endless(
     // wait on the relay.
     if let (Some(chain), Ok(addr)) = (state.chain.as_ref().cloned(), wallet.parse::<Address>()) {
         let mode = if season == CAMPAIGN_ENDLESS { "endless" } else { "seasonal" };
+        if chain.signed_records_live() {
+            let tx = chain.sign_attempt(crate::handlers::battles::uuid_to_bytes32(session_id), addr, mode);
+            crate::services::outbox::issue(&state.db, &tx, &wallet, json!({})).await;
+        } else {
         tokio::spawn(async move {
             let _ = chain.record_attempt(crate::handlers::battles::uuid_to_bytes32(session_id), addr, mode).await;
         });
+        }
     }
 
     state.endless_sessions.insert(session_id, EndlessSession {
@@ -361,9 +366,23 @@ pub async fn endless_wave(
         if let (Some(chain), Ok(addr)) = (state.chain.as_ref().cloned(), wallet.parse::<Address>()) {
             let db = state.db.clone();
             let (w, sid) = (wallet.clone(), body.session_id);
-            tokio::spawn(async move {
-                settle_endless_reward(&db, &chain, &w, sid, wave, addr, amount).await;
-            });
+            // Player-sent path: a signed claim from the Endless pool that the player's
+            // own wallet sends; credited by the outbox once it lands.
+            let signed = if chain.signed_records_live() {
+                let reference = ethers::utils::keccak256(format!("endless:{}:{}:{}", w, sid, wave).as_bytes());
+                chain.sign_reward(true, addr, amount, reference)
+            } else { None };
+            match signed {
+                Some(tx) => {
+                    crate::services::outbox::issue(&db, &tx, &w,
+                        json!({"source": "endless", "session_id": sid.to_string(), "wave": wave, "amount": amount})).await;
+                }
+                None => {
+                    tokio::spawn(async move {
+                        settle_endless_reward(&db, &chain, &w, sid, wave, addr, amount, None).await;
+                    });
+                }
+            }
         }
     }
 
@@ -559,12 +578,20 @@ pub async fn record_death(state: web::Data<AppState>, body: web::Json<DeathReque
     let wallet = normalize_wallet(&body.wallet);
     let season = body.season_id.unwrap_or(CAMPAIGN_ENDLESS);
 
-    let _ = sqlx::query(
+    let deaths: Option<i32> = sqlx::query_scalar(
         "UPDATE endless_progress SET deaths = deaths + 1, updated_at = now()
-         WHERE wallet_address = $1 AND season_id = $2",
+         WHERE wallet_address = $1 AND season_id = $2
+         RETURNING deaths",
     )
     .bind(&wallet).bind(season)
-    .execute(&state.db).await;
+    .fetch_optional(&state.db).await.ok().flatten();
+
+    // A death ends the run: the player's own "run finished" record (one per death, so
+    // one per run), which they send even on an external wallet so they count as active.
+    if let (Some(chain), Some(d)) = (state.chain.as_ref(), deaths) {
+        crate::services::outbox::issue_milestone(&state.db, chain, &wallet,
+            &format!("run_finish:{}:{}:{}", wallet, season, d), "run_finish").await;
+    }
 
     // Dying IS playing. This path writes a battle row but never calls
     // award_player — which is the only thing that advances last_active — so a
@@ -605,6 +632,33 @@ pub async fn record_death(state: web::Data<AppState>, body: web::Json<DeathReque
     HttpResponse::Ok().json(json!({ "ok": true, "wave": wave, "waves_completed": wave - 1 }))
 }
 
+// ── POST /endless/exit ────────────────────────────────────────────────────────
+// The player left a run without dying (exit button, closed tab, navigated away).
+// Issues their own "run finished" record for the session so they still count as
+// active; nothing else changes (the session stays resumable, no score is written).
+// Takes the body as raw JSON so the page can send it with navigator.sendBeacon as
+// text/plain, which needs no CORS preflight and survives the page closing.
+pub async fn exit_endless(state: web::Data<AppState>, body: web::Bytes) -> HttpResponse {
+    #[derive(Deserialize)]
+    struct ExitBody { session_id: Uuid }
+    let Ok(b) = serde_json::from_slice::<ExitBody>(&body) else {
+        return HttpResponse::BadRequest().json(json!({"error": "Invalid body"}));
+    };
+    let wallet = match state.endless_sessions.get(&b.session_id).map(|s| s.wallet.clone()) {
+        Some(w) => Some(w),
+        None => sqlx::query_scalar::<_, String>("SELECT wallet FROM endless_sessions WHERE session_id = $1")
+            .bind(b.session_id).fetch_optional(&state.db).await.ok().flatten(),
+    };
+    let Some(wallet) = wallet else {
+        return HttpResponse::Ok().json(json!({"ok": true, "note": "no session"}));
+    };
+    if let Some(chain) = state.chain.as_ref() {
+        crate::services::outbox::issue_milestone(&state.db, chain, &wallet,
+            &format!("run_finish:session:{}", b.session_id), "run_finish").await;
+    }
+    HttpResponse::Ok().json(json!({"ok": true}))
+}
+
 pub async fn end_endless(
     state: web::Data<AppState>,
     body: web::Json<EndEndlessRequest>,
@@ -638,6 +692,7 @@ pub async fn settle_endless_reward(
     wave: i32,
     addr: Address,
     amount: u64,
+    landed_tx: Option<String>,
 ) -> &'static str {
     let reference = ethers::utils::keccak256(
         format!("endless:{}:{}:{}", wallet, session_id, wave).as_bytes(),
@@ -645,7 +700,7 @@ pub async fn settle_endless_reward(
     let already_paid = chain.endless_ref_used(reference).await.unwrap_or(false);
     // Some(hash) = paid by THIS settle; None = landed in an earlier tx we no longer know.
     let result = if already_paid {
-        Ok(Some(None))
+        Ok(Some(landed_tx.clone()))
     } else {
         chain.distribute_endless_reward(addr, amount, reference).await.map(|r| r.map(Some))
     };
@@ -711,8 +766,10 @@ pub async fn sweep_endless_rewards(
     let rows: Vec<(Uuid, i32, String, i64)> = sqlx::query_as(
         "SELECT session_id, wave, wallet_address, amount
          FROM endless_rewards
-         WHERE status = 'failed'
-            OR (status = 'pending' AND created_at < now() - interval '5 minutes')
+         WHERE (status = 'failed'
+            OR (status = 'pending' AND created_at < now() - interval '5 minutes'))
+           -- Not while the player's own signed claim is still waiting (services/outbox.rs).
+           AND NOT EXISTS (SELECT 1 FROM onchain_outbox o WHERE o.status IN ('issued','player_sent','relaying') AND o.meta->>'source' = 'endless' AND o.meta->>'session_id' = endless_rewards.session_id::text AND (o.meta->>'wave')::int = endless_rewards.wave)
          ORDER BY created_at ASC
          LIMIT 25",
     )
@@ -722,7 +779,7 @@ pub async fn sweep_endless_rewards(
     let mut reconciled = 0u32;
     for (sid, wave, wallet, amount) in rows {
         let Ok(addr) = wallet.parse::<Address>() else { continue };
-        if settle_endless_reward(db, chain, &wallet, sid, wave, addr, amount.max(0) as u64).await == "paid" {
+        if settle_endless_reward(db, chain, &wallet, sid, wave, addr, amount.max(0) as u64, None).await == "paid" {
             reconciled += 1;
         }
     }

@@ -117,6 +117,12 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ("add_gifts.sql",             include_str!("../migrations/add_gifts.sql")),
     // On-chain event sync (event_listener.rs): cursor + processed-event log.
     ("add_chain_event_sync.sql",  include_str!("../migrations/add_chain_event_sync.sql")),
+    // Player-sent signed records + play gas budget. ALTERs `gas_topups`.
+    ("add_onchain_outbox.sql",    include_str!("../migrations/add_onchain_outbox.sql")),
+    ("add_onchain_outbox_grace_refunds.sql", include_str!("../migrations/add_onchain_outbox_grace_refunds.sql")),
+    ("add_player_payments.sql",   include_str!("../migrations/add_player_payments.sql")),
+    // After collapse_to_single_chain.sql, which (re)creates the index this drops.
+    ("add_duel_resume_multi.sql", include_str!("../migrations/add_duel_resume_multi.sql")),
     ("add_supplies.sql",          include_str!("../migrations/add_supplies.sql")),
 ];
 

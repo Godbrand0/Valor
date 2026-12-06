@@ -10,6 +10,7 @@ import { useActiveWalletClient } from '@/hooks/useActiveWalletClient'
 import { chainSpendConfig } from '@/editions/chain'
 import { edition } from '@/editions'
 import { authedFetch } from '@/lib/playerAuth'
+import { PLAYER_SENT_PURCHASES, giftCalldata, trySendFromPlayer } from '@/lib/playerTx'
 
 const API = process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:8080'
 
@@ -99,10 +100,17 @@ export function useGiftItem(walletAddress: string | undefined) {
           message: { payer: owner, recipient: to.wallet as `0x${string}`, itemId: BigInt(item.on_chain_id), nonce: giftNonce, deadline },
         })
         const { v, r, s } = parseSignature(permitSig)
+        // The sender's wallet sends the gift itself (relay-funded gas), so they are
+        // the transaction sender. Magic signs silently; an external wallet shows one
+        // send prompt. If that is rejected or fails, the relay sends it, as before.
+        const sentHash = PLAYER_SENT_PURCHASES
+          ? await trySendFromPlayer(walletClient, owner, spend.marketplace,
+              giftCalldata(owner, to.wallet as `0x${string}`, BigInt(item.on_chain_id), deadline, Number(v), r, s, giftSig))
+          : undefined
         res = await fetch(`${API}/items/${item.id}/gift`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ ...base, deadline: Number(deadline), v: Number(v), r, s, gift_sig: giftSig }),
+          body: JSON.stringify({ ...base, deadline: Number(deadline), v: Number(v), r, s, gift_sig: giftSig, tx_hash: sentHash }),
         })
       }
 

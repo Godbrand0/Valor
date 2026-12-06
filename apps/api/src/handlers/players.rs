@@ -708,6 +708,17 @@ pub async fn create_player(
             // claims don't need that manual step at all.
             if player.character_claim_tx.is_none() {
                 if let Some(chain) = state.chain.as_ref().cloned() {
+                    // Player-sent path: the claim is a signed record the player's own
+                    // wallet sends at signup (their first transaction to Valor), so they
+                    // count as a new player; the relay sends it if they don't.
+                    if let (true, Ok(addr)) = (chain.signed_records_live(), wallet.parse::<Address>()) {
+                        let class = player.character_class.clone().unwrap_or_default();
+                        let id = ethers::utils::keccak256(format!("character:{}", wallet).as_bytes());
+                        let tx = chain.sign_character(id, addr, &class, &player.character_name);
+                        crate::services::outbox::issue_after(&state.db, &tx, &wallet, json!({}),
+                            crate::services::outbox::PLAYER_SENDS_GRACE_SECS).await;
+                        return HttpResponse::Ok().json(player);
+                    }
                     let addr_str = wallet.clone();
                     let class = player.character_class.clone().unwrap_or_default();
                     let name = player.character_name.clone();
@@ -895,6 +906,12 @@ pub async fn toggle_equip(
     .await;
 
     match result {
+        // No row means they don't own it (or not yet — e.g. a resale still syncing
+        // from chain). Say so, rather than "success" for an equip that never
+        // happened: the client's one-tap Equip rolls back on a non-2xx.
+        Ok(r) if r.rows_affected() == 0 => {
+            HttpResponse::NotFound().json(json!({"error": "Item not in inventory"}))
+        }
         Ok(_) => HttpResponse::Ok().json(json!({"success": true})),
         Err(e) => {
             tracing::error!("Failed to toggle equip: {}", e);
@@ -1223,6 +1240,8 @@ pub async fn retry_character_claims(req: HttpRequest, state: web::Data<AppState>
     let stuck: Vec<(String, Option<String>, String)> = sqlx::query_as(
         "SELECT wallet_address, character_class, character_name FROM players
          WHERE character_confirmed = true AND character_claim_tx IS NULL
+           AND NOT EXISTS (SELECT 1 FROM onchain_outbox o
+                           WHERE o.kind = 'character' AND o.wallet = players.wallet_address)
          ORDER BY created_at ASC",
     )
     .fetch_all(&state.db)

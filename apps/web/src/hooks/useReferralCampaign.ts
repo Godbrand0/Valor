@@ -37,3 +37,20 @@ export function useReferralCampaign() {
     staleTime: 30_000,
   })
 }
+
+/**
+ * A standing referral leaderboard that's never tied to any one campaign's
+ * window — every verified referral ever recorded, always live, so there's
+ * always somewhere to see who's referring even between campaigns.
+ */
+export function useReferralLeaderboard() {
+  return useQuery({
+    queryKey: ['referral-leaderboard-all-time'],
+    queryFn: async (): Promise<{ leaderboard: ReferralLeaderEntry[] }> => {
+      const res = await fetch(`${API}/campaigns/referrals/all-time`)
+      if (!res.ok) return { leaderboard: [] }
+      return res.json()
+    },
+    staleTime: 30_000,
+  })
+}

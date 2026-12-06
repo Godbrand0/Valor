@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { usePlayerStore } from '@/stores/usePlayerStore'
 import type { Player } from '@/types'
 
@@ -244,8 +244,31 @@ export function useEndlessProgress(walletAddress: string | undefined, seasonId?:
     }
   }, [walletAddress, body])
 
+  /** The player left the run without dying: the server issues their own "run finished"
+   *  record so they count as active (it changes nothing else; the run stays resumable).
+   *  Sent as a beacon so it still goes out when the page is closing. Safe to call more
+   *  than once: the server keys the record to the session. */
+  const exit = useCallback(() => {
+    const sid = sessionRef.current
+    if (!sid) return
+    const url = `${API}/endless/exit`
+    const payload = JSON.stringify({ session_id: sid })
+    try {
+      if (typeof navigator !== 'undefined' && navigator.sendBeacon?.(url, new Blob([payload], { type: 'text/plain' }))) return
+    } catch { /* fall through to fetch */ }
+    fetch(url, { method: 'POST', body: payload, keepalive: true, headers: { 'Content-Type': 'text/plain' } }).catch(() => {})
+  }, [])
+
+  // Leaving counts as finishing: when the run screen goes away (exit button, navigating
+  // elsewhere) or the page itself closes.
+  useEffect(() => {
+    const onHide = () => exit()
+    window.addEventListener('pagehide', onHide)
+    return () => { window.removeEventListener('pagehide', onHide); exit() }
+  }, [exit])
+
   /** True when the last start() was refused for lack of GoodDollar verification. */
   const wasRefusedForVerification = useCallback(() => unverifiedRef.current, [])
 
-  return { wave, banked, ready, start, clearWave, reportDeath, wasRefusedForVerification }
+  return { wave, banked, ready, start, clearWave, reportDeath, exit, wasRefusedForVerification }
 }
