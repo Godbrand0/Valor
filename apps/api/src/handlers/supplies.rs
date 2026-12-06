@@ -81,6 +81,12 @@ pub struct BuyRequest {
     pub v: u8,
     pub r: String,
     pub s: String,
+    /// Player payments (services/payments.rs): the client's key, and the hash if the
+    /// player's own wallet already sent it.
+    #[serde(default)]
+    pub pay_key: Option<String>,
+    #[serde(default)]
+    pub tx_hash: Option<String>,
 }
 
 pub async fn buy_pack(
@@ -132,12 +138,25 @@ pub async fn buy_pack(
         }));
     }
 
-    // Move the G$ (player → reward pool). The permit's nonce makes this single-use,
-    // so a replayed request can't charge twice.
-    let hash = match chain.transfer_g_for(from, pool, need, body.deadline, body.v, &body.r, &body.s).await {
-        Ok(h) => format!("{:?}", h),
+    // Move the G$ (player → reward pool). With player payments live, the player's
+    // own wallet pays through the pool (services/payments.rs, one-time ref, relay
+    // fallback with the same permit); before that, the relay's transferFrom with
+    // the permit. Either way the permit / ref makes it single-use.
+    let paid = if chain.payments_live() {
+        let key = body.pay_key.clone().filter(|k| crate::services::payments::valid_key(k))
+            .unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
+        let signed = crate::services::payments::Permit { value: need, deadline: body.deadline, v: body.v, r: &body.r, s: &body.s };
+        crate::services::payments::take(
+            &state.db, chain, "supplies", &wallet, &key, pool, need, Address::zero(), U256::zero(),
+            body.tx_hash.as_deref(), &signed,
+        ).await
+    } else {
+        chain.transfer_g_for(from, pool, need, body.deadline, body.v, &body.r, &body.s).await.map(|h| format!("{:?}", h))
+    };
+    let hash = match paid {
+        Ok(h) => h,
         Err(e) => {
-            tracing::warn!("supply purchase transfer failed for {} {}: {}", wallet, p.id, e);
+            tracing::warn!("supply purchase payment failed for {} {}: {}", wallet, p.id, e);
             let msg = if e.contains("permit") { "Signature expired or invalid — try again".to_string() } else { e };
             return HttpResponse::BadRequest().json(json!({"error": msg}));
         }
