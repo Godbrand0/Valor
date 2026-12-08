@@ -12,12 +12,15 @@ import BattlePvP from '@/components/battle/BattlePvP'
 import ChallengePlayer from '@/components/battle/ChallengePlayer'
 import LoadingScreen from '@/components/ui/LoadingScreen'
 import Redirect from '@/components/ui/Redirect'
+import { useSeasonalRun } from '@/hooks/useSeasonalRun'
 
 export default function BattlePage() {
   const { status, address } = useResolvedAuth()
   const router = useRouter()
   const player = usePlayerStore(s => s.player)
   const playerSynced = usePlayerStore(s => s.playerSynced)
+  const { season } = useSeasonalRun(undefined)
+  const battle = season && !season.ended ? season.battle : null
   const searchParams = useSearchParams()
   const challengeTarget = searchParams.get('challenge') ?? undefined
 
@@ -177,7 +180,13 @@ export default function BattlePage() {
           </div>
           <div className="flex-1 min-w-0">
             <p className="font-display font-black text-white text-xl group-hover:text-amber-400 transition-colors">Seasonal Campaign</p>
-            <p className="text-slate-500 text-sm mt-0.5">Everyone starts at wave 1 · Same compound for all · Top 10 take the pool</p>
+            {battle ? (
+              <p className="text-amber-400 text-sm mt-0.5 font-bold">
+                {season!.name} · {season!.upcoming ? 'sign up now' : 'live now'}
+              </p>
+            ) : (
+              <p className="text-slate-500 text-sm mt-0.5">Everyone starts at wave 1 · Same compound for all · Top 10 take the pool</p>
+            )}
           </div>
           <ChevronRight size={16} className="shrink-0 text-slate-700 group-hover:text-white transition-colors" />
         </div>

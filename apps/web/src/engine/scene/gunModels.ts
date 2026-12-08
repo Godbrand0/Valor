@@ -28,6 +28,7 @@ const PROCEDURAL_LEN: Record<ProceduralGunId, number> = {
   rift_lance:      1.16,  // longest in the set
   seraph_lmg:      1.02,  // heavy, bulky rather than long
   ember_halo:      0.9,
+  vanguard_rifle:  0.9,   // standard carbine length
   breacher:        0.95,  // full-length pump gun
   longhorn:        0.3,   // a big revolver, a touch longer than the service pistol
 };
