@@ -77,7 +77,7 @@ describe('control layout', () => {
     expect(l.placements.fire).toEqual({ x: 1, y: 0, scale: SCALE_MAX });
     expect(l.placements.ads).toBeUndefined();
     expect(Object.keys(l.placements)).toEqual(['fire']);
-    expect(sanitizeLayout({ placements: { swap: { x: 0.5, y: 0.5, scale: 0.1 } } }).placements.swap?.scale).toBe(SCALE_MIN);
+    expect(sanitizeLayout({ placements: { grenade: { x: 0.5, y: 0.5, scale: 0.1 } } }).placements.grenade?.scale).toBe(SCALE_MIN);
   });
 
   it('round-trips through storage', () => {
