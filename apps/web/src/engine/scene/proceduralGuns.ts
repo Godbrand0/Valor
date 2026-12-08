@@ -170,7 +170,8 @@ function muzzleBrake(mat: THREE.Material, cutMat: THREE.Material, r = 0.014): TH
 // ── The weapons ──────────────────────────────────────────────────────────────
 
 export type ProceduralGunId =
-  | 'ashfall_carbine' | 'warden_repeater' | 'rift_lance' | 'seraph_lmg' | 'ember_halo';
+  | 'ashfall_carbine' | 'warden_repeater' | 'rift_lance' | 'seraph_lmg' | 'ember_halo'
+  | 'vanguard_rifle';
 
 /**
  * ASHFALL CARBINE — a compact bullpup. Magazine BEHIND the grip, which is what makes
@@ -343,12 +344,41 @@ function emberHalo(): THREE.Group {
   return g;
 }
 
+/**
+ * VANGUARD RIFLE — a standard-pattern tactical carbine, not a bullpup or an exotic:
+ * flat-top rail, mid-length handguard, collapsible stock. Olive-drab furniture over
+ * gunmetal, no emissive accent (that's reserved for the legendary tier) — it should
+ * read as issue-standard hardware, the gun a whole squad would actually carry.
+ */
+function vanguardRifle(): THREE.Group {
+  const g = new THREE.Group();
+  const shell = MAT.polymer(0x3d4a3a);  // olive drab
+  const metal = MAT.alloy(0x5c6066);    // gunmetal
+  const barrel = MAT.steel(0x1a1b1d);
+  const cut = MAT.cut();
+
+  g.add(place(roundedBox(0.046, 0.072, 0.26, 0.012, metal), 0, 0, 0.0));        // receiver
+  g.add(place(roundedBox(0.048, 0.022, 0.1, 0.007, metal), 0, 0.047, 0.0));     // top cover
+  g.add(rail(0.2, 0.02, 0.062, metal, cut));
+  g.add(place(tube(0.012, 0.011, 0.34, barrel), 0, 0.01, 0.3));                 // barrel
+  g.add(place(roundedBox(0.04, 0.042, 0.16, 0.01, shell), 0, 0.004, 0.2));      // handguard
+  g.add(slots(4, 0.03, 0.046, 0.005, 0.006, 0.14, 0.026, cut));                 // vents
+  g.add(place(muzzleBrake(metal, cut, 0.013), 0, 0.01, 0.47));
+  g.add(place(pistolGrip(shell, 0.3), 0, -0.07, -0.03));
+  g.add(place(magazine(shell, 0.15, 0.05), 0, -0.042, 0.05));
+  g.add(place(opticTube(metal, MAT.glass(0x9fd6a0), 0.11, 0.02), 0, 0.09, 0.0));
+  g.add(place(roundedBox(0.03, 0.05, 0.16, 0.012, shell), 0, -0.006, -0.19));   // collapsible stock
+  g.add(place(roundedBox(0.032, 0.07, 0.024, 0.01, metal), 0, -0.02, -0.27));   // butt plate
+  return g;
+}
+
 const BUILDERS: Record<ProceduralGunId, () => THREE.Group> = {
   ashfall_carbine: ashfallCarbine,
   warden_repeater: wardenRepeater,
   rift_lance: riftLance,
   seraph_lmg: seraphLmg,
   ember_halo: emberHalo,
+  vanguard_rifle: vanguardRifle,
 };
 
 /**

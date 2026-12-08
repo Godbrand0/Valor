@@ -8,6 +8,8 @@ import { usePlayerStore } from '@/stores/usePlayerStore'
 import { useGroup, useMyGroup, rememberPendingGroup, clearPendingGroup } from '@/hooks/useGroups'
 import SignInModal from '@/components/ui/SignInModal'
 import { useSeasonalRun } from '@/hooks/useSeasonalRun'
+import { useBattleSignup } from '@/hooks/useBattleSignup'
+import BattleSignup from '@/components/battle/BattleSignup'
 
 const GOLD = '#eab308'
 
@@ -23,7 +25,8 @@ export default function JoinGroupPage() {
   const player = usePlayerStore((s) => s.player)
   const group = useGroup(slug)
   const mine = useMyGroup(address)
-  const { season } = useSeasonalRun(undefined)
+  const { season, refresh } = useSeasonalRun(undefined)
+  const { signUp } = useBattleSignup(season?.battle ? season.id : undefined, address)
   const [signIn, setSignIn] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -41,6 +44,11 @@ export default function JoinGroupPage() {
     try {
       await mine.join(slug)
       clearPendingGroup()
+      // Joining during a battle is also signing up for it. If that needs verification
+      // or fails, the "I'm in" button is still there.
+      if (season && !season.ended && season.battle?.groups.some((x) => x.slug === slug)) {
+        await signUp().then(() => refresh()).catch(() => {})
+      }
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Could not join')
     } finally {
@@ -59,11 +67,15 @@ export default function JoinGroupPage() {
     )
   }
 
-  const prizeForGroup = season && (!season.payout_group || season.payout_group.slug === slug)
+  const battle = season?.battle?.groups ?? null
+  const rival = battle?.find((x) => x.slug !== slug)
+  const mySide = battle?.find((x) => x.slug === slug)
+  const inBattle = !!battle?.some((x) => x.slug === slug)
+  const prizeForGroup = season && (battle ? inBattle : !season.payout_group || season.payout_group.slug === slug)
   const steps = [
     { n: '1', t: 'Sign in', d: 'Email, Google or your wallet.' },
     { n: '2', t: 'Verify with GoodDollar', d: 'A quick face check, a few minutes. Do it before the event.' },
-    { n: '3', t: `Join ${g.name} and play`, d: 'Climb the board. Top 3 split the prize.' },
+    { n: '3', t: `Join ${g.name} and play`, d: inBattle ? `Tap "I'm in" now. When it opens, every wave counts: out-score ${rival?.name} and your best players split the prize.` : 'Climb the board. Top players split the prize.' },
   ]
 
   return (
@@ -89,7 +101,13 @@ export default function JoinGroupPage() {
             <p className="text-slate-400 text-xs mt-1">
               {season.name} · {dayRange(season.starts_at, season.ends_at)}
               {season.payout_group ? ` · paid to ${season.payout_group.name} players only` : ''}
+              {inBattle ? ' · winning school takes it' : ''}
             </p>
+            {inBattle && season.upcoming && mySide && season.battle && (
+              <p className="text-amber-300 text-xs font-bold mt-2">
+                {mySide.signups} {g.name} players signed up so far · target {season.battle.min_signups}
+              </p>
+            )}
           </div>
         )}
 
@@ -129,8 +147,13 @@ export default function JoinGroupPage() {
       ) : inThis ? (
         <>
           <p className="text-emerald-400 font-bold mb-4">You are representing {g.name}.</p>
+          {inBattle && season && !season.ended && address && (
+            <div className="mb-3">
+              <BattleSignup seasonId={season.id} wallet={address} schoolName={g.name} onSignedUp={() => void refresh()} />
+            </div>
+          )}
           <Link href="/seasonal" className="block w-full px-6 py-4 rounded-xl font-display font-black text-black" style={{ background: '#eab308' }}>
-            Play the Season
+            {season?.upcoming ? 'See the battle' : 'Play the Season'}
           </Link>
         </>
       ) : inOther ? (

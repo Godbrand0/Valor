@@ -53,6 +53,27 @@ export function useMarketplaceItems() {
   })
 }
 
+export interface WeaponDrop {
+  id: string
+  starts_at: string
+  ends_at: string
+  active: boolean
+  upcoming: boolean
+  ended: boolean
+}
+
+export function useWeaponDrop() {
+  return useQuery({
+    queryKey: ['weapon-drop-current'],
+    queryFn: async (): Promise<{ drop: WeaponDrop | null; item: Item | null }> => {
+      const res = await fetch(`${API}/weapon-drops/current`)
+      if (!res.ok) return { drop: null, item: null }
+      return res.json()
+    },
+    staleTime: 30_000,
+  })
+}
+
 export function usePurchaseItem(walletAddress: string | undefined) {
   const queryClient = useQueryClient()
   const addInventoryItem = usePlayerStore((s) => s.addInventoryItem)

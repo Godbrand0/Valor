@@ -9,6 +9,8 @@ import { useResolvedAuth } from '@/hooks/useResolvedAuth';
 import { useSeasonalRun } from '@/hooks/useSeasonalRun';
 import { useEndlessProgress } from '@/hooks/useEndlessProgress';
 import WaveBoard from '@/components/battle/WaveBoard';
+import BattleScoreboard from '@/components/battle/BattleScoreboard';
+import BattleSignup from '@/components/battle/BattleSignup';
 import { useMyGroup } from '@/hooks/useGroups';
 import IdentityVerification from '@/components/onboarding/IdentityVerification';
 import { equippedGunId, equippedAmmoId, equippedAttachments } from '@/lib/guns';
@@ -156,6 +158,13 @@ export default function SeasonalPage() {
   }
 
   const live = !!season?.active;
+  const battle = season?.battle?.groups ?? null;
+  // In a battle only the two schools' members can play, so everyone else is sent to
+  // join one first. The server refuses them either way.
+  const needsSchool = !!battle && !myGroup.loading && !battle.some((g) => g.slug === myGroup.group?.slug);
+  const mySchool = battle?.find((g) => g.slug === myGroup.group?.slug);
+  // Your own school's board first.
+  const battleBoards = battle ? [...battle].sort((a, b) => Number(b.slug === myGroup.group?.slug) - Number(a.slug === myGroup.group?.slug)) : [];
   const you = board.find((b) => b.wallet_address.toLowerCase() === (address ?? '').toLowerCase());
 
   return (
@@ -219,6 +228,9 @@ export default function SeasonalPage() {
               <div className="px-4 py-2 rounded-xl border" style={{ borderColor: 'rgba(234,179,8,0.3)', background: 'rgba(234,179,8,0.06)' }}>
                 <p className="text-[10px] uppercase tracking-widest text-amber-500/70 font-bold">Prize pool</p>
                 <p className="font-display font-black text-amber-400 text-lg">{season.prize_pool_g.toLocaleString()} G$</p>
+                {battle && (
+                  <p className="text-[10px] text-amber-500/70 mt-0.5">Winning school takes it all</p>
+                )}
                 {season.payout_group && (
                   <p className="text-[10px] text-amber-500/70 mt-0.5">Paid to {season.payout_group.name} members only</p>
                 )}
@@ -241,6 +253,17 @@ export default function SeasonalPage() {
               )}
             </div>
 
+            {battle && (
+              <div className="mb-6">
+                <BattleScoreboard battle={season.battle!} mySlug={myGroup.group?.slug} upcoming={season.upcoming} ended={season.ended} />
+                {mySchool && !season.ended && address && (
+                  <div className="mt-3">
+                    <BattleSignup seasonId={season.id} wallet={address} schoolName={mySchool.name} onSignedUp={() => void refresh()} />
+                  </div>
+                )}
+              </div>
+            )}
+
             {/* One shared seed means everyone walks the same compound — worth saying,
                 because "why did they get an easier run" is the first thing a
                 competitive player asks. */}
@@ -248,9 +271,34 @@ export default function SeasonalPage() {
               Every player runs the same generated compound. Leave whenever you like and
               come back on the wave you left — dying only sends you to the start of your
               current wave, never back to the beginning. The board ranks WAVES COMPLETED.
-              Top ranks split the prize pool above when the season closes.
+              {battle
+                ? ` Every wave you clear adds to your school's total. A school needs at least ${season.battle!.min_players} players to win. The one with the most waves when the season closes takes the pool, and its best players split it as shown above.`
+                : ' Top ranks split the prize pool above when the season closes.'}
             </p>
 
+            {needsSchool && !season.ended ? (
+              <div className="flex flex-col gap-2">
+                {myGroup.group ? (
+                  <p className="text-center text-sm text-slate-400">
+                    This battle is between {battle!.map((g) => g.name).join(' and ')}. You are in {myGroup.group.name}.
+                  </p>
+                ) : (
+                  <>
+                    <p className="text-center text-sm text-slate-400 mb-1">{season.upcoming ? 'Pick your school to sign up.' : 'Pick your school to play.'}</p>
+                    {battle!.map((g) => (
+                      <button
+                        key={g.slug}
+                        onClick={() => router.push(`/join/${g.slug}`)}
+                        className="w-full px-6 py-4 rounded-xl font-display font-black text-black"
+                        style={{ background: '#eab308' }}
+                      >
+                        Join {g.name}
+                      </button>
+                    ))}
+                  </>
+                )}
+              </div>
+            ) : (
             <button
               onClick={begin}
               disabled={!live}
@@ -259,6 +307,7 @@ export default function SeasonalPage() {
             >
               {live ? (progress.wave > 1 ? `Continue — Wave ${progress.wave}` : 'Enter the Season') : season.upcoming ? 'Locked until it opens' : 'Season closed'}
             </button>
+            )}
           </>
         )}
 
@@ -267,7 +316,13 @@ export default function SeasonalPage() {
             would only show players who are not in the race. Otherwise the open
             ladder, same component and ranking as Campaign Endless. */}
         <div className="mt-10">
-          {season?.payout_group ? (
+          {battle && season ? (
+            <div className="flex flex-col gap-10">
+              {battleBoards.map((g) => (
+                <WaveBoard key={g.slug} seasonId={season.id} groupSlug={g.slug} highlightWallet={address} title={`${g.name} · Waves Completed`} />
+              ))}
+            </div>
+          ) : season?.payout_group ? (
             <>
               <WaveBoard
                 seasonId={season.id}
