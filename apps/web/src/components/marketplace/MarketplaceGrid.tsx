@@ -1,7 +1,8 @@
 import { useState } from 'react'
 import { Crosshair, Zap, CircleDot, Wrench, Shield, Flashlight } from 'lucide-react'
-import { useMarketplaceItems } from '@/hooks/useMarketplace'
+import { useMarketplaceItems, useWeaponDrop } from '@/hooks/useMarketplace'
 import MarketplaceItem from './MarketplaceItem'
+import WeaponDropBanner from './WeaponDropBanner'
 
 import { gunIdFromItemId } from './GunIcons'
 
@@ -21,6 +22,7 @@ const CATEGORY_META = {
 
 export default function MarketplaceGrid({ walletAddress }: Props) {
   const { data: rawItems = [], isLoading } = useMarketplaceItems()
+  const { data: dropData } = useWeaponDrop()
   const [filter, setFilter] = useState<string>('all')
 
   // Hide melee-era relics: 'weapon' rows that don't map to a gun in the
@@ -45,6 +47,12 @@ export default function MarketplaceGrid({ walletAddress }: Props) {
   return (
     <div className="flex flex-col gap-8">
 
+      {/* This week's featured weapon — one hero slot for the single current
+          drop, not one per legendary (see the comment above on why per-item
+          banners were removed). Only rendered while the drop is actually live. */}
+      {dropData?.drop?.active && dropData.item && (
+        <WeaponDropBanner item={dropData.item} drop={dropData.drop} walletAddress={walletAddress} />
+      )}
 
       {/* Category filter */}
       <div className="flex gap-2 flex-wrap">

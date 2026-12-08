@@ -16,6 +16,27 @@ export interface PayoutTier {
   amount_g: number
 }
 
+export interface BattleGroup {
+  slug: string
+  name: string
+  /** Every member's waves completed this season, added up. */
+  score: number
+  playing: number
+  /** Members who signed up for this battle. */
+  signups: number
+  /** Enough members have played for this school to be able to win. */
+  qualified: boolean
+}
+
+export interface Battle {
+  /** Most waves first. */
+  groups: BattleGroup[]
+  /** Players a school needs before it can win. */
+  min_players: number
+  /** Sign-ups each school is asked for before it opens. */
+  min_signups: number
+}
+
 export interface Season {
   id: string
   name: string
@@ -31,6 +52,9 @@ export interface Season {
   payout_status: string
   /** Set when the prize is paid to one group's members only. */
   payout_group?: { slug: string; name: string } | null
+  /** Set for a school battle. The school with the most total waves among those with
+   *  enough players wins, and only its players are paid. */
+  battle?: Battle | null
 }
 
 /**

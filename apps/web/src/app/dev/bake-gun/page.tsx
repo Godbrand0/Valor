@@ -18,6 +18,7 @@ import { buildProceduralGun, type ProceduralGunId } from '@/engine/scene/procedu
  */
 const LEN: Record<string, number> = {
   ashfall_carbine: 0.72, warden_repeater: 1.06, rift_lance: 1.16, seraph_lmg: 1.02, ember_halo: 0.9,
+  vanguard_rifle: 0.9,
 };
 
 function Gun({ id }: { id: ProceduralGunId }) {

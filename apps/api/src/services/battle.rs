@@ -249,6 +249,9 @@ pub struct LiveFightSession {
 /// pay real G$ per wave. Lives in `AppState::endless_sessions`.
 pub struct EndlessSession {
     pub wallet:       String,
+    /// The partition this run was opened for (nil = Campaign Endless). Waves are
+    /// banked here and nowhere else, whatever a later request claims.
+    pub season_id:    uuid::Uuid,
     pub wave:         i32,      // highest wave the SERVER has credited (0 at start)
     /// The wave this session RESUMED at. The min-time-per-wave floor is measured from
     /// here, not from wave 1 — a player resuming at wave 50 has not been playing for
