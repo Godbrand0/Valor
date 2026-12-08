@@ -76,6 +76,13 @@ struct SeasonMeta {
     payout_bps: Option<Vec<i32>>,
     /// When set, only members of this group are eligible for the prize.
     payout_group_id: Option<Uuid>,
+    /// When set, a school battle between these groups (see add_season_battle.sql):
+    /// the group with the most total waves wins and only its members are paid.
+    battle_group_ids: Option<Vec<Uuid>>,
+    /// Players a group needs in a battle before it can win.
+    battle_min_players: Option<i32>,
+    /// Sign-ups each group is asked for before the battle opens.
+    battle_min_signups: Option<i32>,
 }
 
 #[derive(Serialize, FromRow)]
@@ -106,12 +113,71 @@ async fn season_board(db: &sqlx::PgPool, s: &SeasonMeta, limit: i64) -> Vec<Boar
     .fetch_all(db).await.unwrap_or_default()
 }
 
+#[derive(Serialize, FromRow, Clone)]
+pub(crate) struct BattleStanding {
+    #[serde(skip)]
+    group_id: Uuid,
+    pub slug: String,
+    pub name: String,
+    /// Every member's waves completed this season, added up.
+    pub score: i64,
+    /// Members with at least one wave.
+    pub playing: i64,
+    /// Members who signed up for this battle.
+    pub signups: i64,
+    /// Enough members have played for this group to be able to win.
+    pub qualified: bool,
+}
+
+/// A battle's table, leader first. A tie goes to the group that reached its total
+/// first, so there is always exactly one winner.
+pub(crate) async fn battle_standings(db: &sqlx::PgPool, season_id: Uuid, group_ids: &[Uuid], min_players: i32) -> Result<Vec<BattleStanding>, sqlx::Error> {
+    sqlx::query_as::<_, BattleStanding>(
+        "SELECT pg.id AS group_id, pg.slug, pg.name,
+                COALESCE(SUM(e.wave - 1), 0)::BIGINT AS score,
+                COUNT(e.wallet_address) AS playing,
+                COUNT(su.wallet_address) AS signups,
+                COUNT(e.wallet_address) >= $3 AS qualified
+         FROM player_groups pg
+         LEFT JOIN group_members m ON m.group_id = pg.id
+         LEFT JOIN endless_progress e
+                ON e.wallet_address = m.wallet_address AND e.season_id = $1 AND e.wave > 1
+         LEFT JOIN season_signups su
+                ON su.wallet_address = m.wallet_address AND su.season_id = $1
+         WHERE pg.id = ANY($2)
+         GROUP BY pg.id
+         ORDER BY score DESC, MAX(e.reached_at) ASC NULLS LAST, pg.created_at",
+    )
+    .bind(season_id).bind(group_ids).bind(min_players as i64)
+    .fetch_all(db).await
+}
+
 /// The ranking the PRIZE is paid from. Same score and tie-break as `season_board`, but
 /// when the season has a payout group, only that group's members are ranked, so rank 1
 /// is the best member and the split runs down the members, not the overall field.
+///
+/// In a battle the group is the current leader, so the payout set is only final once
+/// the season has closed. A failed standings query pays nobody rather than the wrong
+/// school: the first payout run freezes the winners.
 async fn payout_board(db: &sqlx::PgPool, s: &SeasonMeta, limit: i64) -> Vec<BoardEntry> {
-    let Some(group_id) = s.payout_group_id else {
-        return season_board(db, s, limit).await;
+    let group_id = match s.battle_group_ids.as_deref() {
+        Some(ids) if !ids.is_empty() => {
+            match battle_standings(db, s.id, ids, s.battle_min_players.unwrap_or(0)).await {
+                // Highest score among the groups with enough players.
+                Ok(t) => match t.iter().find(|g| g.qualified && g.score > 0) {
+                    Some(w) => w.group_id,
+                    None => return Vec::new(),
+                },
+                Err(e) => {
+                    tracing::error!("battle standings failed for season {}: {}", s.id, e);
+                    return Vec::new();
+                }
+            }
+        }
+        _ => match s.payout_group_id {
+            Some(id) => id,
+            None => return season_board(db, s, limit).await,
+        },
     };
     sqlx::query_as::<_, BoardEntry>(
         "SELECT g.wallet_address, p.username, (g.wave - 1) AS best
@@ -124,6 +190,83 @@ async fn payout_board(db: &sqlx::PgPool, s: &SeasonMeta, limit: i64) -> Vec<Boar
     )
     .bind(s.id).bind(limit).bind(group_id)
     .fetch_all(db).await.unwrap_or_default()
+}
+
+#[derive(serde::Deserialize)]
+pub struct SignupRequest {
+    pub wallet: String,
+}
+
+// ── POST /seasons/:id/signup ───────────────────────────────────────────────────
+// Player-authed "I'm in" for a school battle, open from the moment the battle is set
+// until it closes. Verified players with a fighter only, so a school cannot pad its
+// count with accounts that could never play.
+pub async fn signup(
+    req: HttpRequest,
+    state: web::Data<AppState>,
+    path: web::Path<Uuid>,
+    body: web::Json<SignupRequest>,
+) -> HttpResponse {
+    if !crate::utils::is_valid_wallet(&body.wallet) {
+        return HttpResponse::BadRequest().json(json!({"error": "Invalid wallet address"}));
+    }
+    let wallet = crate::utils::normalize_wallet(&body.wallet);
+    if let Err(resp) = crate::auth::verify_player_token(&req, &wallet) { return resp; }
+    let season_id = path.into_inner();
+
+    let row: Result<Option<(bool, bool, bool)>, sqlx::Error> = sqlx::query_as(
+        "SELECT s.ends_at IS NULL OR s.ends_at > now(),
+                EXISTS (SELECT 1 FROM group_members m
+                        WHERE m.wallet_address = $2 AND m.group_id = ANY(s.battle_group_ids)),
+                EXISTS (SELECT 1 FROM players p WHERE p.wallet_address = $2)
+         FROM seasons s WHERE s.id = $1 AND s.battle_group_ids IS NOT NULL",
+    )
+    .bind(season_id).bind(&wallet)
+    .fetch_optional(&state.db).await;
+    let (open, in_school, has_fighter) = match row {
+        Ok(Some(r)) => r,
+        Ok(None) => return HttpResponse::NotFound().json(json!({"error": "That battle does not exist"})),
+        Err(e) => {
+            tracing::error!("signup check failed: {}", e);
+            return HttpResponse::InternalServerError().json(json!({"error": "Database error"}));
+        }
+    };
+    if !open {
+        return HttpResponse::Conflict().json(json!({"error": "This battle has closed"}));
+    }
+    if !in_school {
+        return HttpResponse::Forbidden().json(json!({"error": "Join one of the competing schools first", "needs_group": true}));
+    }
+    if !has_fighter {
+        return HttpResponse::Forbidden().json(json!({"error": "Create your fighter first"}));
+    }
+    if let Some(resp) = crate::handlers::identity::refuse_if_unverified(&wallet).await { return resp; }
+
+    match record_signup(&state.db, season_id, &wallet).await {
+        Ok(_) => HttpResponse::Ok().json(json!({"ok": true})),
+        Err(e) => {
+            tracing::error!("signup failed: {}", e);
+            HttpResponse::InternalServerError().json(json!({"error": "Database error"}))
+        }
+    }
+}
+
+pub(crate) async fn record_signup(db: &sqlx::PgPool, season_id: Uuid, wallet: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("INSERT INTO season_signups (season_id, wallet_address) VALUES ($1, $2) ON CONFLICT DO NOTHING")
+        .bind(season_id).bind(wallet)
+        .execute(db).await
+        .map(|_| ())
+}
+
+// ── GET /seasons/:id/signup/:wallet ────────────────────────────────────────────
+pub async fn signup_status(state: web::Data<AppState>, path: web::Path<(Uuid, String)>) -> HttpResponse {
+    let (season_id, wallet) = path.into_inner();
+    let signed_up: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM season_signups WHERE season_id = $1 AND wallet_address = $2)",
+    )
+    .bind(season_id).bind(crate::utils::normalize_wallet(&wallet))
+    .fetch_one(&state.db).await.unwrap_or(false);
+    HttpResponse::Ok().json(json!({"signed_up": signed_up}))
 }
 
 // ── GET /seasons/current ───────────────────────────────────────────────────────
@@ -158,7 +301,8 @@ pub async fn current(state: web::Data<AppState>) -> HttpResponse {
     // "live" is a time comparison, not just an open-ended ends_at). Otherwise show the
     // most recent one, so a finished season keeps displaying its final board.
     let season: Option<SeasonMeta> = sqlx::query_as::<_, SeasonMeta>(
-        "SELECT id, name, starts_at, ends_at, prize_pool_g, payout_status, seed, payout_bps, payout_group_id
+        "SELECT id, name, starts_at, ends_at, prize_pool_g, payout_status, seed, payout_bps, payout_group_id, battle_group_ids,
+                battle_min_players, battle_min_signups
          FROM seasons
          ORDER BY (starts_at <= now() AND (ends_at IS NULL OR ends_at >= now())) DESC,
                   starts_at DESC
@@ -178,7 +322,7 @@ pub async fn current(state: web::Data<AppState>) -> HttpResponse {
     // Everyone is ranked and shown, but the prize estimate follows who is actually
     // PAID. With a payout group that is the members' own ranking, so a non-member
     // (or a member's overall rank) never advertises a prize it will not receive.
-    let est_by_wallet: std::collections::HashMap<String, u64> = if season.payout_group_id.is_some() {
+    let est_by_wallet: std::collections::HashMap<String, u64> = if season.payout_group_id.is_some() || season.battle_group_ids.is_some() {
         let paid = payout_board(&state.db, &season, 500).await;
         let split = payout_split(season.prize_pool_g.max(0) as u64, paid.len(), season.payout_bps.as_deref());
         paid.iter().enumerate().map(|(i, e)| (e.wallet_address.clone(), split.get(i).copied().unwrap_or(0))).collect()
@@ -198,6 +342,11 @@ pub async fn current(state: web::Data<AppState>) -> HttpResponse {
         Some(id) => sqlx::query_as("SELECT slug, name FROM player_groups WHERE id = $1")
             .bind(id).fetch_optional(&state.db).await.ok().flatten(),
         None => None,
+    };
+
+    let battle = match season.battle_group_ids.as_deref() {
+        Some(ids) if !ids.is_empty() => battle_standings(&state.db, season.id, ids, season.battle_min_players.unwrap_or(0)).await.ok(),
+        _ => None,
     };
 
     let now = Utc::now();
@@ -221,6 +370,12 @@ pub async fn current(state: web::Data<AppState>) -> HttpResponse {
             "payout_status": season.payout_status,
             // Set when the prize is paid to one group's members only.
             "payout_group": payout_group.map(|(slug, name)| json!({"slug": slug, "name": name})),
+            // Set for a school battle: the competing groups, leader first.
+            "battle": battle.map(|groups| json!({
+                "groups": groups,
+                "min_players": season.battle_min_players.unwrap_or(0),
+                "min_signups": season.battle_min_signups.unwrap_or(0),
+            })),
         },
         "leaderboard": entries,
     }))
@@ -322,7 +477,7 @@ pub async fn payout_preview(req: HttpRequest, state: web::Data<AppState>, path: 
     let season_id = path.into_inner();
 
     let season: Option<SeasonMeta> = sqlx::query_as::<_, SeasonMeta>(
-        "SELECT id, name, starts_at, ends_at, prize_pool_g, payout_status, seed, payout_bps, payout_group_id FROM seasons WHERE id = $1",
+        "SELECT id, name, starts_at, ends_at, prize_pool_g, payout_status, seed, payout_bps, payout_group_id, battle_group_ids, battle_min_players, battle_min_signups FROM seasons WHERE id = $1",
     )
     .bind(season_id).fetch_optional(&state.db).await.ok().flatten();
     let Some(season) = season else {
@@ -438,7 +593,7 @@ pub async fn payout(req: HttpRequest, state: web::Data<AppState>, path: web::Pat
     let season_id = path.into_inner();
 
     let season: Option<SeasonMeta> = sqlx::query_as::<_, SeasonMeta>(
-        "SELECT id, name, starts_at, ends_at, prize_pool_g, payout_status, seed, payout_bps, payout_group_id FROM seasons WHERE id = $1",
+        "SELECT id, name, starts_at, ends_at, prize_pool_g, payout_status, seed, payout_bps, payout_group_id, battle_group_ids, battle_min_players, battle_min_signups FROM seasons WHERE id = $1",
     )
     .bind(season_id).fetch_optional(&state.db).await.ok().flatten();
     let Some(season) = season else {
@@ -468,6 +623,13 @@ pub async fn payout(req: HttpRequest, state: web::Data<AppState>, path: web::Pat
         .bind(season_id).fetch_one(&state.db).await.unwrap_or(0);
     if already == 0 {
         let board = payout_board(&state.db, &season, PAYOUT_BPS.len() as i64).await;
+        // A battle nobody won must not fall through to "nothing left unpaid" and be
+        // stamped as paid.
+        if board.is_empty() && season.battle_group_ids.is_some() {
+            return HttpResponse::Conflict().json(json!({"error": format!(
+                "No school has {} players, so there is nothing to pay.", season.battle_min_players.unwrap_or(0)
+            )}));
+        }
         let split = payout_split(season.prize_pool_g.max(0) as u64, board.len(), season.payout_bps.as_deref());
         for (i, e) in board.iter().enumerate() {
             let amount = split.get(i).copied().unwrap_or(0);

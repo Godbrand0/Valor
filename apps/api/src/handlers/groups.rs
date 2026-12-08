@@ -97,15 +97,30 @@ pub async fn get_group(state: web::Data<AppState>, path: web::Path<String>) -> H
 }
 
 // ── GET /players/:wallet/group ─────────────────────────────────────────────────
-/// A group season that is running right now (it pays one group's members). While one
-/// runs, nobody can leave their group, so no one can hop to the leading group late and
-/// carry a whole season of waves with them. First-time joins stay open so new players can
-/// still join their school mid-season.
+/// A group season that is running right now (it pays one group's members), or a school
+/// battle. While one runs, nobody can leave their group, so no one can hop to the leading
+/// group late and carry a whole season of waves with them. First-time joins stay open so
+/// new players can still join their school mid-season. A battle stays locked after it
+/// closes until its winners are committed (or 14 days pass): the winner is worked out
+/// from membership at payout time, so a switch in between could flip it.
 async fn group_lock(db: &sqlx::PgPool) -> Option<(String, Option<chrono::DateTime<chrono::Utc>>)> {
     sqlx::query_as(
         "SELECT name, ends_at FROM seasons
-         WHERE payout_group_id IS NOT NULL
-           AND starts_at <= now() AND (ends_at IS NULL OR ends_at > now())
+         WHERE starts_at <= now()
+           AND (
+             ((payout_group_id IS NOT NULL OR battle_group_ids IS NOT NULL)
+               AND (ends_at IS NULL OR ends_at > now()))
+             OR (battle_group_ids IS NOT NULL AND ends_at > now() - interval '14 days'
+               AND NOT EXISTS (SELECT 1 FROM season_payouts sp WHERE sp.season_id = seasons.id)
+               -- Only while somebody can still be paid: a battle where no group got
+               -- enough players has no winner to protect.
+               AND EXISTS (SELECT 1 FROM group_members m
+                           JOIN endless_progress e ON e.wallet_address = m.wallet_address
+                                AND e.season_id = seasons.id AND e.wave > 1
+                           WHERE m.group_id = ANY(seasons.battle_group_ids)
+                           GROUP BY m.group_id
+                           HAVING COUNT(*) >= COALESCE(seasons.battle_min_players, 0)))
+           )
          ORDER BY ends_at DESC NULLS FIRST
          LIMIT 1",
     )
@@ -210,7 +225,11 @@ pub async fn leave(req: HttpRequest, state: web::Data<AppState>, path: web::Path
     if let Err(resp) = crate::auth::verify_player_token(&req, &wallet) { return resp; }
     if let Some((season, ends_at)) = group_lock(&state.db).await {
         let until = ends_at
-            .map(|e| format!(" You can change it after it ends on {}.", e.format("%-d %B")))
+            .map(|e| if e > chrono::Utc::now() {
+                format!(" You can change it after it ends on {}.", e.format("%-d %B"))
+            } else {
+                " You can change it once the winners are paid.".to_string()
+            })
             .unwrap_or_default();
         return HttpResponse::Conflict().json(json!({
             "error": format!("Groups are locked while {} is running.{}", season, until),
@@ -437,17 +456,19 @@ pub async fn admin_create(req: HttpRequest, state: web::Data<AppState>, body: we
 // Seasons with the group (if any) their prize is restricted to, for the admin screen.
 pub async fn admin_seasons(req: HttpRequest, state: web::Data<AppState>) -> HttpResponse {
     if let Err(resp) = verify_admin_token(&req) { return resp; }
-    let rows: Vec<(Uuid, String, chrono::DateTime<chrono::Utc>, Option<chrono::DateTime<chrono::Utc>>, i64, String, Option<String>)> =
+    let rows: Vec<(Uuid, String, chrono::DateTime<chrono::Utc>, Option<chrono::DateTime<chrono::Utc>>, i64, String, Option<String>, Option<String>)> =
         sqlx::query_as(
-            "SELECT s.id, s.name, s.starts_at, s.ends_at, s.prize_pool_g, s.payout_status, g.name
+            "SELECT s.id, s.name, s.starts_at, s.ends_at, s.prize_pool_g, s.payout_status, g.name,
+                    (SELECT string_agg(b.name, ' vs ' ORDER BY array_position(s.battle_group_ids, b.id))
+                       FROM player_groups b WHERE b.id = ANY(s.battle_group_ids))
              FROM seasons s LEFT JOIN player_groups g ON g.id = s.payout_group_id
              ORDER BY s.starts_at DESC",
         )
         .fetch_all(&state.db).await.unwrap_or_default();
-    let seasons: Vec<_> = rows.iter().map(|(id, name, st, en, pool, status, grp)| json!({
+    let seasons: Vec<_> = rows.iter().map(|(id, name, st, en, pool, status, grp, battle)| json!({
         "id": id, "name": name,
         "starts_at": st.to_rfc3339(), "ends_at": en.map(|e| e.to_rfc3339()),
-        "prize_pool_g": pool, "payout_status": status, "payout_group": grp,
+        "prize_pool_g": pool, "payout_status": status, "payout_group": grp, "battle": battle,
     })).collect();
     HttpResponse::Ok().json(json!({"seasons": seasons}))
 }
@@ -486,7 +507,8 @@ pub async fn set_payout_group(
         None => None,
     };
 
-    match sqlx::query("UPDATE seasons SET payout_group_id = $1 WHERE id = $2")
+    // One rule at a time: paying one group, or clearing, ends any school battle.
+    match sqlx::query("UPDATE seasons SET payout_group_id = $1, battle_group_ids = NULL WHERE id = $2")
         .bind(group_id).bind(season_id)
         .execute(&state.db).await
     {
@@ -494,6 +516,80 @@ pub async fn set_payout_group(
         Ok(_) => HttpResponse::NotFound().json(json!({"error": "Season not found"})),
         Err(e) => {
             tracing::error!("set payout group failed: {}", e);
+            HttpResponse::InternalServerError().json(json!({"error": "Database error"}))
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub struct BattleRequest {
+    /// The competing groups' slugs: two or more, all different.
+    pub slugs: Vec<String>,
+    /// Players a group needs in the battle before it can win.
+    #[serde(default)]
+    pub min_players: Option<i32>,
+    /// Sign-ups each group is asked for before the battle opens.
+    #[serde(default)]
+    pub min_signups: Option<i32>,
+}
+
+const DEFAULT_MIN_PLAYERS: i32 = 15;
+const DEFAULT_MIN_SIGNUPS: i32 = 10;
+
+// ── POST /admin/seasons/:id/battle ─────────────────────────────────────────────
+// Turn a season into a school battle. Only before anyone has banked a wave in it:
+// players are admitted at run start, so progress made earlier would slip past that.
+pub async fn set_battle(
+    req: HttpRequest,
+    state: web::Data<AppState>,
+    path: web::Path<Uuid>,
+    body: web::Json<BattleRequest>,
+) -> HttpResponse {
+    if let Err(resp) = verify_admin_token(&req) { return resp; }
+    let season_id = path.into_inner();
+
+    let played: i64 = match sqlx::query_scalar(
+        "SELECT (SELECT COUNT(*) FROM endless_progress WHERE season_id = $1)
+              + (SELECT COUNT(*) FROM season_payouts WHERE season_id = $1)",
+    )
+    .bind(season_id).fetch_one(&state.db).await
+    {
+        Ok(n) => n,
+        Err(e) => {
+            tracing::error!("battle precheck failed: {}", e);
+            return HttpResponse::InternalServerError().json(json!({"error": "Database error"}));
+        }
+    };
+    if played > 0 {
+        return HttpResponse::Conflict()
+            .json(json!({"error": "This season has already been played. Set up a battle before it opens."}));
+    }
+
+    let mut ids: Vec<Uuid> = Vec::new();
+    for slug in &body.slugs {
+        match find_group(&state.db, slug.trim()).await {
+            Some(g) if !ids.contains(&g.id) => ids.push(g.id),
+            Some(_) => {}
+            None => return HttpResponse::NotFound().json(json!({"error": format!("Group not found: {slug}")})),
+        }
+    }
+    if ids.len() < 2 {
+        return HttpResponse::BadRequest().json(json!({"error": "A battle needs two different groups"}));
+    }
+
+    let min_players = body.min_players.unwrap_or(DEFAULT_MIN_PLAYERS).max(0);
+    let min_signups = body.min_signups.unwrap_or(DEFAULT_MIN_SIGNUPS).max(0);
+    match sqlx::query(
+        "UPDATE seasons SET battle_group_ids = $1, payout_group_id = NULL,
+                battle_min_players = $3, battle_min_signups = $4 WHERE id = $2",
+    )
+        .bind(&ids).bind(season_id).bind(min_players).bind(min_signups)
+        .execute(&state.db).await
+    {
+        Ok(r) if r.rows_affected() == 1 => HttpResponse::Ok().json(json!({"ok": true})),
+        Ok(_) => HttpResponse::NotFound().json(json!({"error": "Season not found"})),
+        Err(e) => {
+            tracing::error!("set battle failed: {}", e);
             HttpResponse::InternalServerError().json(json!({"error": "Database error"}))
         }
     }

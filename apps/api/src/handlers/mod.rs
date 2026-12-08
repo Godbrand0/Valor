@@ -239,12 +239,15 @@ pub fn configure_routes(cfg: &mut web::ServiceConfig) {
                 .route("/groups", web::get().to(groups::admin_list))
                 .route("/groups", web::post().to(groups::admin_create))
                 .route("/groups/seasons", web::get().to(groups::admin_seasons))
-                .route("/seasons/{id}/payout-group", web::post().to(groups::set_payout_group)),
+                .route("/seasons/{id}/payout-group", web::post().to(groups::set_payout_group))
+                .route("/seasons/{id}/battle", web::post().to(groups::set_battle)),
         )
         .service(
             web::scope("/seasons")
                 .route("/current", web::get().to(seasons::current))
-                .route("/programs", web::get().to(seasons::programs)),
+                .route("/programs", web::get().to(seasons::programs))
+                .route("/{id}/signup", web::post().to(seasons::signup))
+                .route("/{id}/signup/{wallet}", web::get().to(seasons::signup_status)),
         )
         .service(
             web::scope("/campaigns")

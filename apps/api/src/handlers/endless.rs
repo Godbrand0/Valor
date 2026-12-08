@@ -222,6 +222,18 @@ pub async fn start_endless(
             "error": "That season is not running right now", "locked": true,
         }));
     }
+    if let Some(resp) = refuse_if_not_in_battle(&state.db, &wallet, season).await { return resp; }
+    // Turning up IS signing up, so a late arrival is counted without an extra step.
+    // Does nothing outside a battle.
+    if season != CAMPAIGN_ENDLESS {
+        let _ = sqlx::query(
+            "INSERT INTO season_signups (season_id, wallet_address)
+             SELECT id, $2 FROM seasons WHERE id = $1 AND battle_group_ids IS NOT NULL
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(season).bind(&wallet)
+        .execute(&state.db).await;
+    }
     let resume = current_wave(&state.db, &wallet, season).await;
 
     let session_id = Uuid::new_v4();
@@ -255,6 +267,7 @@ pub async fn start_endless(
 
     state.endless_sessions.insert(session_id, EndlessSession {
         wallet,
+        season_id: season,
         wave: resume - 1, // the session credits wave N by incrementing to it
         base_wave: resume - 1,
         started_at,
@@ -288,15 +301,15 @@ pub async fn endless_wave(
     // carried on clearing waves that nothing counted. Rehydrate from the row
     // written at start before giving up on them.
     if !state.endless_sessions.contains_key(&body.session_id) {
-        let row: Option<(String, i32, i32, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(
-            "SELECT wallet, wave, base_wave, started_at FROM endless_sessions WHERE session_id = $1",
+        let row: Option<(String, Uuid, i32, i32, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(
+            "SELECT wallet, season_id, wave, base_wave, started_at FROM endless_sessions WHERE session_id = $1",
         )
         .bind(body.session_id)
         .fetch_optional(&state.db).await.unwrap_or(None);
 
-        if let Some((wallet, wave, base_wave, started_at)) = row {
+        if let Some((wallet, season_id, wave, base_wave, started_at)) = row {
             state.endless_sessions.insert(body.session_id, EndlessSession {
-                wallet, wave, base_wave, started_at,
+                wallet, season_id, wave, base_wave, started_at,
             });
             tracing::info!("endless session {} rehydrated after restart", body.session_id);
         }
@@ -308,6 +321,11 @@ pub async fn endless_wave(
         };
         if session.elapsed_secs() >= ENDLESS_TTL_SECS as f64 {
             return HttpResponse::NotFound().json(json!({"error": "Run expired", "expired": true}));
+        }
+        // A run counts only where it was opened. Without this, a campaign run at a
+        // high stored wave could be reported into a season and land on its board.
+        if body.season_id.unwrap_or(CAMPAIGN_ENDLESS) != session.season_id {
+            return HttpResponse::BadRequest().json(json!({"error": "This run belongs to a different board"}));
         }
         let next_wave = session.wave + 1;
         // Anti-script floor: measured from where this session RESUMED, so it scales
@@ -477,6 +495,31 @@ async fn season_is_open(db: &sqlx::PgPool, season: Uuid) -> bool {
     )
     .bind(season)
     .fetch_optional(db).await.ok().flatten().unwrap_or(false)
+}
+
+/// A school battle is played only by members of the competing groups. Returns the
+/// refusal to send, or None if this wallet may play. Campaign Endless and ordinary
+/// seasons are never refused here.
+async fn refuse_if_not_in_battle(db: &sqlx::PgPool, wallet: &str, season: Uuid) -> Option<HttpResponse> {
+    if season == CAMPAIGN_ENDLESS { return None; }
+    let allowed: Result<Option<bool>, sqlx::Error> = sqlx::query_scalar(
+        "SELECT s.battle_group_ids IS NULL OR EXISTS (
+                    SELECT 1 FROM group_members m
+                    WHERE m.wallet_address = $2 AND m.group_id = ANY(s.battle_group_ids))
+         FROM seasons s WHERE s.id = $1",
+    )
+    .bind(season).bind(wallet)
+    .fetch_optional(db).await;
+    match allowed {
+        Ok(Some(false)) => Some(HttpResponse::Forbidden().json(json!({
+            "error": "Join one of the competing schools to play this battle", "needs_group": true,
+        }))),
+        Ok(_) => None,
+        Err(e) => {
+            tracing::error!("battle membership check failed: {}", e);
+            Some(HttpResponse::InternalServerError().json(json!({"error": "Database error"})))
+        }
+    }
 }
 
 /// The wave this wallet is currently ON for this partition (1 if they've never played).
