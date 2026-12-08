@@ -161,6 +161,8 @@ export const GUN_FEEL: Record<GunId, GunFeelProfile> = {
   // Vanguard Rifle: a fuller, slightly heavier AR — between the service rifle and
   // the battle rifle, not a copy of either.
   vanguard_rifle: {
+    recoil: { up: 0.012, drift: 0.0022, side: 0.005, recover: 11, vmRise: 1.15, vmRoll: 0.55 },
+    action: 'auto', casing: 'rifle',
     kick: 0.5, camShake: 0.038, camPunch: 0.017,
     beamScale: 1.2, flashScale: 1.2, lightIntensity: 9,
     audio: { noiseDur: 0.075, hpFreq: 860, bodyF0: 155, bodyF1: 58, bodyDur: 0.1, vol: 0.62 },
