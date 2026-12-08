@@ -24,7 +24,14 @@ export type GunId =
   // is a genuine upgrade on it — a player paying this much must FEEL it, not read it
   // on a card. Their models are built in code (scene/proceduralGuns.ts) rather than
   // loaded as GLBs.
-  | 'ashfall_carbine' | 'warden_repeater' | 'rift_lance' | 'seraph_lmg' | 'ember_halo';
+  | 'ashfall_carbine' | 'warden_repeater' | 'rift_lance' | 'seraph_lmg' | 'ember_halo'
+  // ── Weekly weapon drop (2026-12-08) ──
+  // A time-limited assault rifle sold only for one calendar week (see
+  // add_vanguard_rifle.sql's sale_ends_at), priced below the Valor Prototype but
+  // tuned to match its sustained DPS, with a bigger magazine and faster reload —
+  // built for clearing more waves per life, which is exactly what decides the
+  // School Battle (most total waves wins).
+  | 'vanguard_rifle';
 
 export interface GunStats {
   id: GunId;
@@ -119,6 +126,19 @@ export const GUN_CATALOG: Record<GunId, GunStats> = {
     id: 'ember_halo', name: 'Ember Halo', tier: 10,
     damage: 44, fireRate: 600, accuracy: 0.92, projectileSpeed: 52, range: 22,
     critChance: 0.20, critMult: 2.0, magazine: 40, reloadTime: 1.7,
+  },
+
+  /** 1,000 G$, ONE WEEK ONLY. Lands almost exactly on the Valor Prototype's DPS
+   *  (~138 vs ~139) for 200 less G$, with an 8-round-bigger magazine and a
+   *  faster reload — not a bigger number, a longer uninterrupted burst. Tier is
+   *  11 (placed above the Prototype, like every seasonal gun) specifically so
+   *  it never trips the Loadout "underGunned" warning against any op, which
+   *  only ever issues tiers 2-5 — a warning here would flatly contradict the
+   *  "built for this campaign" pitch. */
+  vanguard_rifle: {
+    id: 'vanguard_rifle', name: 'Vanguard Rifle', tier: 11,
+    damage: 24, fireRate: 560, accuracy: 0.80, projectileSpeed: 36, range: 12,
+    critChance: 0.14, critMult: 1.8, magazine: 36, reloadTime: 1.7,
   },
 };
 

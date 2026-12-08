@@ -286,6 +286,7 @@ const GUN_ICON_MAP: Record<GunId, (props: GunIconProps) => ReactElement> = {
   rift_lance: Legendary,
   seraph_lmg: AssaultRifle,
   ember_halo: Legendary,
+  vanguard_rifle: AssaultRifle,
 }
 
 export function GunIcon({ gunId, ...props }: GunIconProps & { gunId: GunId }) {

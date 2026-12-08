@@ -66,6 +66,7 @@ export const WEAPON_VIEW: Record<GunId, { scale: number; z: number; y: number }>
   rift_lance:      { scale: 1.0, z: -0.07, y: 0.012 },
   seraph_lmg:      { scale: 1.0, z: -0.03, y: 0.005 },
   ember_halo:      { scale: 1.0, z: -0.02, y: 0.008 },
+  vanguard_rifle:  { scale: 1.0, z: -0.02, y: 0.005 },
 };
 
 
@@ -353,6 +354,7 @@ const GRIP: Record<GunId, GripTune> = {
   rift_lance:      { fire: -0.11, support: 0.16 },
   seraph_lmg:      { fire: -0.10, support: 0.14, scale: 1.06 },
   ember_halo:      { fire: -0.09, support: 0.15 },
+  vanguard_rifle:  { fire: -0.09, support: 0.16 },
 };
 
 

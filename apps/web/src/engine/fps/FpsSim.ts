@@ -185,6 +185,7 @@ export const GUN_FIRE_MODES: Record<GunId, FireMode[]> = {
   rift_lance:      ['semi'],
   seraph_lmg:      ['auto'],
   ember_halo:      ['auto', 'burst', 'semi'],
+  vanguard_rifle:  ['auto', 'burst', 'semi'],
 };
 
 export interface EnemySpec {

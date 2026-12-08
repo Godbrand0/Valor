@@ -15,6 +15,7 @@ const GUNS: { id: ProceduralGunId; len: number; price: number }[] = [
   { id: 'rift_lance', len: 1.16, price: 6500 },
   { id: 'seraph_lmg', len: 1.02, price: 8000 },
   { id: 'ember_halo', len: 0.9, price: 10000 },
+  { id: 'vanguard_rifle', len: 0.9, price: 1000 },
 ];
 
 function GunView({ id, len }: { id: ProceduralGunId; len: number }) {
@@ -47,7 +48,7 @@ export default function GunShowcasePage() {
   return (
     <div style={{ minHeight: '100vh', background: '#04030c', padding: 24, color: '#e9edf2', fontFamily: 'system-ui' }}>
       <p style={{ fontSize: 11, letterSpacing: 4, color: '#eab308', fontWeight: 700 }}>SEASONAL ARMOURY</p>
-      <h1 style={{ fontSize: 30, fontWeight: 900, margin: '4px 0 20px' }}>Five new weapons</h1>
+      <h1 style={{ fontSize: 30, fontWeight: 900, margin: '4px 0 20px' }}>Procedural weapons</h1>
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(320px, 1fr))', gap: 16 }}>
         {GUNS.map((g) => {
           const s = GUN_CATALOG[g.id];
