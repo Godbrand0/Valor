@@ -800,7 +800,7 @@ interface Controls {
   /** Touch GRENADE / PLATE button presses (edges, consumed each frame). */
   grenade: boolean;
   plate: boolean;
-  toggle: Attachment | null; // mobile attachment chip → toggle this
+  toggle: Attachment[]; // queued from Settings while paused → toggle each on resume
   // ── Assisted targeting (mobile) ──
   lockCycle: boolean;          // Target button tapped → acquire nearest / cycle to next
   /** A weapon card in the dock was tapped: switch to that slot, or reload if it's
@@ -1837,6 +1837,7 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
 
   const tmp = useMemo(() => new THREE.Vector3(), []);
   const tmp2 = useMemo(() => new THREE.Vector3(), []);
+  const tmp3 = useMemo(() => new THREE.Vector3(), []);
   const fwd = useMemo(() => new THREE.Vector3(), []);
   const arrowWp = useMemo(() => new THREE.Vector3(), []);
   const arrowCs = useMemo(() => new THREE.Vector3(), []);
@@ -2394,7 +2395,8 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
       ct.slotTap = null;
     }
     if (wantSwap.current || ct.swap) { wantSwap.current = false; ct.swap = false; sim.nextWeapon(); }
-    if (wantToggle.current || ct.toggle) { sim.toggleAttachment(wantToggle.current ?? ct.toggle!); wantToggle.current = null; ct.toggle = null; }
+    if (wantToggle.current) { sim.toggleAttachment(wantToggle.current); wantToggle.current = null; }
+    if (ct.toggle.length) { for (const a of ct.toggle) sim.toggleAttachment(a); ct.toggle = []; }
     cam.getWorldDirection(fwd);
     const input: FpsInput = {
       // Hands on a ledge can't fire.
@@ -3695,7 +3697,7 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
     const cam = camera as THREE.PerspectiveCamera;
     const right = tmp.set(1, 0, 0).applyQuaternion(cam.quaternion);
     const up = tmp2.set(0, 1, 0).applyQuaternion(cam.quaternion);
-    const fw = new THREE.Vector3(0, 0, -1).applyQuaternion(cam.quaternion);
+    const fw = tmp3.set(0, 0, -1).applyQuaternion(cam.quaternion);
     // The port sits just right of and behind the muzzle line, near the hands.
     muzzleRef.current.getWorldPosition(c.p);
     const gunLen = kind === 'pistol' ? 0.12 : 0.34;
@@ -4852,7 +4854,7 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
 
   // Mobile is a first-class target (Marvy's note): a left move-stick, a right
   // look-pad, and fire/ADS/reload buttons write into this, read by FpsWorld.
-  const controls = useRef<Controls>({ moveX: 0, moveY: 0, lookX: 0, lookY: 0, aim: loadAimSettings(), view: loadCameraView(), fire: false, ads: false, crouch: false, reload: false, fireMode: false, swap: false, jump: false, grenade: false, plate: false, toggle: null, lockCycle: false, slotTap: null, tapAimX: null, tapAimY: null });
+  const controls = useRef<Controls>({ moveX: 0, moveY: 0, lookX: 0, lookY: 0, aim: loadAimSettings(), view: loadCameraView(), fire: false, ads: false, crouch: false, reload: false, fireMode: false, swap: false, jump: false, grenade: false, plate: false, toggle: [], lockCycle: false, slotTap: null, tapAimX: null, tapAimY: null });
   const audio = useMemo(() => new FpsAudio(), []);
   useEffect(() => () => audio.dispose(), [audio]);
 
@@ -5689,7 +5691,7 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
               view={view} setView={setView}
               equipment={ATTACH_CHIPS.map((c) => ({ ...c, on: equipOn.includes(c.id) }))}
               toggleEquipment={(id) => {
-                controls.current.toggle = id; // applied the moment the fight resumes
+                controls.current.toggle.push(id); // each queued toggle applies the moment the fight resumes
                 setEquipOn((cur) => (cur.includes(id) ? cur.filter((x) => x !== id) : [...cur, id]));
               }}
               onCustomize={() => setEditingLayout(true)}
@@ -5747,12 +5749,13 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
 
       </div>
 
-      {/* ── Desktop EXIT / PAUSE — top-left, mirroring the touch cluster ──
-          Desktop used to have NO visible way out: the pause button and the EXIT
-          button were both `isTouch`-only, leaving Esc as the sole route. But while
+      {/* ── Desktop PAUSE — top-left, mirroring the touch cluster ──
+          Desktop used to have NO visible way out: the pause button was
+          `isTouch`-only, leaving Esc as the sole route. But while
           the pointer is locked the browser consumes Escape to release the lock and
           never delivers the keydown to the page, so Esc appeared to do nothing and
-          the only way out of a fight was the browser's back button.
+          the only way out of a fight was the browser's back button. EXIT itself now
+          lives one tap away, inside the pause menu.
 
           Rendering them here fixes both halves: Esc still releases the mouse (the
           browser's own behaviour), and the moment it does, these are sitting there
@@ -5777,9 +5780,10 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
       {/* ── Mobile touch controls — glassy, tucked to the corners ── */}
       {isTouch && !selectOpen && !portrait && !paused && (
         <>
-          {/* C4 pause button — top-left beside EXIT (top centre now belongs to the
+          {/* C4 pause button — top-left (top centre now belongs to the
               health bar), ABOVE the aim strip (top:104) so it never eats an aim
-              touch. Safe to mis-tap: pause just freezes + offers RESUME. */}
+              touch. Safe to mis-tap: pause just freezes + offers RESUME. EXIT is
+              inside the pause menu, not a separate button here. */}
           <div onTouchStart={(e) => { e.stopPropagation(); openPause(); }} onClick={openPause}
             style={{ position: 'absolute', left: 10, top: 8, zIndex: 20, width: 40, height: 34, display: 'flex', alignItems: 'center', justifyContent: 'center', borderRadius: 8, background: 'rgba(6,10,16,.88)', border: '1px solid rgba(255,255,255,.18)', color: '#cfe0ea', pointerEvents: 'auto' }}>
             <Icon name="pause" size={18} />

@@ -32,6 +32,7 @@ pub mod push;
 pub mod ambassadors;
 pub mod campaigns;
 pub mod groups;
+pub mod weapon_drops;
 pub mod multiplayer;
 
 async fn health() -> HttpResponse {
@@ -243,17 +244,27 @@ pub fn configure_routes(cfg: &mut web::ServiceConfig) {
                 .route("/groups", web::get().to(groups::admin_list))
                 .route("/groups", web::post().to(groups::admin_create))
                 .route("/groups/seasons", web::get().to(groups::admin_seasons))
-                .route("/seasons/{id}/payout-group", web::post().to(groups::set_payout_group)),
+                .route("/seasons/{id}/payout-group", web::post().to(groups::set_payout_group))
+                .route("/seasons/{id}/battle", web::post().to(groups::set_battle))
+                .route("/weapon-drops", web::get().to(weapon_drops::list))
+                .route("/weapon-drops", web::post().to(weapon_drops::create))
+                .route("/weapon-drops/{id}", web::delete().to(weapon_drops::delete)),
         )
         .service(
             web::scope("/seasons")
                 .route("/current", web::get().to(seasons::current))
-                .route("/programs", web::get().to(seasons::programs)),
+                .route("/programs", web::get().to(seasons::programs))
+                .route("/{id}/signup", web::post().to(seasons::signup))
+                .route("/{id}/signup/{wallet}", web::get().to(seasons::signup_status)),
         )
         .service(
             web::scope("/campaigns")
                 .route("/referrals/current", web::get().to(campaigns::current))
                 .route("/referrals/all-time", web::get().to(campaigns::all_time)),
+        )
+        .service(
+            web::scope("/weapon-drops")
+                .route("/current", web::get().to(weapon_drops::current)),
         )
         .service(
             web::scope("/ambassadors")

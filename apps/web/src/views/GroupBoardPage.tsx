@@ -103,7 +103,9 @@ export default function GroupBoardPage() {
   const totals = roster.data?.totals
   const members = roster.data?.members ?? []
   const isMember = mine.group?.slug === slug
-  const prizeHere = season && (!season.payout_group || season.payout_group.slug === slug)
+  const prizeHere = season && (season.battle
+    ? season.battle.groups.some((x) => x.slug === slug)
+    : !season.payout_group || season.payout_group.slug === slug)
 
   return (
     <div className="relative min-h-screen overflow-hidden">

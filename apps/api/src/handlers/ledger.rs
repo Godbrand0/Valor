@@ -277,7 +277,7 @@ pub async fn get_ledger_summary(
         "SELECT
             COALESCE(SUM(amount) FILTER (WHERE category = 'ubi_claim'), 0),
             COALESCE(SUM(amount) FILTER (WHERE category = 'battle_reward'), 0),
-            COALESCE(SUM(amount) FILTER (WHERE category = 'marketplace_purchase'), 0),
+            COALESCE(SUM(amount) FILTER (WHERE category IN ('marketplace_purchase', 'supply_purchase')), 0),
             COALESCE(SUM(amount) FILTER (WHERE category = 'transfer_out'), 0)
          FROM g_ledger WHERE wallet_address = $1",
     )

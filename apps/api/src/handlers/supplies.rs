@@ -1,4 +1,4 @@
-//! Supplies — armor plates and grenades bought in packs and brought into fights.
+//! Supplies: armor plates and grenades bought in packs and brought into fights.
 //!
 //! `inventory` is own-it-or-don't; supplies are COUNTS that go down as they're
 //! used, so they live in `player_supplies`. A pack is paid in G$ with one signed
@@ -131,9 +131,12 @@ pub async fn buy_pack(
         Some(a) => a,
         None => return HttpResponse::ServiceUnavailable().json(json!({"error": "Reward pool not configured"})),
     };
-    if !chain.relay_can_pay().await {
+    // Under player payments the player's own wallet pays (services/payments.rs);
+    // the relay is only a fallback inside `take`, so this check doesn't apply there
+    // (matches duels.rs / debts.rs, which skip it the same way).
+    if !chain.payments_live() && !chain.relay_can_pay().await {
         return HttpResponse::ServiceUnavailable().json(json!({
-            "error": "Valor can't process purchases right now — our relay is out of gas. You have not been charged.",
+            "error": "Valor can't process purchases right now, our relay is out of gas. You have not been charged.",
             "code": crate::services::chain::RELAY_OUT_OF_GAS,
         }));
     }
@@ -179,9 +182,21 @@ pub async fn buy_pack(
         Ok(c) => c,
         Err(e) => {
             tracing::error!("supply purchase PAID but not credited: {} {} tx={} — {}", wallet, p.id, hash, e);
-            return HttpResponse::InternalServerError().json(json!({"error": "Paid, but crediting failed — contact support", "tx_hash": hash}));
+            return HttpResponse::InternalServerError().json(json!({"error": "Paid, but crediting failed; contact support", "tx_hash": hash}));
         }
     };
+    // The UPSERT clamps to MAX_STOCK, so a concurrent purchase (or a stale read in
+    // the pre-check above) can land here short of what was paid for. Payment
+    // already moved, so this can't be refused after the fact; log it the same way
+    // a failed credit is, so it gets the same manual follow-up.
+    let expected_plates = (have_plates + p.plates).min(MAX_STOCK);
+    let expected_grenades = (have_grenades + p.grenades).min(MAX_STOCK);
+    if plates < expected_plates || grenades < expected_grenades {
+        tracing::error!(
+            "supply purchase PAID but capped below expected: {} {} tx={} got=({},{}) expected=({},{})",
+            wallet, p.id, hash, plates, grenades, expected_plates, expected_grenades
+        );
+    }
     let amount = Decimal::from(p.price_g);
     let _ = sqlx::query(
         "INSERT INTO supply_purchases (wallet_address, pack, plates, grenades, amount_g, tx_hash)

@@ -9,7 +9,7 @@ const SESSION_KEY = 'valor-admin-session'
 
 interface AdminGroup { id: string; slug: string; name: string; active: boolean; members: number }
 interface BoardEntry { rank: number; wallet_address: string; username: string | null; waves: number; joined_at: string }
-interface AdminSeason { id: string; name: string; starts_at: string; ends_at: string | null; prize_pool_g: number; payout_status: string; payout_group: string | null }
+interface AdminSeason { id: string; name: string; starts_at: string; ends_at: string | null; prize_pool_g: number; payout_status: string; battle?: string | null; payout_group: string | null }
 interface Board { group: { slug: string; name: string }; season: { id: string; name: string } | null; entries: BoardEntry[] }
 
 function loadToken(): string | null {
@@ -39,6 +39,7 @@ export default function AdminGroupsPage() {
   const [seasons, setSeasons] = useState<AdminSeason[]>([])
   const [pickSeason, setPickSeason] = useState('')
   const [pickGroup, setPickGroup] = useState('')
+  const [pickRival, setPickRival] = useState('')
 
   useEffect(() => { setToken(loadToken()); setReady(true) }, [])
 
@@ -74,6 +75,17 @@ export default function AdminGroupsPage() {
     const res = await authed(`/admin/seasons/${pickSeason}/payout-group`, { method: 'POST', body: JSON.stringify({ slug: slugOrNull }) })
     const j = await res.json().catch(() => ({}))
     setMsg(res.ok ? 'Saved.' : (j as { error?: string }).error ?? 'Could not save')
+    if (res.ok) await loadSeasons()
+  }
+
+  async function setBattle() {
+    if (!pickSeason || !pickGroup || !pickRival) return
+    const s = seasons.find((x) => x.id === pickSeason)
+    if (!window.confirm(`Make "${s?.name}" a battle between ${pickGroup} and ${pickRival}? The school with the most total waves takes the ${s?.prize_pool_g.toLocaleString()} G$ pool, if at least 15 of its players play. Sign-ups open straight away.`)) return
+    setMsg(null)
+    const res = await authed(`/admin/seasons/${pickSeason}/battle`, { method: 'POST', body: JSON.stringify({ slugs: [pickGroup, pickRival] }) })
+    const j = await res.json().catch(() => ({}))
+    setMsg(res.ok ? 'Battle saved.' : (j as { error?: string }).error ?? 'Could not save')
     if (res.ok) await loadSeasons()
   }
 
@@ -199,14 +211,14 @@ export default function AdminGroupsPage() {
             <select value={pickSeason} onChange={(e) => setPickSeason(e.target.value)} className={INPUT}>
               {seasons.map((s) => (
                 <option key={s.id} value={s.id} className="bg-black">
-                  {s.name} · {s.prize_pool_g.toLocaleString()} G$ · {s.payout_group ? `${s.payout_group} only` : 'overall board'}
+                  {s.name} · {s.prize_pool_g.toLocaleString()} G$ · {s.battle ?? (s.payout_group ? `${s.payout_group} only` : 'overall board')}
                 </option>
               ))}
             </select>
           </label>
           {selectedSeason && (
             <div className="flex items-center gap-2 flex-wrap text-[11px] text-slate-500">
-              <Badge tone={selectedSeason.payout_group ? 'gold' : 'slate'}>{selectedSeason.payout_group ? `${selectedSeason.payout_group} only` : 'overall board'}</Badge>
+              <Badge tone={selectedSeason.battle || selectedSeason.payout_group ? 'gold' : 'slate'}>{selectedSeason.battle ?? (selectedSeason.payout_group ? `${selectedSeason.payout_group} only` : 'overall board')}</Badge>
               <Badge tone={selectedSeason.payout_status === 'paid' ? 'green' : 'slate'}>{selectedSeason.payout_status}</Badge>
               <span>{selectedSeason.prize_pool_g.toLocaleString()} G$ pool</span>
             </div>
@@ -225,6 +237,19 @@ export default function AdminGroupsPage() {
             <button onClick={() => void setPayoutGroup(null)} disabled={!pickSeason} className={`${BTN_GHOST} py-2.5`}>
               Clear
             </button>
+          </div>
+          <div className="mt-1 pt-3 border-t border-valor-border/70 flex flex-col gap-2">
+            <label className="flex flex-col gap-1.5">
+              <span className={LABEL}>School battle against</span>
+              <select value={pickRival} onChange={(e) => setPickRival(e.target.value)} className={INPUT}>
+                <option value="" className="bg-black">Choose the second group…</option>
+                {groups.filter((g) => g.slug !== pickGroup).map((g) => <option key={g.id} value={g.slug} className="bg-black">{g.name}</option>)}
+              </select>
+            </label>
+            <button onClick={() => void setBattle()} disabled={!pickSeason || !pickGroup || !pickRival || pickGroup === pickRival} className={`${BTN_GOLD} py-2.5`}>
+              Start a battle between these two
+            </button>
+            <p className="text-slate-600 text-[11px]">Set this before the season opens. Sign-ups open straight away (target 10 each). Only the two schools can play, and the one with the most total waves wins the pool, if at least 15 of its players play.</p>
           </div>
         </div>
       </section>
