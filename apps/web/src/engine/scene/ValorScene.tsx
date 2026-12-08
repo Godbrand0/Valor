@@ -25,8 +25,9 @@ import { GunIcon } from '@/components/marketplace/GunIcons';
 import type { AmmoId, AttachmentId, AttachmentSlot } from '../combat/Loadout';
 import { FpsAudio } from '../audio';
 import { computeEdgeArrow } from '../verb/threatArrow';
-import { useGunPrototypes, ALL_GUN_IDS, GUN_LENGTH } from './gunModels';
+import { useGunPrototypes, GUN_LENGTH } from './gunModels';
 import { OperatorRig, type OperatorApi } from './OperatorRig';
+import { useShaderWarmup } from './shaderWarmup';
 import { CAMPAIGN, CAMPAIGN_KEY, PROGRESS_KEY, ZONE_THEMES, themeForMission, SURVIVAL_MISSION, GAUNTLET_MISSION, ENDLESS_MISSION, SEASONAL_MISSION, survivalWaveCount, survivalWaveHp, gauntletWaveCount, gauntletWaveHp, type Mission } from '../fps/campaign';
 import {
   buildChain, generateRoom, entryCap, spawnPointFor, zForWaveStart, firstRoomOfWave, roomsForWave, ROOM_W,
@@ -872,6 +873,8 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
   onLoadout?: (ids: GunId[]) => void;
 }) {
   const { camera, gl, scene } = useThree();
+  // First, so its restore runs before the frame loop below (see shaderWarmup).
+  useShaderWarmup(`${minimal}-${lightFx}`);
   // Read at fight start only (a re-fetch mid-fight must not rebuild the sim).
   const suppliesAtStart = useRef(supplies);
   const onSupplyUsedRef = useRef(onSupplyUsed);
@@ -1472,14 +1475,27 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
   // only the active weapon is shown (see the transform block below), so buying a
   // better gun changes what you actually hold. Positioned to the camera each
   // frame so we don't depend on camera-child rendering.
-  const gunProtos = useGunPrototypes();
+  // Only the guns this fight CARRIES. The loadout is fixed for the mount (the
+  // scene remounts per op/run; `sim` above is a mount-once useMemo that never
+  // re-reads LOADOUT), so building all twelve meant fetching, decoding and
+  // keeping ~1 MB of texture per GLB in GPU memory for guns that can never be
+  // drawn. CARRIED covers every gun the sim can switch to.
+  //
+  // Captured ONCE via a lazy initializer, not a reactive useMemo on LOADOUT: an
+  // equip change elsewhere (the 30s player-sync poll, another tab) can swap
+  // equippedGun/equippedSidearm mid-run without remounting this component. If
+  // CARRIED tracked that live, useGunPrototypes would suspend on a GLB that was
+  // never preloaded for this session, and the Suspense around FpsWorld has
+  // fallback={null} — a blank canvas mid-fight. The sim's own loadout already
+  // ignores the change, so the meshes must too.
+  const [CARRIED] = useState(() => Array.from(new Set(LOADOUT)));
+  const gunProtos = useGunPrototypes(CARRIED);
   const gunMeshes = useMemo(() => {
-    const out = {} as Record<GunId, THREE.Group>;
-    // ALL guns, not just the GLB-backed ones. Iterating the loading list here
-    // left every seasonal weapon without a viewmodel, and the muzzle lookup
-    // below dereferences it immediately.
-    for (const id of ALL_GUN_IDS) {
-      const g = gunProtos[id].clone(true);
+    const out: Partial<Record<GunId, THREE.Group>> = {};
+    for (const id of CARRIED) {
+      const proto = gunProtos[id];
+      if (!proto) continue;
+      const g = proto.clone(true);
       // The viewmodel inherits the CAMERA's orientation, and a camera looks down
       // its own -Z. The barrel is +Z, so unturned it fires into your face.
       g.rotateY(Math.PI);
@@ -1498,7 +1514,7 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
       out[id] = g;
     }
     return out;
-  }, [gunProtos]);
+  }, [gunProtos, CARRIED]);
   /**
    * A second set of clones, in WORLD space: when you go down, the weapon leaves
    * your hands and hits the deck in front of you.
@@ -1514,9 +1530,11 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
    * camera.
    */
   const dropMeshes = useMemo(() => {
-    const out = {} as Record<GunId, THREE.Group>;
-    for (const id of ALL_GUN_IDS) {
-      const g = gunProtos[id].clone(true);
+    const out: Partial<Record<GunId, THREE.Group>> = {};
+    for (const id of CARRIED) {
+      const proto = gunProtos[id];
+      if (!proto) continue;
+      const g = proto.clone(true);
       g.scale.setScalar(WEAPON_VIEW[id].scale);
       g.visible = false;
       // castShadow is per-MESH, not per-group: setting it on the clone's root does
@@ -1525,7 +1543,7 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
       out[id] = g;
     }
     return out;
-  }, [gunProtos]);
+  }, [gunProtos, CARRIED]);
 
   // The falling weapon's physics (engine/vfx/DroppedWeapon). `active` also drives
   // whether the viewmodel is drawn, so the gun is never in two places at once.
@@ -1534,11 +1552,11 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
 
   // The active weapon's muzzle (tracers / flash / laser spawn here); repointed on
   // a weapon switch in the frame loop.
-  // Falls back to the rifle rather than dereferencing whatever the player has
-  // equipped. A weapon with no viewmodel is a content gap; taking the entire
+  // Falls back to the other carried gun rather than dereferencing whatever the
+  // player has equipped. A weapon with no viewmodel is a content gap; taking the entire
   // route down with "undefined is not an object" is a bug, and this line is the
   // one that did it for anyone holding a seasonal gun.
-  const startMesh = gunMeshes[LOADOUT[0]] ?? gunMeshes.assault_rifle;
+  const startMesh = (gunMeshes[LOADOUT[0]] ?? Object.values(gunMeshes)[0])!;
   const muzzleRef = useRef<THREE.Object3D>(
     startMesh.getObjectByName('muzzle') ?? startMesh,
   );
@@ -1752,6 +1770,9 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
     w.__valorToggle = (a: Attachment) => sim.toggleAttachment(a);
     // C3: WebGL resource + draw snapshot — the soak probe watches memory.geometries/
     // textures/programs for growth (a disposal leak) over a long run.
+    // Which shader programs exist (material type + a slice of the cache key) — to
+    // find what compiles mid-fight when the count climbs.
+    w.__valorPerfPrograms = () => (gl.info.programs ?? []).map((pr: { name: string; cacheKey: string }) => `${pr.name}#${pr.cacheKey.length}:${pr.cacheKey.slice(0, 60).replace(/\s+/g, ' ')}`);
     w.__valorPerf = () => ({
       geometries: gl.info.memory.geometries,
       textures: gl.info.memory.textures,
@@ -1759,6 +1780,27 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
       calls: gl.info.render.calls,
       triangles: gl.info.render.triangles,
       sceneChildren: scene.children.length,
+      // What the scene pass ACTUALLY draws. gl.info resets per render, and the last
+      // render is a post-processing pass (1 call, 1 triangle), so count it directly:
+      // every visible mesh (with all its ancestors visible), instanced counts folded in.
+      ...(() => {
+        let meshes = 0, tris = 0, skinned = 0, skinnedTris = 0, instanced = 0, lights = 0, shadowLights = 0;
+        const visible = (o: THREE.Object3D) => { for (let n: THREE.Object3D | null = o; n; n = n.parent) if (!n.visible) return false; return true; };
+        scene.traverse((o) => {
+          const l = o as THREE.Light;
+          if (l.isLight && visible(o)) { lights++; if (l.castShadow) shadowLights++; }
+          const m = o as THREE.Mesh;
+          if (!m.isMesh || !visible(o)) return;
+          const g = m.geometry as THREE.BufferGeometry;
+          const per = (g.index ? g.index.count : (g.attributes.position?.count ?? 0)) / 3;
+          const inst = (m as unknown as THREE.InstancedMesh).isInstancedMesh ? (m as unknown as THREE.InstancedMesh).count : 1;
+          const mats = Array.isArray(m.material) ? m.material.length : 1;
+          meshes += mats; tris += per * inst;
+          if ((m as THREE.SkinnedMesh).isSkinnedMesh) { skinned++; skinnedTris += per; }
+          if (inst > 1) instanced++;
+        });
+        return { visibleDrawCalls: meshes, visibleTris: Math.round(tris), skinnedMeshes: skinned, skinnedTris: Math.round(skinnedTris), instancedMeshes: instanced, lights, shadowLights };
+      })(),
     });
     // ── Survival re-arm bridge (B1): applies a PAID re-arm's effect to the sim.
     //    The outer component charges the G$ first, then calls these on success. ──
@@ -2161,10 +2203,10 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
     const activeId = sim.gun.id;
     const view = WEAPON_VIEW[activeId] ?? WEAPON_VIEW.assault_rifle;
     // Show only the weapon you're holding; repoint the muzzle to it.
-    for (const id of ALL_GUN_IDS) gunMeshes[id].visible = id === activeId;
+    for (const id of CARRIED) { const m = gunMeshes[id]; if (m) m.visible = id === activeId; }
     // Same fallback as the initial muzzle: this runs every frame, so an unmapped
     // weapon here would throw sixty times a second.
-    const activeMesh = gunMeshes[activeId] ?? gunMeshes.assault_rifle;
+    const activeMesh = gunMeshes[activeId] ?? startMesh;
     muzzleRef.current = activeMesh.getObjectByName('muzzle') ?? activeMesh;
     /**
      * Hands are for the HIP pose only.
@@ -3535,7 +3577,7 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
   function dropWeapon(cam: THREE.Camera) {
     const id = sim.gun.id;
     if (!dropMeshes[id]) return;
-    for (const gid of ALL_GUN_IDS) dropMeshes[gid].visible = gid === id;
+    for (const gid of CARRIED) { const m = dropMeshes[gid]; if (m) m.visible = gid === id; }
     dropId.current = id;
     // Own vector, not the frame loop's shared scratch: this runs from the event
     // drain, where `tmp`/`tmp2` are live with the muzzle position.
@@ -3548,7 +3590,7 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
   function holsterWeapon() {
     dropPhysics.current.clear();
     dropId.current = null;
-    for (const gid of ALL_GUN_IDS) dropMeshes[gid].visible = false;
+    for (const gid of CARRIED) { const m = dropMeshes[gid]; if (m) m.visible = false; }
   }
 
   /** Ballistic tumble → clatter → lie still, then copy onto the mesh. */
@@ -3564,6 +3606,7 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
       (x, y, z) => audio.impact('wall', [x, y, z]),
     );
     const mesh = dropMeshes[id];
+    if (!mesh) return;
     mesh.position.copy(d.position);
     mesh.quaternion.copy(d.quaternion);
   }
@@ -4216,9 +4259,9 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
         <OperatorRig ref={(a) => { selfRig.current = a; }} modelPath={OPERATOR_GLB} />
       </group>
 
-      {/* viewmodel — all five guns mounted; the frame loop shows only the active one */}
+      {/* viewmodel — the carried guns; the frame loop shows only the active one */}
       <group ref={vmRef}>
-        {ALL_GUN_IDS.map((id) => (
+        {CARRIED.map((id) => gunMeshes[id] && (
           <primitive key={id} object={gunMeshes[id]} />
         ))}
         {/* The hands are children of each GUN (see gunMeshes), not of this group,
@@ -4229,7 +4272,7 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
 
       {/* the weapon after you go down: in the world, not in your hands */}
       <group>
-        {ALL_GUN_IDS.map((id) => (
+        {CARRIED.map((id) => dropMeshes[id] && (
           <primitive key={id} object={dropMeshes[id]} />
         ))}
       </group>
