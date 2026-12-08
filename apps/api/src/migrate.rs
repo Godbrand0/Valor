@@ -124,6 +124,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ("add_player_payments.sql",   include_str!("../migrations/add_player_payments.sql")),
     // After collapse_to_single_chain.sql, which (re)creates the index this drops.
     ("add_duel_resume_multi.sql", include_str!("../migrations/add_duel_resume_multi.sql")),
+    ("add_weapon_drops.sql",      include_str!("../migrations/add_weapon_drops.sql")),
 ];
 
 /// Apply every migration not yet recorded, in order, each in its own transaction. Called

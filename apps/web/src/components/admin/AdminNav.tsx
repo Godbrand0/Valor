@@ -12,6 +12,7 @@ const TABS = [
   { href: '/admin/analytics', label: 'Analytics', match: (p: string) => p.startsWith('/admin/analytics') },
   { href: '/admin/groups', label: 'Groups', match: (p: string) => p.startsWith('/admin/groups') },
   { href: '/admin/ambassadors', label: 'Ambassadors', match: (p: string) => p.startsWith('/admin/ambassadors') },
+  { href: '/admin/weapon-drops', label: 'Weapon Drops', match: (p: string) => p.startsWith('/admin/weapon-drops') },
 ]
 
 export default function AdminNav() {
