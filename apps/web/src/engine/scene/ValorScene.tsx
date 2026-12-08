@@ -1476,10 +1476,19 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
   // better gun changes what you actually hold. Positioned to the camera each
   // frame so we don't depend on camera-child rendering.
   // Only the guns this fight CARRIES. The loadout is fixed for the mount (the
-  // scene remounts per op/run), so building all twelve meant fetching, decoding
-  // and keeping ~1 MB of texture per GLB in GPU memory for guns that can never
-  // be drawn. CARRIED covers every gun the sim can switch to.
-  const CARRIED = useMemo(() => Array.from(new Set(LOADOUT)), [LOADOUT]);
+  // scene remounts per op/run; `sim` above is a mount-once useMemo that never
+  // re-reads LOADOUT), so building all twelve meant fetching, decoding and
+  // keeping ~1 MB of texture per GLB in GPU memory for guns that can never be
+  // drawn. CARRIED covers every gun the sim can switch to.
+  //
+  // Captured ONCE via a lazy initializer, not a reactive useMemo on LOADOUT: an
+  // equip change elsewhere (the 30s player-sync poll, another tab) can swap
+  // equippedGun/equippedSidearm mid-run without remounting this component. If
+  // CARRIED tracked that live, useGunPrototypes would suspend on a GLB that was
+  // never preloaded for this session, and the Suspense around FpsWorld has
+  // fallback={null} — a blank canvas mid-fight. The sim's own loadout already
+  // ignores the change, so the meshes must too.
+  const [CARRIED] = useState(() => Array.from(new Set(LOADOUT)));
   const gunProtos = useGunPrototypes(CARRIED);
   const gunMeshes = useMemo(() => {
     const out: Partial<Record<GunId, THREE.Group>> = {};
