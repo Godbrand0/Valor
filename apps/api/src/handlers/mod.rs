@@ -6,6 +6,7 @@ pub mod battles;
 pub mod missions;
 pub mod items;
 pub mod gifts;
+pub mod supplies;
 pub mod notifications;
 pub mod decay;
 pub mod duels;
@@ -142,6 +143,9 @@ pub fn configure_routes(cfg: &mut web::ServiceConfig) {
                 .route("/{wallet}/notifications", web::get().to(notifications::list))
                 .route("/{wallet}/gifts", web::get().to(gifts::list_received))
                 .route("/{wallet}/gifts/seen", web::post().to(gifts::mark_seen))
+                .route("/{wallet}/supplies", web::get().to(supplies::get_supplies))
+                .route("/{wallet}/supplies/buy", web::post().to(supplies::buy_pack))
+                .route("/{wallet}/supplies/use", web::post().to(supplies::use_supply))
                 .route("/{wallet}/notifications/seen", web::post().to(notifications::mark_seen))
                 .route("/{wallet}/friends/{other}/messages", web::get().to(chat::list_messages))
                 .route("/{wallet}/friends/{other}/messages", web::post().to(chat::send_message))

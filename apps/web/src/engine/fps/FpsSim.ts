@@ -17,6 +17,7 @@
  * that ray. So a shot goes exactly where the muzzle points, plus a little cone.
  */
 
+import { GRENADE, throwVelocity, stepGrenade, blastDamage, type LiveGrenade } from './grenade';
 import { getGun, type GunId, type GunStats } from '../combat/GunStats';
 import {
   AMMO_CATALOG,
@@ -122,7 +123,14 @@ export interface FpsInput {
   /** Mid-jump (or falling off a ledge). A body in the air is a hard target: enemy
    *  rounds aimed at the LOCAL player open their cone by ENEMY.AIRBORNE_SPREAD. */
   airborne?: boolean;
+  /** This frame's press of "put on an armor plate" (edge). */
+  wantPlate?: boolean;
+  /** This frame's press of "throw a grenade" (edge). Thrown from `origin` along `dir`. */
+  wantGrenade?: boolean;
 }
+
+/** Something a killed enemy dropped, lying on the floor until you walk over it. */
+export interface Drop { id: number; kind: 'plate' | 'grenade'; x: number; z: number; until: number }
 
 export type FpsEvent =
   | { kind: 'fire'; ammo: number; spread: number }
@@ -132,6 +140,17 @@ export type FpsEvent =
   // `resolveRemoteShot` (co-op only) is what landed the hit.
   | { kind: 'hit'; enemyId: number; part: HitPart; damage: number; point: Vec3; killed: boolean; crit: boolean; shooterId?: string }
   | { kind: 'kill'; enemyId: number; shooterId?: string }
+  // ── Armor & grenades ──
+  /** A hit the armor soaked up (some or all of it). `broke` = the armor is now gone. */
+  | { kind: 'armorHit'; absorbed: number; armor: number; broke: boolean }
+  /** Started fitting a plate (it goes on after ARMOR.APPLY_S). */
+  | { kind: 'plateStart'; duration: number }
+  /** A plate went on. `fromStock` = it came out of the player's paid supplies. */
+  | { kind: 'plateOn'; armor: number; fromStock: boolean }
+  | { kind: 'dropSpawn'; drop: Drop }
+  | { kind: 'pickup'; item: 'plate' | 'grenade'; applied: boolean }
+  | { kind: 'grenadeThrow'; fromStock: boolean }
+  | { kind: 'grenadeExplode'; pos: Vec3; kills: number }
   // The round struck a surface. `normal` points OUT of whatever it hit (the face of
   // a wall or crate, or straight up off the ground) — impact VFX needs it to throw
   // sparks back the right way and to lay a bullet hole flat against the surface.
@@ -216,6 +235,12 @@ export interface FpsSimOptions {
   rng?: () => number;
   /** Sandbox respawns cleared enemies; a mission does not (default true). */
   respawnEnabled?: boolean;
+  /** Bought supplies the player brings into this fight (capped to what they can
+   *  carry). Using one of these — not a free pickup — emits `fromStock: true` so
+   *  the scene can deduct it from their account. */
+  supplies?: { plates: number; grenades: number };
+  /** Killed enemies drop plates/grenades (default true). */
+  drops?: boolean;
 }
 
 /** A rescue op's hostage: a non-combatant who waits, then trails the player out. */
@@ -257,6 +282,26 @@ export const FPS_TUNING = {
   MAX_RAY: 120, // metres a bullet travels before it's a clean miss
 
   PLAYER_HP: 100,
+
+  /** Armor plates: a second bar on top of health that takes damage first. One plate
+   *  is HALF of it; two fill it. Spare plates are carried and fitted on demand. */
+  ARMOR: {
+    PLATE: 50,
+    MAX: 100,
+    /** Spare plates you can carry. */
+    CARRY: 3,
+    /** Seconds to fit a plate. */
+    APPLY_S: 1.0,
+    /** Chance a killed enemy drops a plate / a grenade (rolled separately). */
+    DROP_PLATE: 0.22,
+    DROP_GRENADE: 0.08,
+    /** How long a drop lies there before it's gone (s). */
+    DROP_LIFE: 40,
+    /** Walk within this of a drop to pick it up. */
+    PICKUP_R: 1.2,
+  },
+  /** Grenades you can carry. */
+  GRENADE_CARRY: 3,
 
   // Enemies (slice 3). Deliberately FAIR: only MAX_ATTACKERS shoot at once, every
   // shot is telegraphed for AIM_MS first (your reaction window), and a hit grants
@@ -434,6 +479,22 @@ export class FpsSim {
   /** Per-combatant mercy window, mirroring `mercyUntil` but keyed — a burst
    *  landing on one teammate must not grant another a free window. */
   private combatantMercyUntil: Map<string, number> = new Map();
+  // ── Armor & grenades ──
+  /** Armor points, 0..ARMOR.MAX, soaked up before health. */
+  armor = 0;
+  /** Spare plates carried, and how many of those came from paid stock. */
+  platesSpare = 0;
+  private platesStock = 0;
+  /** Grenades carried, and how many of those came from paid stock. */
+  grenades = 0;
+  private grenadesStock = 0;
+  /** A plate being fitted finishes at this sim time (0 = not fitting). */
+  plateDoneAt = 0;
+  private nextThrowAt = 0;
+  private dropsEnabled = true;
+  drops: Drop[] = [];
+  liveGrenades: LiveGrenade[] = [];
+  private nextItemId = 1;
   /** Where the player actually is, refreshed every step. Only the sim's own
    *  bookkeeping may read this — an ENEMY must go through its own `seen` position,
    *  or it is omniscient again. */
@@ -460,6 +521,163 @@ export class FpsSim {
     this.respawnEnabled = opts.respawnEnabled ?? true;
     if (opts.hostage) this.hostage = { x: opts.hostage[0], z: opts.hostage[1], spawn: [opts.hostage[0], opts.hostage[1]], rescued: false };
     for (const e of opts.enemies) this.addEnemy(e);
+    this.dropsEnabled = opts.drops ?? true;
+    if (opts.supplies) this.setSupplies(opts.supplies.plates, opts.supplies.grenades);
+  }
+
+  /** Load bought supplies (capped to what can be carried); all count as paid stock. */
+  setSupplies(plates: number, grenades: number): void {
+    this.platesSpare = this.platesStock = Math.max(0, Math.min(FPS_TUNING.ARMOR.CARRY, Math.floor(plates)));
+    this.grenades = this.grenadesStock = Math.max(0, Math.min(FPS_TUNING.GRENADE_CARRY, Math.floor(grenades)));
+  }
+
+  /**
+   * Damage to the local player, through the armor first. Returns what reached
+   * health. The single place a hit on you is paid for — enemy rounds and your
+   * own grenade both come through here.
+   */
+  private damagePlayer(dmg: number, out: FpsEvent[]): number {
+    const absorbed = Math.min(this.armor, dmg);
+    if (absorbed > 0) {
+      this.armor -= absorbed;
+      this.push(out, { kind: 'armorHit', absorbed, armor: this.armor, broke: this.armor <= 0 });
+    }
+    const rest = dmg - absorbed;
+    if (rest > 0) this.playerHp = Math.max(0, this.playerHp - rest);
+    return rest;
+  }
+
+  /** Pickups, fitting plates, throwing and flying grenades — one step's worth. */
+  private updateArmorAndGrenades(dt: number, input: FpsInput, out: FpsEvent[]): void {
+    const A = FPS_TUNING.ARMOR;
+    const px = input.origin[0], pz = input.origin[2];
+
+    // Drops: expire, or get picked up by walking over them.
+    if (this.drops.length) {
+      this.drops = this.drops.filter((d) => {
+        if (this.time >= d.until) return false;
+        if (!this.playerAlive || Math.hypot(d.x - px, d.z - pz) > A.PICKUP_R) return true;
+        if (d.kind === 'plate') {
+          // Straight on if there's room for it, else into the pouch if there's room.
+          if (this.armor < A.MAX) {
+            this.armor = Math.min(A.MAX, this.armor + A.PLATE);
+            this.push(out, { kind: 'pickup', item: 'plate', applied: true });
+            return false;
+          }
+          if (this.platesSpare < A.CARRY) {
+            this.platesSpare++;
+            this.push(out, { kind: 'pickup', item: 'plate', applied: false });
+            return false;
+          }
+          return true; // full up: leave it for later
+        }
+        if (this.grenades < FPS_TUNING.GRENADE_CARRY) {
+          this.grenades++;
+          this.push(out, { kind: 'pickup', item: 'grenade', applied: false });
+          return false;
+        }
+        return true;
+      });
+    }
+
+    // Fitting a plate.
+    if (this.plateDoneAt > 0 && this.time >= this.plateDoneAt) {
+      this.plateDoneAt = 0;
+      if (this.playerAlive && this.platesSpare > 0) {
+        // Spend free pickups before paid stock.
+        const free = this.platesSpare - this.platesStock;
+        const fromStock = free <= 0;
+        this.platesSpare--;
+        if (fromStock) this.platesStock--;
+        this.armor = Math.min(A.MAX, this.armor + A.PLATE);
+        this.push(out, { kind: 'plateOn', armor: this.armor, fromStock });
+      }
+    }
+    if (input.wantPlate && this.playerAlive && this.plateDoneAt === 0 && this.platesSpare > 0 && this.armor < A.MAX) {
+      this.plateDoneAt = this.time + A.APPLY_S;
+      this.push(out, { kind: 'plateStart', duration: A.APPLY_S });
+    }
+
+    // Throwing.
+    if (input.wantGrenade && this.playerAlive && this.grenades > 0 && this.time >= this.nextThrowAt) {
+      const free = this.grenades - this.grenadesStock;
+      const fromStock = free <= 0;
+      this.grenades--;
+      if (fromStock) this.grenadesStock--;
+      this.nextThrowAt = this.time + GRENADE.COOLDOWN;
+      const d = normalize(input.dir);
+      // Leave the hand a little ahead of the eye so it doesn't start inside you.
+      const pos: Vec3 = [input.origin[0] + d[0] * 0.4, input.origin[1] - 0.15 + d[1] * 0.4, input.origin[2] + d[2] * 0.4];
+      this.liveGrenades.push({ id: this.nextItemId++, pos, vel: throwVelocity(d), explodeAt: this.time + GRENADE.FUSE, fromStock });
+      this.push(out, { kind: 'grenadeThrow', fromStock });
+    }
+
+    // Flight and the bang.
+    if (this.liveGrenades.length) {
+      const still: LiveGrenade[] = [];
+      for (const g of this.liveGrenades) {
+        stepGrenade(g, dt, this.cover);
+        if (this.time >= g.explodeAt) this.explode(g.pos, input, out);
+        else still.push(g);
+      }
+      this.liveGrenades = still;
+    }
+  }
+
+  /** A grenade going off at `pos`: everyone in range with nothing solid in between. */
+  private explode(pos: Vec3, input: FpsInput, out: FpsEvent[]): void {
+    const from: Vec3 = [pos[0], Math.max(pos[1], 0.3), pos[2]];
+    const shielded = (to: Vec3) => {
+      const d: Vec3 = [to[0] - from[0], to[1] - from[1], to[2] - from[2]];
+      const len = Math.hypot(d[0], d[1], d[2]) || 1;
+      const nd: Vec3 = [d[0] / len, d[1] / len, d[2] / len];
+      for (const c of this.cover) {
+        const t = rayAABB(from, nd, aabbOfCover(c));
+        if (t !== null && t < len - 0.1) return true;
+      }
+      return false;
+    };
+    let kills = 0;
+    for (const e of this.enemies) {
+      if (!e.alive) continue;
+      const chest: Vec3 = [e.x, 1.0, e.z];
+      const dist = Math.hypot(chest[0] - from[0], chest[1] - from[1], chest[2] - from[2]);
+      const dmg = blastDamage(dist);
+      if (dmg <= 0 || shielded(chest)) continue;
+      e.hp -= dmg;
+      // A blast is impossible to ignore: whoever survives it knows where you are.
+      if (e.active) this.markContact(e);
+      const killed = e.hp <= 0;
+      if (killed) { e.hp = 0; e.alive = false; e.deadAt = this.time; kills++; this.kills++; }
+      this.push(out, { kind: 'hit', enemyId: e.id, part: 'torso', damage: dmg, point: chest, killed, crit: false });
+      if (killed) this.push(out, { kind: 'kill', enemyId: e.id });
+    }
+    // You, if you're standing in it.
+    if (this.playerAlive) {
+      const me: Vec3 = [input.origin[0], input.origin[1] - 0.6, input.origin[2]];
+      const dist = Math.hypot(me[0] - from[0], me[1] - from[1], me[2] - from[2]);
+      const dmg = Math.round(blastDamage(dist) * GRENADE.SELF_MULT);
+      if (dmg > 0 && !shielded(me)) {
+        const wound = this.damagePlayer(dmg, out);
+        const fromDir = normalize([from[0] - me[0], 0, from[2] - me[2]]);
+        if (wound > 0) this.push(out, { kind: 'playerHit', damage: wound, part: 'torso', from, fromDir, hp: this.playerHp });
+        if (this.playerHp <= 0) { this.playerAlive = false; this.push(out, { kind: 'playerDown' }); }
+      }
+    }
+    this.push(out, { kind: 'grenadeExplode', pos: from, kills });
+  }
+
+  /** Roll a killed enemy's drop(s) where it fell. */
+  private rollDrops(e: FpsEnemy, out: FpsEvent[]): void {
+    if (!this.dropsEnabled) return;
+    const A = FPS_TUNING.ARMOR;
+    const spawn = (kind: Drop['kind'], ox: number) => {
+      const d: Drop = { id: this.nextItemId++, kind, x: e.x + ox, z: e.z, until: this.time + A.DROP_LIFE };
+      this.drops.push(d);
+      this.push(out, { kind: 'dropSpawn', drop: d });
+    };
+    if (this.rng() < A.DROP_PLATE) spawn('plate', 0);
+    if (this.rng() < A.DROP_GRENADE) spawn('grenade', 0.45);
   }
 
   /** Mark the hostage reached — from now on they trail the player to extract. */
@@ -766,6 +984,8 @@ export class FpsSim {
     // Enemies think, take cover, telegraph and shoot back (slice 3).
     this.updateEnemies(dt, input, produced);
 
+    this.updateArmorAndGrenades(dt, input, produced);
+
     // A rescued hostage trails a step behind the player toward extract.
     if (this.hostage && this.hostage.rescued) {
       const h = this.hostage;
@@ -823,6 +1043,11 @@ export class FpsSim {
   private push(local: FpsEvent[], ev: FpsEvent): void {
     local.push(ev);
     this.events.push(ev);
+    // Every real kill (shot, burn, grenade, a teammate's round) can leave a drop.
+    if (ev.kind === 'kill') {
+      const e = this.enemies.find((x) => x.id === ev.enemyId);
+      if (e) this.rollDrops(e, local);
+    }
   }
 
   /** Local player's own shot — the only caller in every mode but co-op.
@@ -1373,8 +1598,9 @@ export class FpsSim {
     if (e.targetId === LOCAL_TARGET) {
       this.lastHitPart = part;
       this.hitParts[part]++;
-      this.playerHp = Math.max(0, this.playerHp - dmg);
-      this.push(out, { kind: 'playerHit', damage: dmg, part, from, fromDir, hp: this.playerHp });
+      // Armor takes it first; only what gets past it is a real wound.
+      const wound = this.damagePlayer(dmg, out);
+      if (wound > 0) this.push(out, { kind: 'playerHit', damage: wound, part, from, fromDir, hp: this.playerHp });
       if (this.playerHp <= 0) {
         this.playerAlive = false;
         this.push(out, { kind: 'playerDown' });
@@ -1502,6 +1728,10 @@ export class FpsSim {
     this.playerHp = FPS_TUNING.PLAYER_HP;
     this.playerAlive = true;
     this.mercyUntil = 0;
+    // A fresh attempt: armor off, the floor swept. Spares and grenades you hadn't
+    // used are still in your pouch.
+    this.armor = 0; this.plateDoneAt = 0;
+    this.drops = []; this.liveGrenades = [];
     // Back to the primary, both weapons topped up.
     this.activeSlot = 0;
     this.ammoBySlot = this.loadout.map((id) => this.resolveGun(id).magazine);
@@ -1743,6 +1973,14 @@ export class FpsSim {
       attachments: [...this.attachments],
       playerHp: this.playerHp,
       maxPlayerHp: FPS_TUNING.PLAYER_HP,
+      armor: this.armor,
+      maxArmor: FPS_TUNING.ARMOR.MAX,
+      platesSpare: this.platesSpare,
+      grenades: this.grenades,
+      /** 0..1 progress fitting a plate, or -1 when not fitting one. */
+      plateProgress: this.plateDoneAt > 0 ? 1 - (this.plateDoneAt - this.time) / FPS_TUNING.ARMOR.APPLY_S : -1,
+      drops: this.drops.map((d) => ({ id: d.id, kind: d.kind, x: d.x, z: d.z })),
+      liveGrenades: this.liveGrenades.map((g) => ({ id: g.id, x: g.pos[0], y: g.pos[1], z: g.pos[2] })),
       playerAlive: this.playerAlive,
       enemies: this.enemies.map((e) => ({
         id: e.id, x: e.x, z: e.z, alive: e.alive, hp: e.hp, maxHp: e.maxHp, deadAt: e.deadAt,
