@@ -126,12 +126,16 @@ export function useFightSupplies(walletAddress: string | undefined) {
   const queryClient = useQueryClient()
   const onSupplyUsed = useCallback((kind: 'plate' | 'grenade') => {
     if (!walletAddress) return
-    // Background: never sign (needsTapToSign) in the middle of a fight.
-    void authedFetch(`/players/${walletAddress}/supplies/use`, {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ kind }),
-    }, walletAddress, walletClient, { background: true })
-      .then(() => queryClient.invalidateQueries({ queryKey: ['supplies', walletAddress.toLowerCase()] }))
-      .catch(() => {})
+    // Background: never sign (needsTapToSign) in the middle of a fight. A dropped
+    // request would otherwise hand the already-used item back for free next load,
+    // so retry a couple of times before giving up.
+    const report = (attemptsLeft: number): Promise<void> =>
+      authedFetch(`/players/${walletAddress}/supplies/use`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ kind }),
+      }, walletAddress, walletClient, { background: true })
+        .then(() => { queryClient.invalidateQueries({ queryKey: ['supplies', walletAddress.toLowerCase()] }) })
+        .catch(() => (attemptsLeft > 0 ? report(attemptsLeft - 1) : undefined))
+    void report(2)
   }, [walletAddress, walletClient, queryClient])
   const supplies = data ? { plates: data.plates, grenades: data.grenades } : undefined
   return { supplies, onSupplyUsed }
