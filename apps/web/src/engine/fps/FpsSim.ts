@@ -186,11 +186,6 @@ export type Attachment = 'laser' | 'optic' | 'nvg' | 'light';
 
 export type FireMode = 'semi' | 'burst' | 'auto';
 const BURST_COUNT = 3;
-/** Raise time when swapping weapons — you can't fire for this long after a swap.
- *  Was 0.35s, which play-testers found sluggish going rifle ⇄ sidearm mid-fight:
- *  a quick-draw should feel like one motion. Long enough that swapping can't be
- *  used to skip a reload's worth of downtime, short enough to read as snappy. */
-export const SWAP_TIME = 0.18;
 /** Which fire modes each weapon offers, first = default. A marksman is not full-auto. */
 export const GUN_FIRE_MODES: Record<GunId, FireMode[]> = {
   sidearm: ['semi'],

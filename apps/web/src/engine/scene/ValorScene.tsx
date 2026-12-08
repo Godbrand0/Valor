@@ -1767,6 +1767,7 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
 
   const tmp = useMemo(() => new THREE.Vector3(), []);
   const tmp2 = useMemo(() => new THREE.Vector3(), []);
+  const tmp3 = useMemo(() => new THREE.Vector3(), []);
   const fwd = useMemo(() => new THREE.Vector3(), []);
   const arrowWp = useMemo(() => new THREE.Vector3(), []);
   const arrowCs = useMemo(() => new THREE.Vector3(), []);
@@ -3619,7 +3620,7 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
     const cam = camera as THREE.PerspectiveCamera;
     const right = tmp.set(1, 0, 0).applyQuaternion(cam.quaternion);
     const up = tmp2.set(0, 1, 0).applyQuaternion(cam.quaternion);
-    const fw = new THREE.Vector3(0, 0, -1).applyQuaternion(cam.quaternion);
+    const fw = tmp3.set(0, 0, -1).applyQuaternion(cam.quaternion);
     // The port sits just right of and behind the muzzle line, near the hands.
     muzzleRef.current.getWorldPosition(c.p);
     const gunLen = kind === 'pistol' ? 0.12 : 0.34;

@@ -1,7 +1,6 @@
 export {
   FpsSim,
   FPS_TUNING,
-  SWAP_TIME,
   raySphere,
   rayAABB,
   jitter,
