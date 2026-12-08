@@ -12,7 +12,7 @@ import { authedFetch } from '@/lib/playerAuth'
 import { gunIdFromItemId } from '@/components/marketplace/GunIcons'
 import {
   GUN_ITEM_ID, AMMO_ITEM_ID, ATTACHMENT_ITEM_ID,
-  equippedGunId, equippedAmmoId, equippedAttachments, ownedFieldKit,
+  equippedGunId, equippedSidearmId, gunSlot, equippedAmmoId, equippedAttachments, ownedFieldKit,
 } from '@/lib/guns'
 import { GUN_CATALOG, gunDps, type GunId } from '@/engine/combat/GunStats'
 import {
@@ -102,13 +102,17 @@ export default function LoadoutModal({ opIndex, opName, label, cta, walletAddres
 
   const ownedIds = new Set(inventory.map((i) => i.item_id))
   const owned = items.filter((i) => ownedIds.has(i.id))
-  const ownedGuns = owned.map((i) => gunIdFromItemId(i.id)).filter((g): g is GunId => !!g)
+  const ownedAll = owned.map((i) => gunIdFromItemId(i.id)).filter((g): g is GunId => !!g)
+  // Two slots: a primary, and the pistol you swap to.
+  const ownedGuns = ownedAll.filter((g) => gunSlot(g) === 'primary')
+  const ownedPistols = ownedAll.filter((g) => gunSlot(g) === 'pistol')
   const ownedAmmo = owned.filter((i) => i.category === 'ammo')
   const ownedAttach = owned.filter((i) => i.category === 'attachment')
   const ownedKit = ownedFieldKit(inventory) // field-kit gear you've bought
 
   // Selection starts from what's currently equipped (engine ids).
   const [gun, setGun] = useState<GunId>(() => equippedGunId(inventory))
+  const [pistol, setPistol] = useState<GunId>(() => equippedSidearmId(inventory))
   const [ammo, setAmmo] = useState<AmmoId>(() => equippedAmmoId(inventory))
   const [attach, setAttach] = useState<Partial<Record<AttachmentSlot, AttachmentId>>>(() => equippedAttachments(inventory))
   const [kit, setKit] = useState<Set<KitId>>(new Set())
@@ -145,6 +149,10 @@ export default function LoadoutModal({ opIndex, opName, label, cta, walletAddres
       Object.values(attach).filter(Boolean).map((a) => ATTACHMENT_ITEM_ID[a as AttachmentId]),
     )
     await reconcile(gunItemIds, wantGun)
+    // Pistol slot: the chosen one (the service sidearm = no bought pistol equipped).
+    const pistolItemIds = ownedPistols.map((g) => GUN_ITEM_ID[g as Exclude<GunId, 'sidearm'>]).filter(Boolean)
+    const wantPistol = new Set(pistol !== 'sidearm' ? [GUN_ITEM_ID[pistol as Exclude<GunId, 'sidearm'>]] : [])
+    await reconcile(pistolItemIds, wantPistol)
     await reconcile(ammoItemIds, wantAmmo)
     await reconcile(attachItemIds, wantAttach)
     onDeploy([...kit])
@@ -204,6 +212,19 @@ export default function LoadoutModal({ opIndex, opName, label, cta, walletAddres
                 </p>
               </div>
             )}
+          </section>
+
+          {/* Pistol — what you swap to (X / SWAP) */}
+          <section>
+            <p className="text-[11px] uppercase tracking-[0.2em] font-bold text-slate-500 mb-2">Pistol · your swap</p>
+            <div className="flex flex-col gap-2">
+              <Row accent="#a78bfa" selected={pistol === 'sidearm'} onClick={() => setPistol('sidearm')}
+                title="Standard Sidearm" sub="Service pistol · Tier 1" />
+              {ownedPistols.map((g) => (
+                <Row key={g} accent="#a78bfa" selected={pistol === g} onClick={() => setPistol(g)}
+                  title={GUN_CATALOG[g].name} sub={`Tier ${GUN_CATALOG[g].tier} · ${Math.round(gunDps(GUN_CATALOG[g]))} DPS`} />
+              ))}
+            </div>
           </section>
 
           {weaponOnly && (

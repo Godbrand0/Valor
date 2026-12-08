@@ -18,7 +18,7 @@
  */
 
 import { GRENADE, throwVelocity, stepGrenade, blastDamage, type LiveGrenade } from './grenade';
-import { getGun, type GunId, type GunStats } from '../combat/GunStats';
+import { getGun, type GunId, type GunStats , gunHandling } from '../combat/GunStats';
 import {
   AMMO_CATALOG,
   resolveGunStats,
@@ -186,11 +186,6 @@ export type Attachment = 'laser' | 'optic' | 'nvg' | 'light';
 
 export type FireMode = 'semi' | 'burst' | 'auto';
 const BURST_COUNT = 3;
-/** Raise time when swapping weapons — you can't fire for this long after a swap.
- *  Was 0.35s, which play-testers found sluggish going rifle ⇄ sidearm mid-fight:
- *  a quick-draw should feel like one motion. Long enough that swapping can't be
- *  used to skip a reload's worth of downtime, short enough to read as snappy. */
-export const SWAP_TIME = 0.18;
 /** Which fire modes each weapon offers, first = default. A marksman is not full-auto. */
 export const GUN_FIRE_MODES: Record<GunId, FireMode[]> = {
   sidearm: ['semi'],
@@ -205,6 +200,8 @@ export const GUN_FIRE_MODES: Record<GunId, FireMode[]> = {
   seraph_lmg:      ['auto'],
   ember_halo:      ['auto', 'burst', 'semi'],
   vanguard_rifle:  ['auto', 'burst', 'semi'],
+  breacher:        ['semi'],   // one pump, one shot
+  longhorn:        ['semi'],
 };
 
 export interface EnemySpec {
@@ -917,7 +914,8 @@ export class FpsSim {
     this.fireMode = (GUN_FIRE_MODES[this.gun.id] ?? ['auto'])[0];
     this.reloading = false;
     this.burstLeft = 0;
-    this.nextShotAt = this.time + SWAP_TIME; // raise time: no firing mid-swap
+    // Raise time: no firing mid-swap. A pistol snaps up; an LMG doesn't.
+    this.nextShotAt = this.time + gunHandling(this.gun).swapTime;
     this.events.push({ kind: 'weaponSwitch', gunId: this.gun.id, slot: n, name: this.gun.name });
     return true;
   }
@@ -1055,12 +1053,19 @@ export class FpsSim {
    *  teammate's shot in co-op goes through `resolveRemoteShot` instead,
    *  which shares this same raycast/damage core but never touches these. */
   private resolveShot(origin: Vec3, dir: Vec3, spread: number, out: FpsEvent[]): void {
-    const r = this.traceAndApply(origin, dir, spread, out);
-    if (r.hit) {
-      this.hits++;
-      if (r.headshot) this.headshots++;
+    // A shotgun fires its pellets as one shot: each pellet is its own round through
+    // a wider cone, but the shot counts once in your accuracy (a hit if any landed).
+    const pellets = this.gun.pellets ?? 1;
+    const cone = pellets > 1 ? spread + (this.gun.pelletSpread ?? 0) : spread;
+    let hit = false, headshot = false;
+    for (let i = 0; i < pellets; i++) {
+      const r = this.traceAndApply(origin, dir, cone, out);
+      if (r.hit) hit = true;
+      if (r.headshot) headshot = true;
       if (r.killed) this.kills++;
     }
+    if (hit) this.hits++;
+    if (headshot) this.headshots++;
   }
 
   /** A teammate's shot, co-op Endless only (see `ValorScene`'s `coop`
@@ -1185,7 +1190,9 @@ export class FpsSim {
     const far = this.gun.range * FPS_TUNING.FALLOFF_END_MULT;
     if (dist > near) {
       const t = clamp01((dist - near) / Math.max(0.001, far - near));
-      dmg *= lerp(1, FPS_TUNING.FALLOFF_FLOOR, t);
+      // Buckshot loses its punch fast: a shotgun owns the room, not the yard.
+      const floor = (this.gun.pellets ?? 1) > 1 ? 0.15 : FPS_TUNING.FALLOFF_FLOOR;
+      dmg *= lerp(1, floor, t);
     }
     return dmg;
   }

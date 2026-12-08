@@ -6,7 +6,7 @@ import { useSearchParams, useRouter } from 'next/navigation';
 import { Rajdhani } from 'next/font/google';
 import { useFightRewards } from '@/hooks/useFightRewards';
 import { usePlayerStore } from '@/stores/usePlayerStore';
-import { equippedGunId, equippedAmmoId, equippedAttachments } from '@/lib/guns';
+import { equippedGunId, equippedSidearmId, equippedAmmoId, equippedAttachments } from '@/lib/guns';
 import { retryImport } from '@/lib/retryImport';
 import { useFightSupplies } from '@/hooks/useSupplies';
 
@@ -52,6 +52,7 @@ function FightInner() {
   // better gun actually shows up in the fight.
   const inventory = usePlayerStore((s) => s.inventory);
   const equippedGun = useMemo(() => equippedGunId(inventory), [inventory]);
+  const equippedSidearm = useMemo(() => equippedSidearmId(inventory), [inventory]);
   // B: equipped ammo + attachments modify the carried gun's stats (and drive the
   // incendiary burn) inside the sim.
   const equippedAmmo = useMemo(() => equippedAmmoId(inventory), [inventory]);
@@ -114,6 +115,7 @@ function FightInner() {
         accountRank={accountRank}
         accountXp={accountXp}
         equippedGun={equippedGun}
+        equippedSidearm={equippedSidearm}
         equippedAmmo={equippedAmmo}
         equippedMods={equippedMods}
         fieldKit={fieldKit}

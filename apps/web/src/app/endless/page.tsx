@@ -8,7 +8,7 @@ import { Rajdhani } from 'next/font/google';
 import { usePlayerStore } from '@/stores/usePlayerStore';
 import { useResolvedAuth } from '@/hooks/useResolvedAuth';
 import { useEndlessProgress } from '@/hooks/useEndlessProgress';
-import { equippedGunId, equippedAmmoId, equippedAttachments } from '@/lib/guns';
+import { equippedGunId, equippedSidearmId, equippedAmmoId, equippedAttachments } from '@/lib/guns';
 import { retryImport } from '@/lib/retryImport';
 import { AnimatePresence } from 'framer-motion';
 import LoadoutModal from '@/components/battle/LoadoutModal';
@@ -67,6 +67,7 @@ export default function EndlessPage() {
   const [fieldKit, setFieldKit] = useState<('light' | 'laser' | 'nvg')[]>([]);
 
   const equippedGun = useMemo(() => equippedGunId(inventory), [inventory]);
+  const equippedSidearm = useMemo(() => equippedSidearmId(inventory), [inventory]);
   const equippedAmmo = useMemo(() => equippedAmmoId(inventory), [inventory]);
   const equippedMods = useMemo(() => equippedAttachments(inventory), [inventory]);
 
@@ -131,6 +132,7 @@ export default function EndlessPage() {
           accountRank={player.rank}
           accountXp={player.xp}
           equippedGun={equippedGun}
+          equippedSidearm={equippedSidearm}
           equippedAmmo={equippedAmmo}
           equippedMods={equippedMods}
           fieldKit={fieldKit}

@@ -14,13 +14,13 @@ import { ImpactFX, type ImpactSurface } from '../vfx/ImpactFX';
 import { useImpactTextures } from '../vfx/useImpactTextures';
 import { DroppedWeapon } from '../vfx/DroppedWeapon';
 import {
-  FpsSim, FPS_TUNING, SWAP_TIME,
+  FpsSim, FPS_TUNING,
   xpForKill, rankForXp, xpIntoRank, xpBarSize, rankUpsBetween, gReward, careerXpFor, XP_REWARD, rayAABB, aabbOfCover, slideMove, type FpsInput, type Vec3, type CoverBox, type Rank, type Attachment,
 } from '../fps';
 import { RANK_COLORS } from '../../lib/constants';
 import { linesFor, SPEAKER_META, type PresenceLine, type PresenceTrigger } from '../story/presence';
 import { GUN_FEEL } from '../combat/GunFeel';
-import { STARTER_GUN_ID, type GunId } from '../combat/GunStats';
+import { STARTER_GUN_ID, gunHandling, type GunId } from '../combat/GunStats';
 import type { AmmoId, AttachmentId, AttachmentSlot } from '../combat/Loadout';
 import { FpsAudio } from '../audio';
 import { computeEdgeArrow } from '../verb/threatArrow';
@@ -472,6 +472,17 @@ const FLOOR_W = 22, FLOOR_D = 38;
 /** One unit cube shared by every wall and cover box in the scene. Walls are scaled
  *  copies of it, so streaming a room in or out costs no GPU buffer allocation. */
 const UNIT_BOX = new THREE.BoxGeometry(1, 1, 1);
+/** Spent cases / shells in the air at once. */
+const CASING_POOL = 18;
+/** How long each gun's working parts take to cycle after a shot (s), and when they start. */
+const ACTION_TIMING: Record<string, { delay: number; dur: number }> = {
+  pump: { delay: 0.2, dur: 0.34 },
+  bolt: { delay: 0.16, dur: 0.3 },
+  cylinder: { delay: 0.03, dur: 0.12 },
+  slide: { delay: 0, dur: 0.06 },
+  auto: { delay: 0, dur: 0.04 },
+  energy: { delay: 0.05, dur: 0.26 },
+};
 /** Most drops / grenades in flight drawn at once. */
 const DROP_POOL = 12;
 const NADE_POOL = 6;
@@ -787,7 +798,7 @@ function PerfHud({ hud }: { hud: React.MutableRefObject<Hud> }) {
   return null;
 }
 
-function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, onComplete, onDeath, pausedRef, gateRef, accountRank, accountXp, equippedGun, equippedAmmo, equippedMods, fieldKit, endlessOpts, coop, supplies, onSupplyUsed }: {
+function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, onComplete, onDeath, pausedRef, gateRef, accountRank, accountXp, equippedGun, equippedSidearm, equippedAmmo, equippedMods, fieldKit, endlessOpts, coop, supplies, onSupplyUsed }: {
   hud: React.MutableRefObject<Hud>; controls: React.MutableRefObject<Controls>;
   // lowSpec = touch device (drives touch input/aim-assist). lightFx = drop the
   // expensive postprocessing. minimal = the aggressive tier for a struggling
@@ -822,6 +833,7 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
   coop?: CoopOpts;
   supplies?: { plates: number; grenades: number };
   onSupplyUsed?: (kind: 'plate' | 'grenade') => void;
+  equippedSidearm?: GunId;
 }) {
   const { camera, gl, scene } = useThree();
   // Read at fight start only (a re-fetch mid-fight must not rebuild the sim).
@@ -850,7 +862,10 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
   const hasChosenGun = !!equippedGun && equippedGun !== STARTER_GUN_ID;
   const PRIMARY: GunId = hasChosenGun ? equippedGun! : mission.gun;
   const GUN = PRIMARY;
-  const LOADOUT = useMemo<GunId[]>(() => [PRIMARY, mission.secondary ?? 'sidearm'], [PRIMARY, mission.secondary]);
+  // The swap: an op's authored secondary (an SMG, a rifle) where it has one;
+  // otherwise YOUR pistol — the Longhorn if you equipped it, else the service sidearm.
+  const SECONDARY: GunId = mission.secondary && mission.secondary !== 'sidearm' ? mission.secondary : (equippedSidearm ?? 'sidearm');
+  const LOADOUT = useMemo<GunId[]>(() => [PRIMARY, SECONDARY], [PRIMARY, SECONDARY]);
   const endless = !!mission.endless;
   // In endless the collider set is LIVE: rooms are appended ahead of the player and
   // pruned behind them, so this array is mutated in place rather than rebuilt. Every
@@ -1280,6 +1295,16 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
   const wantPlate = useRef(false);      // H: fit an armor plate (edge)
   /** Explosion flash: until when it shows, and where. */
   const boomUntil = useRef(0);
+  // ── Gun character ──
+  /** Extra muzzle rise / roll of the gun IN THE HANDS per shot (decays fast). */
+  const vmKick = useRef(0);
+  const vmRollKick = useRef(0);
+  /** The working parts cycling after a shot: which, and when it started. */
+  const action = useRef<{ kind: string; at: number; gun: GunId; ejected: boolean } | null>(null);
+  /** Spent cases in flight. */
+  const casings = useRef(Array.from({ length: CASING_POOL }, () => ({ live: false, kind: 'rifle' as 'pistol' | 'rifle' | 'shell', p: new THREE.Vector3(), v: new THREE.Vector3(), spin: new THREE.Vector3(), age: 0, bounced: false })));
+  const casingHead = useRef(0);
+  const casingRefs = useRef<Array<THREE.Mesh | null>>([]);
   const boomRef = useRef<THREE.Mesh>(null);
   /** 1 → 0: the blue edge when your armor takes a hit. */
   const armorFlash = useRef(0);
@@ -1742,6 +1767,7 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
 
   const tmp = useMemo(() => new THREE.Vector3(), []);
   const tmp2 = useMemo(() => new THREE.Vector3(), []);
+  const tmp3 = useMemo(() => new THREE.Vector3(), []);
   const fwd = useMemo(() => new THREE.Vector3(), []);
   const arrowWp = useMemo(() => new THREE.Vector3(), []);
   const arrowCs = useMemo(() => new THREE.Vector3(), []);
@@ -1952,7 +1978,8 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
     const mf = Math.max(-1, Math.min(1, (held('KeyW') ? 1 : 0) - (held('KeyS') ? 1 : 0) + ct.moveY));
     const ms = Math.max(-1, Math.min(1, (held('KeyD') ? 1 : 0) - (held('KeyA') ? 1 : 0) + ct.moveX));
     const moving = Math.abs(mf) > 0.02 || Math.abs(ms) > 0.02;
-    let speed = WALK * (1 - 0.45 * adsCur.current) * (1 - (1 - CROUCH_MOVE) * crouchCur.current);
+    // The gun's weight sets your pace: a pistol keeps you quick, an LMG slows you.
+    let speed = WALK * gunHandling(sim.gun).moveMult * (1 - 0.45 * adsCur.current) * (1 - (1 - CROUCH_MOVE) * crouchCur.current);
     if (adsCur.current > 0.5) speed = Math.min(speed, WALK * ADS_MOVE);
     const sinY = Math.sin(yaw.current), cosY = Math.cos(yaw.current);
     const [dx, dz] = localToWorldXZ(yaw.current, mf, ms);
@@ -2071,8 +2098,12 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
     audio.setListener(pos.current.x, pos.current.z, yaw.current); // camera is the listener
 
     // ── Recoil recovery + damage-flash decay ──
-    recoilP.current += (0 - recoilP.current) * Math.min(1, dt * RECOIL_RECOVER);
-    recoilY.current += (0 - recoilY.current) * Math.min(1, dt * RECOIL_RECOVER);
+    // Each gun settles at its own rate: a pistol snaps back, a shotgun rolls back.
+    const recover = GUN_FEEL[sim.gun.id]?.recoil.recover ?? RECOIL_RECOVER;
+    recoilP.current += (0 - recoilP.current) * Math.min(1, dt * recover);
+    recoilY.current += (0 - recoilY.current) * Math.min(1, dt * recover);
+    vmKick.current *= Math.exp(-dt * 13);
+    vmRollKick.current *= Math.exp(-dt * 11);
     vignetteHit.current = Math.max(0, vignetteHit.current - dt * 2.5);
     bossFlash.current = Math.max(0, bossFlash.current - dt * 1.5);
 
@@ -2112,8 +2143,8 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
      */
     const handsGroup = activeMesh.getObjectByName('hands');
     if (handsGroup) handsGroup.visible = adsCur.current < 0.45;
-    // Matches the sim's SWAP_TIME (0.18s): the new weapon is fully up the moment it can fire.
-    swapRaise.current = Math.max(0, swapRaise.current - dt / SWAP_TIME);
+    // Matches the sim's raise time for THIS gun: it's fully up the moment it can fire.
+    swapRaise.current = Math.max(0, swapRaise.current - dt / gunHandling(sim.gun).swapTime);
     const vm = vmRef.current;
     // While the weapon is on the deck it must not also be in your hands.
     if (vm) vm.visible = !dropPhysics.current.active && !tpp;
@@ -2152,7 +2183,52 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
       // the first-person tracers, flash and laser come from.
       vm.position.copy(local.applyQuaternion(cam.quaternion).add(eyeV));
       vm.quaternion.copy(cam.quaternion);
-      vm.rotateX(-recoilP.current * 1.6);
+      vm.rotateX(-recoilP.current * 1.6 - vmKick.current);
+      vm.rotateZ(vmRollKick.current);
+      // The working parts: pump racked back and forward, a revolver's cylinder
+      // indexing and hammer cocking, a bolt gun tipped as the bolt is worked.
+      const ac = action.current;
+      if (ac) {
+        const timing = ACTION_TIMING[ac.kind] ?? ACTION_TIMING.auto;
+        const t = (sim.time - ac.at) / timing.dur;
+        const mesh = gunMeshes[ac.gun];
+        if (t >= 0 && !ac.ejected && (ac.kind === 'pump' || ac.kind === 'bolt')) {
+          // The case comes out as the action opens.
+          ejectCasing(GUN_FEEL[ac.gun]?.casing ?? 'rifle');
+          ac.ejected = true;
+          audio.action(ac.kind);
+        } else if (t >= 0 && !ac.ejected) {
+          ac.ejected = true;
+          if (ac.kind === 'cylinder' || ac.kind === 'energy') audio.action(ac.kind);
+        }
+        const k = Math.max(0, Math.min(1, t));
+        const arc = Math.sin(Math.PI * k);
+        if (ac.kind === 'pump') {
+          const pump = mesh?.getObjectByName('pump');
+          if (pump) {
+            if (pump.userData.baseZ === undefined) pump.userData.baseZ = pump.position.z;
+            pump.position.z = pump.userData.baseZ - 0.075 * arc;
+          }
+          vm.rotateZ(-0.09 * arc);          // the gun cants as you rack it
+          vm.translateY(-0.012 * arc);
+        } else if (ac.kind === 'bolt') {
+          vm.rotateZ(0.14 * arc);           // tipped to work the bolt
+          vm.translateX(0.01 * arc);
+        } else if (ac.kind === 'cylinder') {
+          const cyl = mesh?.getObjectByName('cylinder');
+          if (cyl) {
+            if (cyl.userData.baseRot === undefined) cyl.userData.baseRot = cyl.rotation.z;
+            if (t >= 1 && !cyl.userData.indexed) { cyl.userData.baseRot += Math.PI / 3; cyl.userData.indexed = true; }
+            cyl.rotation.z = cyl.userData.baseRot + (t < 1 ? (Math.PI / 3) * k : 0);
+          }
+          const hammer = mesh?.getObjectByName('hammer');
+          if (hammer) hammer.rotation.x = -0.5 * (1 - k);   // fell on the shot, re-cocks
+        }
+        if (t >= 1) {
+          if (ac.kind === 'cylinder') { const cyl = mesh?.getObjectByName('cylinder'); if (cyl) cyl.userData.indexed = false; }
+          action.current = null;
+        }
+      }
       vm.updateMatrixWorld();
     }
 
@@ -2312,15 +2388,28 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
     const now = sim.time;
     for (const ev of sim.drain()) {
       if (ev.kind === 'fire') {
+        // The gun IN YOUR HANDS — after a swap that's the pistol, not the primary.
+        const af = GUN_FEEL[sim.gun.id] ?? feel;
         // muzzle flash + light + recoil kick
         muzzleRef.current.getWorldPosition(tmp2);
-        if (muzzleLight.current) { muzzleLight.current.position.copy(tmp2); muzzleLight.current.intensity = feel.lightIntensity; }
-        if (flashRef.current) { flashRef.current.position.copy(tmp2); flashRef.current.visible = true; flashRef.current.scale.setScalar(0.18 * feel.flashScale * (0.8 + Math.random() * 0.5)); }
+        if (muzzleLight.current) { muzzleLight.current.position.copy(tmp2); muzzleLight.current.intensity = af.lightIntensity; }
+        if (flashRef.current) { flashRef.current.position.copy(tmp2); flashRef.current.visible = true; flashRef.current.scale.setScalar(0.18 * af.flashScale * (0.8 + Math.random() * 0.5)); }
         flashUntil.current = now + 0.045;
-        const kick = 0.02 * feel.kick * (1 - 0.4 * adsCur.current);
-        recoilP.current += kick;
-        recoilY.current += (Math.random() - 0.5) * kick * 0.5;
-        audio.shot((GUN_FEEL[sim.gun.id] ?? feel).audio); // the ACTIVE weapon's voice, not just the primary's
+        // Its recoil PATTERN: a climb, a steady drift one way (so a burst walks
+        // the same direction every time — learnable), a little random wobble.
+        // Aiming down sights tames all of it.
+        const rc = af.recoil;
+        const tame = 1 - 0.4 * adsCur.current;
+        recoilP.current += rc.up * (0.85 + Math.random() * 0.3) * tame;
+        recoilY.current -= (rc.drift + (Math.random() - 0.5) * 2 * rc.side) * tame; // + drift = to the right
+        vmKick.current += rc.vmRise * 0.045 * tame;
+        vmRollKick.current += (Math.random() < 0.5 ? -1 : 1) * rc.vmRoll * 0.03 * tame;
+        shake.current = Math.min(0.09, shake.current + af.camShake * 0.25);
+        audio.shot(af.audio);
+        // Then the working parts cycle (pump, bolt, cylinder...) — and for the
+        // self-loading guns the case is out on the shot itself.
+        action.current = { kind: af.action, at: now + (ACTION_TIMING[af.action]?.delay ?? 0), gun: sim.gun.id, ejected: false };
+        if (af.action === 'slide' || af.action === 'auto') { ejectCasing(af.casing); action.current.ejected = true; }
       } else if (ev.kind === 'hit' || ev.kind === 'wall' || ev.kind === 'miss') {
         muzzleRef.current.getWorldPosition(tmp2);
         spawnBeam(tmp2, ev.point, false);                       // your tracer line, restored
@@ -2755,6 +2844,32 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
           const base = 0.30 + (e.phase - 1) * 0.11;
           rig.setTint(e.phase >= 3 ? 0xff2a1e : 0x6a1414, Math.min(0.75, base + bossFlash.current * 0.35));
         } else rig.setTint(0x000000, 0);
+      }
+    }
+
+    // ── spent cases flying out and bouncing on the floor ──
+    {
+      const floorY = feetVis.current + 0.01;
+      for (let i = 0; i < CASING_POOL; i++) {
+        const c = casings.current[i];
+        const m = casingRefs.current[i];
+        if (!m) continue;
+        if (!c.live) { m.visible = false; continue; }
+        c.age += dt;
+        c.v.y -= 9.8 * dt;
+        c.p.addScaledVector(c.v, dt);
+        if (c.p.y < floorY) {
+          c.p.y = floorY;
+          if (!c.bounced) { c.bounced = true; audio.casing(c.kind); }
+          c.v.y = Math.abs(c.v.y) * 0.3; c.v.x *= 0.45; c.v.z *= 0.45; c.spin.multiplyScalar(0.5);
+        }
+        if (c.age > 1.8) { c.live = false; m.visible = false; continue; }
+        m.visible = true;
+        m.position.copy(c.p);
+        m.rotation.x += c.spin.x * dt; m.rotation.y += c.spin.y * dt; m.rotation.z += c.spin.z * dt;
+        const shell = c.kind === 'shell';
+        m.scale.set(shell ? 1.6 : c.kind === 'pistol' ? 0.8 : 1, shell ? 1.5 : c.kind === 'pistol' ? 0.7 : 1, shell ? 1.6 : c.kind === 'pistol' ? 0.8 : 1);
+        (m.material as THREE.MeshStandardMaterial).color.setHex(shell ? 0xb3261e : 0xc9a24a);
       }
     }
 
@@ -3494,6 +3609,29 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
     window.setTimeout(() => { if (el) el.style.opacity = '0'; }, killed ? 220 : crit ? 180 : 130);
   }
 
+  /**
+   * Throw a spent case out of the ejection port: up and to the right, spinning,
+   * a little back toward you. Shotgun shells are fat and red; energy guns and
+   * revolvers (which keep their brass) throw nothing.
+   */
+  function ejectCasing(kind: 'pistol' | 'rifle' | 'shell' | 'none') {
+    if (kind === 'none' || dropPhysics.current.active) return;
+    const c = casings.current[casingHead.current = (casingHead.current + 1) % CASING_POOL];
+    const cam = camera as THREE.PerspectiveCamera;
+    const right = tmp.set(1, 0, 0).applyQuaternion(cam.quaternion);
+    const up = tmp2.set(0, 1, 0).applyQuaternion(cam.quaternion);
+    const fw = tmp3.set(0, 0, -1).applyQuaternion(cam.quaternion);
+    // The port sits just right of and behind the muzzle line, near the hands.
+    muzzleRef.current.getWorldPosition(c.p);
+    const gunLen = kind === 'pistol' ? 0.12 : 0.34;
+    c.p.addScaledVector(fw, -gunLen).addScaledVector(right, 0.03).addScaledVector(up, 0.03);
+    c.v.copy(right).multiplyScalar(1.4 + Math.random() * 0.8)
+      .addScaledVector(up, 1.3 + Math.random() * 0.7)
+      .addScaledVector(fw, -0.3 + Math.random() * 0.2);
+    c.spin.set(Math.random() * 20 - 10, Math.random() * 20 - 10, Math.random() * 30 - 15);
+    c.kind = kind; c.age = 0; c.live = true; c.bounced = false;
+  }
+
   /** A short "+ ARMOR PLATE" callout under the crosshair. */
   function flashPickup(text: string) {
     const el = hud.current.pickupText;
@@ -3871,6 +4009,13 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
             <meshStandardMaterial color="#4d5a34" roughness={0.6} emissive="#ffb347" emissiveIntensity={0.25} />
           </mesh>
         </group>
+      ))}
+      {/* spent cases */}
+      {Array.from({ length: CASING_POOL }, (_, i) => (
+        <mesh key={`case${i}`} ref={(m) => { casingRefs.current[i] = m; }} visible={false} frustumCulled={false}>
+          <cylinderGeometry args={[0.0055, 0.0055, 0.024, 8]} />
+          <meshStandardMaterial color="#c9a24a" metalness={0.85} roughness={0.3} />
+        </mesh>
       ))}
       {/* grenades in flight */}
       {Array.from({ length: NADE_POOL }, (_, i) => (
@@ -4501,7 +4646,11 @@ function GauntletRunController({ walletAddress }: { walletAddress: string }) {
   return null;
 }
 
-export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, resumeLevel, walletAddress, accountRank, accountXp, equippedGun, equippedAmmo, equippedMods, fieldKit, onExit, endless, seasonal, coop, supplies, onSupplyUsed }: {
+export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, resumeLevel, walletAddress, accountRank, accountXp, equippedGun, equippedSidearm, equippedAmmo, equippedMods, fieldKit, onExit, endless, seasonal, coop, supplies, onSupplyUsed }: {
+  /** The pistol the player swaps to (an equipped bought pistol, else the service
+   *  sidearm). Replaces the default sidearm swap; an op's authored secondary
+   *  (an SMG, a rifle) still wins. */
+  equippedSidearm?: GunId;
   /** Armor plates and grenades the player BOUGHT, brought into this fight (capped
    *  to what can be carried). Read once when a fight starts. */
   supplies?: { plates: number; grenades: number };
@@ -5167,7 +5316,7 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
         <AdaptiveDpr />
         {perfOn && <PerfHud hud={hud} />}
         <Suspense fallback={null}>
-          <FpsWorld key={`${mode}-${missionIndex}-${runNonce}`} hud={hud} controls={controls} audio={audio} lowSpec={isTouch} lightFx={lightFx} minimal={minimal} mission={mission} onComplete={handleComplete} onDeath={handleDeath} pausedRef={menuOpenRef} gateRef={gateRef} accountRank={accountRank} accountXp={accountXp} equippedGun={equippedGun} equippedAmmo={equippedAmmo} equippedMods={equippedMods} fieldKit={fieldKit} endlessOpts={mode === 'endless' ? endless : undefined} coop={mode === 'endless' ? coop : undefined} supplies={supplies} onSupplyUsed={onSupplyUsed} />
+          <FpsWorld key={`${mode}-${missionIndex}-${runNonce}`} hud={hud} controls={controls} audio={audio} lowSpec={isTouch} lightFx={lightFx} minimal={minimal} mission={mission} onComplete={handleComplete} onDeath={handleDeath} pausedRef={menuOpenRef} gateRef={gateRef} accountRank={accountRank} accountXp={accountXp} equippedGun={equippedGun} equippedSidearm={equippedSidearm} equippedAmmo={equippedAmmo} equippedMods={equippedMods} fieldKit={fieldKit} endlessOpts={mode === 'endless' ? endless : undefined} coop={mode === 'endless' ? coop : undefined} supplies={supplies} onSupplyUsed={onSupplyUsed} />
         </Suspense>
       </Canvas>
 

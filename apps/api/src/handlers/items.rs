@@ -1,5 +1,5 @@
 use actix_web::{web, HttpResponse};
-use ethers::types::Address;
+use ethers::types::{Address, U256};
 use serde::Deserialize;
 use serde_json::json;
 use uuid::Uuid;
@@ -97,6 +97,18 @@ pub struct RelayPurchaseRequest {
     /// player, not the relay, is the transaction sender). Verified on-chain below.
     #[serde(default)]
     pub tx_hash: Option<String>,
+    /// Charged off-chain weapons, with player payments live: the client's payment
+    /// key (services/payments.rs).
+    #[serde(default)]
+    pub pay_key: Option<String>,
+}
+
+/// An off-chain item that is still CHARGED its price: weapons. (The older
+/// off-chain items — ammo, attachments, field kit — are recorded without a
+/// charge.) Registering a gun on-chain needs the Safe, so new guns are sold this
+/// way instead: the player's permit pays the reward pool directly.
+pub fn charges_offchain(item: &Item) -> bool {
+    item.on_chain_id.is_none() && item.category == "weapon" && item.price_g > rust_decimal::Decimal::ZERO
 }
 
 /// A purchase or gift tx the player sent themselves: it must have succeeded and carry
@@ -241,6 +253,51 @@ pub async fn purchase_item_relay(
                 return HttpResponse::BadRequest().json(json!({"error": e}));
             }
         };
+    } else if charges_offchain(&item) {
+        // An off-chain WEAPON: charge its price player → reward pool, the same way
+        // a supply pack is paid (player payments when live, else the relay's
+        // transferFrom with this permit, whose spender is then the relay).
+        let chain = match state.chain.as_ref() {
+            Some(c) => c,
+            None => return HttpResponse::ServiceUnavailable().json(json!({"error": "Chain relay not available"})),
+        };
+        let pool = match chain.reward_pool_address() {
+            Some(p) => p,
+            None => return HttpResponse::ServiceUnavailable().json(json!({"error": "Reward pool not configured"})),
+        };
+        let buyer: Address = match wallet.parse() {
+            Ok(a) => a,
+            Err(_) => return HttpResponse::BadRequest().json(json!({"error": "Invalid wallet address"})),
+        };
+        let need = match U256::from_dec_str(&(item.price_g * rust_decimal::Decimal::from(1_000_000_000_000_000_000u64)).trunc().to_string()) {
+            Ok(w) => w,
+            Err(_) => return HttpResponse::InternalServerError().json(json!({"error": "Amount conversion failed"})),
+        };
+        let paid = if chain.payments_live() {
+            let key = body.pay_key.clone().filter(|k| crate::services::payments::valid_key(k))
+                .unwrap_or_else(|| Uuid::new_v4().simple().to_string());
+            let signed = crate::services::payments::Permit { value: need, deadline: body.deadline, v: body.v, r: &body.r, s: &body.s };
+            crate::services::payments::take(
+                &state.db, chain, "item", &wallet, &key, pool, need, Address::zero(), U256::zero(),
+                body.tx_hash.as_deref(), &signed,
+            ).await
+        } else {
+            if !chain.relay_can_pay().await {
+                return HttpResponse::ServiceUnavailable().json(json!({
+                    "error": "Valor can't process purchases right now — our relay is out of gas. You have not been charged.",
+                    "code": crate::services::chain::RELAY_OUT_OF_GAS,
+                }));
+            }
+            chain.transfer_g_for(buyer, pool, need, body.deadline, body.v, &body.r, &body.s).await.map(|h| format!("{:?}", h))
+        };
+        tx_hash = match paid {
+            Ok(h) => h,
+            Err(e) => {
+                tracing::warn!("off-chain weapon payment failed for {} item {}: {}", wallet, item_id, e);
+                let msg = if e.contains("permit") { "Signature expired or invalid — please try again".to_string() } else { e };
+                return HttpResponse::BadRequest().json(json!({"error": msg}));
+            }
+        };
     } else {
         // Off-chain item (ammo, attachments, etc.) — the signed permit proves
         // intent; we record the purchase directly without a contract call.
@@ -327,4 +384,27 @@ pub async fn deliver_item(db: &sqlx::PgPool, wallet: &str, item_id: Uuid, limite
         tracing::error!("item delivery commit failed for {} item {}: {}", wallet, item_id, e);
         HttpResponse::InternalServerError().json(json!({"error": "Database error"}))
     })
+}
+
+#[cfg(test)]
+mod charge_tests {
+    use super::*;
+    use rust_decimal::Decimal;
+
+    fn item(on_chain: Option<i16>, category: &str, price: i64) -> Item {
+        serde_json::from_value(serde_json::json!({
+            "id": Uuid::nil(), "on_chain_id": on_chain, "name": "x", "description": "", "rarity": "common",
+            "category": category, "stat_boost": 0, "price_g": Decimal::from(price), "image_url": "",
+            "layer_type": null, "layer_asset_url": null, "total_supply": null, "remaining_supply": null,
+            "weapon_stats": null, "created_at": "2026-01-01T00:00:00Z"
+        })).expect("item json")
+    }
+
+    #[test]
+    fn off_chain_weapons_are_charged_and_nothing_else_changes() {
+        assert!(charges_offchain(&item(None, "weapon", 300)));      // Breacher / Longhorn
+        assert!(!charges_offchain(&item(Some(11), "weapon", 250))); // on-chain guns: the contract charges
+        assert!(!charges_offchain(&item(None, "ammo", 40)));        // ammo behaves exactly as before
+        assert!(!charges_offchain(&item(None, "weapon", 0)));       // a free weapon stays free
+    }
 }

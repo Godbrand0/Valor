@@ -644,7 +644,7 @@ describe('FpsSim loadout + weapon switch', () => {
     const sim = new FpsSim({ loadout: ['smg', 'assault_rifle'], enemies: [{ pos: [0, -6] }], rng: () => 0 });
     sim.switchGun(1); // raise the assault rifle
     let early = false;
-    for (const e of sim.step(0.1, input())) if (e.kind === 'fire') early = true; // 0.1s < SWAP_TIME
+    for (const e of sim.step(0.1, input())) if (e.kind === 'fire') early = true; // 0.1s < the rifle's raise time
     expect(early).toBe(false);
     let fired = false;
     for (let i = 0; i < 8 && !fired; i++) for (const e of sim.step(0.1, input())) if (e.kind === 'fire') fired = true;

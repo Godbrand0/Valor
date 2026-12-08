@@ -127,6 +127,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ("add_weapon_drops.sql",      include_str!("../migrations/add_weapon_drops.sql")),
     ("add_vanguard_rifle.sql",    include_str!("../migrations/add_vanguard_rifle.sql")),
     ("add_supplies.sql",          include_str!("../migrations/add_supplies.sql")),
+    ("add_class_guns.sql",        include_str!("../migrations/add_class_guns.sql")),
 ];
 
 /// Apply every migration not yet recorded, in order, each in its own transaction. Called
