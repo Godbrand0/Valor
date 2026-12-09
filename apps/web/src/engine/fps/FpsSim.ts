@@ -129,6 +129,28 @@ export interface FpsInput {
   wantGrenade?: boolean;
 }
 
+/** What the run's stat card shows (death + pause). Counts are for the whole fight;
+ *  `timeAlive` is this life. Read on demand via `runStats()`, not per frame. */
+export interface RunStats {
+  kills: number;
+  headshotKills: number;
+  shotsFired: number;
+  hits: number;
+  /** hits / shotsFired, 0..1 (0 with no shots). */
+  accuracy: number;
+  damageDealt: number;
+  damageTaken: number;
+  armorAbsorbed: number;
+  bestStreak: number;
+  longestKill: number;
+  platesFitted: number;
+  grenadesThrown: number;
+  grenadeKills: number;
+  pickups: number;
+  deaths: number;
+  timeAlive: number;
+}
+
 /** Something a killed enemy dropped, lying on the floor until you walk over it. */
 export interface Drop { id: number; kind: 'plate' | 'grenade'; x: number; z: number; until: number }
 
@@ -458,6 +480,29 @@ export class FpsSim {
   headshots = 0;
   kills = 0;
   enemyShots = 0; // rounds fired AT the player (diagnostics + feel tuning)
+  // The run's stat card (death + pause). Like the counters above these run for
+  // the whole mount — a restart doesn't zero them — except time alive, per life.
+  /** HP actually taken off enemies by you (overkill not counted). */
+  damageDealt = 0;
+  /** Everything that hit you, armor included, and the part the plates soaked. */
+  damageTaken = 0;
+  armorAbsorbed = 0;
+  /** Kills where the killing round was a headshot. */
+  headshotKills = 0;
+  /** Kills without going down; the best of the run. */
+  streak = 0;
+  bestStreak = 0;
+  /** Farthest kill by your own round (m). */
+  longestKill = 0;
+  platesFitted = 0;
+  grenadesThrown = 0;
+  grenadeKills = 0;
+  /** Plates and grenades picked up off the floor. */
+  pickups = 0;
+  /** Final downs (a second wind's get-up isn't one — see secondWind). */
+  deaths = 0;
+  private lifeStartedAt = 0;
+  private diedAt = -1;
   /** Which part of the player the last enemy round struck (diagnostics + HUD). */
   lastHitPart: HitPart | null = null;
   hitParts: Record<HitPart, number> = { head: 0, torso: 0, arm: 0, leg: 0 };
@@ -543,6 +588,8 @@ export class FpsSim {
       this.push(out, { kind: 'armorHit', absorbed, armor: this.armor, broke: this.armor <= 0 });
     }
     const rest = dmg - absorbed;
+    this.armorAbsorbed += absorbed;
+    this.damageTaken += absorbed + Math.min(rest, this.playerHp);
     if (rest > 0) this.playerHp = Math.max(0, this.playerHp - rest);
     return rest;
   }
@@ -644,11 +691,12 @@ export class FpsSim {
       const dist = Math.hypot(chest[0] - from[0], chest[1] - from[1], chest[2] - from[2]);
       const dmg = blastDamage(dist);
       if (dmg <= 0 || shielded(chest)) continue;
+      this.damageDealt += Math.min(dmg, e.hp);
       e.hp -= dmg;
       // A blast is impossible to ignore: whoever survives it knows where you are.
       if (e.active) this.markContact(e);
       const killed = e.hp <= 0;
-      if (killed) { e.hp = 0; e.alive = false; e.deadAt = this.time; kills++; this.kills++; }
+      if (killed) { e.hp = 0; e.alive = false; e.deadAt = this.time; kills++; this.creditKill('grenade'); }
       this.push(out, { kind: 'hit', enemyId: e.id, part: 'torso', damage: dmg, point: chest, killed, crit: false });
       if (killed) this.push(out, { kind: 'kill', enemyId: e.id });
     }
@@ -665,6 +713,48 @@ export class FpsSim {
       }
     }
     this.push(out, { kind: 'grenadeExplode', pos: from, kills });
+  }
+
+  /** You went down: the streak ends and this life's clock stops. */
+  private markDown(): void {
+    this.streak = 0;
+    this.deaths++;
+    this.diedAt = this.time;
+  }
+
+  /** A new life starts now (restart, wave restart, a paid revive). */
+  private startLife(): void {
+    this.lifeStartedAt = this.time;
+    this.diedAt = -1;
+  }
+
+  runStats(): RunStats {
+    return {
+      kills: this.kills, headshotKills: this.headshotKills,
+      shotsFired: this.shotsFired, hits: this.hits,
+      accuracy: this.shotsFired > 0 ? this.hits / this.shotsFired : 0,
+      damageDealt: Math.round(this.damageDealt), damageTaken: Math.round(this.damageTaken),
+      armorAbsorbed: Math.round(this.armorAbsorbed),
+      bestStreak: this.bestStreak, longestKill: this.longestKill,
+      platesFitted: this.platesFitted, grenadesThrown: this.grenadesThrown,
+      grenadeKills: this.grenadeKills, pickups: this.pickups,
+      deaths: this.deaths, timeAlive: this.timeAlive,
+    };
+  }
+
+  /** Seconds this life has lasted (frozen at the moment you went down). */
+  get timeAlive(): number {
+    return Math.max(0, (this.diedAt >= 0 ? this.diedAt : this.time) - this.lifeStartedAt);
+  }
+
+  /** A kill by the LOCAL player — every path that scores one comes through here. */
+  private creditKill(how: 'shot' | 'grenade' | 'burn', dist = 0, head = false): void {
+    this.kills++;
+    this.streak++;
+    if (this.streak > this.bestStreak) this.bestStreak = this.streak;
+    if (head) this.headshotKills++;
+    if (how === 'grenade') this.grenadeKills++;
+    if (how === 'shot' && dist > this.longestKill) this.longestKill = dist;
   }
 
   /** Roll a killed enemy's drop(s) where it fell. */
@@ -969,12 +1059,13 @@ export class FpsSim {
     // burn can score the kill after you've moved on.
     for (const e of this.enemies) {
       if (!e.alive || e.burnDps <= 0 || this.time >= e.burnUntil) continue;
+      this.damageDealt += Math.min(e.burnDps * dt, e.hp);
       e.hp -= e.burnDps * dt;
       if (e.hp <= 0) {
         e.hp = 0;
         e.alive = false;
         e.deadAt = this.time;
-        this.kills++;
+        this.creditKill('burn');
         this.push(produced, { kind: 'kill', enemyId: e.id });
       }
     }
@@ -1044,6 +1135,12 @@ export class FpsSim {
   private push(local: FpsEvent[], ev: FpsEvent): void {
     local.push(ev);
     this.events.push(ev);
+    switch (ev.kind) {
+      case 'plateOn': this.platesFitted++; break;
+      case 'grenadeThrow': this.grenadesThrown++; break;
+      case 'pickup': this.pickups++; break;
+      case 'playerDown': this.markDown(); break;
+    }
     // Every real kill (shot, burn, grenade, a teammate's round) can leave a drop.
     if (ev.kind === 'kill') {
       const e = this.enemies.find((x) => x.id === ev.enemyId);
@@ -1065,7 +1162,7 @@ export class FpsSim {
       const r = this.traceAndApply(origin, dir, cone, out);
       if (r.hit) hit = true;
       if (r.headshot) headshot = true;
-      if (r.killed) this.kills++;
+      if (r.killed) this.creditKill('shot', r.dist, r.headshot);
     }
     if (hit) this.hits++;
     if (headshot) this.headshots++;
@@ -1094,7 +1191,7 @@ export class FpsSim {
    *  hits. Shared by `resolveShot` (local) and `resolveRemoteShot` (a
    *  teammate's, co-op only) — never touches personal session stats, see
    *  both callers above for why. */
-  private traceAndApply(origin: Vec3, dir: Vec3, spread: number, out: FpsEvent[], shooterId?: string): { hit: boolean; headshot: boolean; killed: boolean } {
+  private traceAndApply(origin: Vec3, dir: Vec3, spread: number, out: FpsEvent[], shooterId?: string): { hit: boolean; headshot: boolean; killed: boolean; dist: number } {
     const ray = jitter(normalize(dir), spread, this.rng);
 
     let bestT: number = FPS_TUNING.MAX_RAY;
@@ -1158,6 +1255,7 @@ export class FpsSim {
       // promised; now it lands.
       const crit = this.rng() < this.gun.critChance;
       const dmg = this.damageFor(hitPart, bestT) * (crit ? this.gun.critMult : 1);
+      if (!shooterId) this.damageDealt += Math.min(dmg, hitEnemy.hp);
       hitEnemy.hp -= dmg;
       const killed = hitEnemy.hp <= 0;
       if (killed) {
@@ -1175,14 +1273,14 @@ export class FpsSim {
       }
       this.push(out, { kind: 'hit', enemyId: hitEnemy.id, part: hitPart, damage: dmg, point, killed, crit, shooterId });
       if (killed) this.push(out, { kind: 'kill', enemyId: hitEnemy.id, shooterId });
-      return { hit: true, headshot: hitPart === 'head', killed };
+      return { hit: true, headshot: hitPart === 'head', killed, dist: bestT };
     } else if (bestT < FPS_TUNING.MAX_RAY) {
       const normal: Vec3 = hitGround ? UP : hitBox ? aabbFaceNormal(point, hitBox) : negate(ray);
       this.push(out, { kind: 'wall', point, normal });
-      return { hit: false, headshot: false, killed: false };
+      return { hit: false, headshot: false, killed: false, dist: 0 };
     } else {
       this.push(out, { kind: 'miss', point });
-      return { hit: false, headshot: false, killed: false };
+      return { hit: false, headshot: false, killed: false, dist: 0 };
     }
   }
 
@@ -1731,10 +1829,14 @@ export class FpsSim {
     this.playerAlive = true;
     this.playerHp = FPS_TUNING.PLAYER_HP;
     this.mercyUntil = this.time + mercySecs;
+    // Getting back up isn't a death: un-count it, and the clock keeps running.
+    this.deaths = Math.max(0, this.deaths - 1);
+    this.diedAt = -1;
   }
 
   /** Reset the encounter (player + enemies) — the scene calls this after a DOWN beat. */
   resetEncounter(): void {
+    this.startLife();
     this.playerHp = FPS_TUNING.PLAYER_HP;
     this.playerAlive = true;
     this.mercyUntil = 0;
@@ -1902,6 +2004,7 @@ export class FpsSim {
     this.playerAlive = true;
     this.playerHp = FPS_TUNING.PLAYER_HP;
     this.mercyUntil = this.time + 1.5;
+    this.startLife();
     this.despawnAll();
   }
 
@@ -1944,6 +2047,7 @@ export class FpsSim {
     if (!this.playerAlive) return;
     this.playerHp = 0;
     this.playerAlive = false;
+    this.markDown();
     this.events.push({ kind: 'playerDown' });
   }
 

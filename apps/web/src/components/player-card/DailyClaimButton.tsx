@@ -2,16 +2,19 @@
 
 import { useState, useEffect } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
-import { X, RefreshCw } from 'lucide-react'
+import { X, RefreshCw, Coins } from 'lucide-react'
 import { useGoodDollarClaim } from '@/hooks/useGoodDollarClaim'
 import { useGoodDollarIdentity } from '@/hooks/useGoodDollarIdentity'
 import { useGBalance } from '@/hooks/useGBalance'
 
 interface Props {
   walletAddress: `0x${string}`
+  /** 'card' (default, the Bank page) or 'pill' — one compact button for the home
+   *  page's rewards dock. Same claim flow and modal either way. */
+  variant?: 'card' | 'pill'
 }
 
-export default function DailyClaimButton({ walletAddress }: Props) {
+export default function DailyClaimButton({ walletAddress, variant = 'card' }: Props) {
   const [showModal, setShowModal] = useState(false)
   const [reverifying, setReverifying] = useState(false)
 
@@ -72,9 +75,44 @@ export default function DailyClaimButton({ walletAddress }: Props) {
       })()
     : null
 
+  // The pill: one line that says what you can do right now, and does it.
+  const pill = (() => {
+    const base = 'flex items-center gap-2 pl-2 pr-3 py-1.5 rounded-lg text-[11px] font-bold uppercase tracking-wider backdrop-blur-md transition-colors'
+    const icon = (c: string) => (
+      <span className="w-6 h-6 rounded-md flex items-center justify-center shrink-0" style={{ background: `${c}22`, color: c }}><Coins size={14} /></span>
+    )
+    if (status === 'can_claim') return (
+      <motion.button onClick={() => setShowModal(true)} whileTap={{ scale: 0.97 }} className={base}
+        style={{ background: 'rgba(0,191,114,0.16)', border: '1px solid rgba(0,191,114,0.6)', color: '#5df2b0', boxShadow: '0 0 18px rgba(0,191,114,0.25)' }}>
+        {icon('#00bf72')}
+        <span>Claim daily G$</span>
+        <span className="text-white/90 normal-case tracking-normal font-black">~{entitlement}</span>
+        <span className="relative flex w-2 h-2 ml-0.5"><span className="absolute inset-0 rounded-full animate-ping" style={{ background: '#00bf72' }} /><span className="relative w-2 h-2 rounded-full" style={{ background: '#00bf72' }} /></span>
+      </motion.button>
+    )
+    if (status === 'not_whitelisted') return (
+      <button onClick={handleReverify} disabled={reverifying} className={base}
+        style={{ background: 'rgba(4,3,12,0.7)', border: '1px solid rgba(234,179,8,0.45)', color: '#eab308' }}>
+        {icon('#eab308')}{reverifying ? 'Opening…' : 'Verify to claim daily G$'}
+      </button>
+    )
+    if (status === 'error') return (
+      <button onClick={() => refresh()} className={base} style={{ background: 'rgba(4,3,12,0.7)', border: '1px solid rgba(255,255,255,0.12)', color: '#94a3b8' }}>
+        {icon('#94a3b8')}Daily G$ · retry <RefreshCw size={12} />
+      </button>
+    )
+    return (
+      <div className={base} style={{ background: 'rgba(4,3,12,0.7)', border: '1px solid rgba(255,255,255,0.1)', color: '#64748b' }}>
+        {icon('#64748b')}
+        {status === 'loading' ? 'Daily G$…' : isSuccess ? 'G$ claimed!' : nextClaimLabel ? `Daily G$ · next in ${nextClaimLabel}` : 'Daily G$ claimed'}
+      </div>
+    )
+  })()
+
   return (
     <>
-      {/* ── Card ── */}
+      {variant === 'pill' ? pill : (
+      /* ── Card ── */
       <div className="bg-valor-surface border border-valor-border rounded-xl p-4 flex flex-col gap-3">
         <div className="flex items-center justify-between">
           <div>
@@ -162,6 +200,7 @@ export default function DailyClaimButton({ walletAddress }: Props) {
           </div>
         )}
       </div>
+      )}
 
       {/* ── Confirmation modal ── */}
       <AnimatePresence>

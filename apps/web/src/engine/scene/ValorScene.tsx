@@ -28,6 +28,8 @@ import { computeEdgeArrow } from '../verb/threatArrow';
 import { useGunPrototypes, GUN_LENGTH } from './gunModels';
 import { OperatorRig, type OperatorApi } from './OperatorRig';
 import { useShaderWarmup } from './shaderWarmup';
+import { RunStatsCard } from './RunStatsCard';
+import { beaten, loadBests, saveBests, type RunCard } from '../fps/runCard';
 import { CAMPAIGN, CAMPAIGN_KEY, PROGRESS_KEY, ZONE_THEMES, themeForMission, SURVIVAL_MISSION, GAUNTLET_MISSION, ENDLESS_MISSION, SEASONAL_MISSION, survivalWaveCount, survivalWaveHp, gauntletWaveCount, gauntletWaveHp, type Mission } from '../fps/campaign';
 import {
   buildChain, generateRoom, entryCap, spawnPointFor, zForWaveStart, firstRoomOfWave, roomsForWave, ROOM_W,
@@ -119,6 +121,7 @@ function Icon({ name, size = 16 }: { name: string; size?: number }) {
     case 'crosshair': return (<svg {...s}><circle cx="12" cy="12" r="7" /><line x1="12" y1="2" x2="12" y2="5" /><line x1="12" y1="19" x2="12" y2="22" /><line x1="2" y1="12" x2="5" y2="12" /><line x1="19" y1="12" x2="22" y2="12" /><circle cx="12" cy="12" r="1.2" fill="currentColor" stroke="none" /></svg>);
     case 'rotate': return (<svg {...s}><rect x="8.5" y="3" width="7" height="18" rx="1.6" /><path d="M4.2 8.4A9 9 0 0 1 7 4.9" /><path d="M3 5l1 3.4 3.3-.8" /><path d="M19.8 15.6A9 9 0 0 1 17 19.1" /><path d="M21 19l-1-3.4-3.3.8" /></svg>);
     case 'pause': return (<svg {...s} fill="currentColor" stroke="none"><rect x="6.5" y="5" width="3.5" height="14" rx="1" /><rect x="14" y="5" width="3.5" height="14" rx="1" /></svg>);
+    case 'gear': return (<svg {...s}><circle cx="12" cy="12" r="3" /><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" /></svg>);
     default: return null;
   }
 }
@@ -481,6 +484,10 @@ const STRIDE = 0.95;
 /** Sim-seconds on the deck before a second wind puts you back up. Long enough to
  *  register that you went down, short enough that it never feels like a load. */
 const REVIVE_DELAY = 1.5;
+/** How long the death stat card stays before you respawn (wall ms), and how long
+ *  before a tap can skip it. */
+const DEATH_CARD_MS = 5000;
+const DEATH_SKIP_GUARD_MS = 700;
 
 // The mission compound is data now (engine/fps/campaign.ts). The scene runs ONE
 // Mission at a time, loaded from CAMPAIGN[missionIndex]; completing it advances.
@@ -749,6 +756,14 @@ interface Hud {
   briefing: HTMLDivElement | null;
   complete: HTMLDivElement | null;
   perf: HTMLDivElement | null;
+  /** The run's stat card, built on demand by FpsWorld (pause + death). */
+  runCard: (() => RunCard) | null;
+  /** Set by the page: open the death card (ms = until auto-respawn), or close it. */
+  showDeathCard: ((card: RunCard | null, ms?: number) => void) | null;
+  /** The player tapped the death card: respawn now. */
+  deathSkip: boolean;
+  /** Set by the page: the Survival / Gauntlet run-over screen's card. */
+  showEndCard: ((card: RunCard | null) => void) | null;
   lockReticle: HTMLDivElement | null; // bracket drawn over the locked-on enemy
   adsBtn: HTMLDivElement | null;      // mobile ADS toggle, lit while aiming
   crouchBtn: HTMLDivElement | null;   // mobile crouch toggle, lit while crouched
@@ -969,6 +984,7 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
    * rooms they had cleared inside it are re-run but every earlier wave stands.
    */
   function restartWave(wave: number) {
+    closeDeathCard();
     holsterWeapon();               // pick the rifle back up
     // Both second winds come back with the wave — they are per attempt at it, not
     // per run, or a long run would spend them in wave 1 and never see them again.
@@ -1728,6 +1744,7 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
     w.__valorKit = () => { const sn = sim.snapshot(); return { armor: sn.armor, plates: sn.platesSpare, grenades: sn.grenades, drops: sn.drops.length, live: sn.liveGrenades.length, kills: sn.stats.kills }; };
     w.__valorFeet = () => ({ ...jumpState.current, vis: feetVis.current });
     w.__valorSkipBriefing = () => { briefingUntil.current = 0; };
+    w.__valorCompleteOp = () => { completeAt.current = sim.time; completeWallAt.current = performance.now(); }; // probe: clear the op now (debrief)
     w.__valorXp = () => ({ careerXp: careerXp.current, rank: rankForXp(careerXp.current), intoRank: xpIntoRank(careerXp.current) });
     w.__valorStory = () => ({ fired: [...storyFired.current], queued: voQueue.current.length });
     w.__valorRig = (i = 0) => rigApis.current[i]?.debug() ?? null;
@@ -1842,7 +1859,65 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
       const v = Number(window.localStorage.getItem(XP_KEY));
       if (Number.isFinite(v) && v > 0) careerXp.current = v;
     } catch { /* private mode */ }
+    if (xpAtStart.current === null) xpAtStart.current = careerXp.current;
   }, [accountRank, accountXp]);
+
+  // ── The run's stat card (death screen + pause menu) ──
+  // Bests are per scope and compared against what stood when this fight began
+  // (see engine/fps/runCard), so a pause that saves never steals the death card's badge.
+  const xpAtStart = useRef<number | null>(null);
+  const bestsScope = mission.endless ? `endless:${mission.name}` : survival ? (mission.gauntlet ? 'gauntlet' : 'survival') : `op:${mission.name}`;
+  const bestsAtStart = useMemo(() => loadBests(bestsScope), [bestsScope]);
+  /** Wall-clock deadline of the death card (0 = not showing). */
+  const deathUntil = useRef(0);
+  const deathOpenedAt = useRef(0);
+  function buildRunCard(): RunCard {
+    const stats = sim.runStats();
+    let progress: string | null = null;
+    let wave: number | null = null;
+    if (endless) {
+      const c = chain.current;
+      wave = c.wave;
+      progress = `WAVE ${c.wave} · ROOM ${Math.max(1, c.cursor - firstRoomOfWave(c.wave) + 1)}`;
+    } else if (survival) {
+      wave = Math.max(0, survWave.current);
+      progress = wave > 0 ? `WAVE ${wave}` : null;
+    } else if (OBJECTIVES.length > 0) {
+      progress = `OBJECTIVE ${Math.min(objective.current + 1, OBJECTIVES.length)} / ${OBJECTIVES.length}`;
+    }
+    const xp = careerXp.current;
+    const card: RunCard = {
+      stats, progress, wave,
+      xpEarned: Math.max(0, Math.round(xp - (xpAtStart.current ?? xp))),
+      rank: rankForXp(xp), xpInto: xpIntoRank(xp), xpBar: xpBarSize(xp),
+      newBests: beaten(bestsAtStart, stats, wave),
+    };
+    saveBests(bestsScope, stats, wave);
+    return card;
+  }
+  useEffect(() => {
+    hud.current.runCard = buildRunCard;
+    return () => { hud.current.runCard = null; };
+  });
+  /** Final down (campaign / endless): the card, and the respawn deadline. */
+  function openDeathCard() {
+    deathOpenedAt.current = performance.now();
+    deathUntil.current = deathOpenedAt.current + DEATH_CARD_MS;
+    hud.current.deathSkip = false;
+    hud.current.showDeathCard?.(buildRunCard(), DEATH_CARD_MS);
+  }
+  /** True once the card has run out, or was tapped (after a short guard, so a
+   *  fire-button tap that was already in flight can't skip it unread). */
+  function deathCardDone(): boolean {
+    const wall = performance.now();
+    if (wall >= deathUntil.current) return true;
+    return hud.current.deathSkip && wall - deathOpenedAt.current > DEATH_SKIP_GUARD_MS;
+  }
+  function closeDeathCard() {
+    deathUntil.current = 0;
+    hud.current.deathSkip = false;
+    hud.current.showDeathCard?.(null);
+  }
 
   const tmp = useMemo(() => new THREE.Vector3(), []);
   const tmp2 = useMemo(() => new THREE.Vector3(), []);
@@ -2596,7 +2671,9 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
           paintRefills();
         } else {
           reviveAt.current = 0;
-          showDown('DOWN', '#ff5a47');
+          // Campaign / Endless show the stat card instead (see openDeathCard);
+          // Survival has its own run-over screen on top of this.
+          if (survival) showDown('DOWN', '#ff5a47');
           // Record the death — only a FINAL one. In campaign this writes the loss;
           // firing it on a death you got back up from would log a loss for an op
           // you may still go on to clear.
@@ -3128,6 +3205,7 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
           if (hud.current.survEndText) hud.current.survEndText.textContent =
             `you held ${Math.max(0, survWave.current - 1)} wave${survWave.current === 2 ? '' : 's'} · ${snap.stats.kills} down`;
         }
+        hud.current.showEndCard?.(buildRunCard());
       }
       if (waypointRef.current) waypointRef.current.visible = false;
       pumpStory(now);
@@ -3341,13 +3419,12 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
         if (hud.current.waveDone) hud.current.waveDone.style.opacity = '0';
         const st = sim.snapshot().stats;
         endlessOpts?.onDeath?.(c.wave, { kills: st.kills, headshots: st.headshots });
-        respawnAt.current = performance.now() + 2400;
-        if (hud.current.down) hud.current.down.style.opacity = '1';
+        respawnAt.current = performance.now() + DEATH_CARD_MS;
+        openDeathCard();
       }
-      if (c.dying && performance.now() >= respawnAt.current) {
+      if (c.dying && deathCardDone()) {
         c.dying = false;
         respawnAt.current = 0;
-        if (hud.current.down) hud.current.down.style.opacity = '0';
         restartWave(c.wave);
       }
 
@@ -3464,8 +3541,11 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
         hostageRef.current.visible = false;
       }
     }
-    // DOWN or COMPLETE → restart the operation after a beat
-    if (!snap.playerAlive && reviveAt.current === 0 && now - downAt.current > 2.2) restartMission();
+    // DOWN → the stat card for DEATH_CARD_MS (tap skips), then restart the op.
+    if (!snap.playerAlive && reviveAt.current === 0) {
+      if (deathUntil.current === 0) openDeathCard();
+      else if (deathCardDone()) restartMission();
+    }
     // MISSION COMPLETE holds for a beat, then hands off to the debrief interstitial.
     if (completeAt.current > 0 && performance.now() - completeWallAt.current > 2200 && !advanced.current) {
       advanced.current = true;
@@ -4020,6 +4100,7 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
   }
 
   function restartMission() {
+    closeDeathCard();
     holsterWeapon();               // pick the rifle back up
     // A fresh attempt gets a fresh second wind.
     refills.current = REFILLS;
@@ -4523,8 +4604,8 @@ export interface OpReward {
  * op they just finished, or EXIT to the Operations board. On the last op it
  * becomes the campaign's ending instead.
  */
-function MissionDebrief({ mode, cleared, next, reward, onDeploy, onRetry, onExit }: {
-  mode: 'next' | 'finale'; cleared: Mission; next: Mission | null; reward: OpReward | null;
+function MissionDebrief({ mode, cleared, next, reward, card, onDeploy, onRetry, onExit }: {
+  mode: 'next' | 'finale'; cleared: Mission; next: Mission | null; reward: OpReward | null; card: RunCard | null;
   onDeploy: () => void; onRetry: () => void; onExit: () => void;
 }) {
   const btn = (color: string): React.CSSProperties => ({
@@ -4532,8 +4613,8 @@ function MissionDebrief({ mode, cleared, next, reward, onDeploy, onRetry, onExit
     color, fontFamily: 'inherit', fontSize: 12, letterSpacing: 3, padding: '11px 22px', borderRadius: 5,
   });
   return (
-    <div style={{ position: 'absolute', inset: 0, zIndex: 40, background: 'rgba(3,6,10,.97)', color: '#e9edf2', fontFamily: UI_FONT, cursor: 'auto', pointerEvents: 'auto', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '30px 24px' }}>
-      <div style={{ maxWidth: 620, textAlign: 'center' }}>
+    <div style={{ position: 'absolute', inset: 0, zIndex: 40, background: 'rgba(3,6,10,.97)', color: '#e9edf2', fontFamily: UI_FONT, cursor: 'auto', pointerEvents: 'auto', display: 'flex', overflowY: 'auto', padding: '24px 16px' }}>
+      <div style={{ maxWidth: 620, textAlign: 'center', margin: 'auto' }}>
         {/* The REAL, server-confirmed reward for the op just cleared. A rank-up / G$
             line only appears when the server actually credited it. */}
         {reward && (
@@ -4549,6 +4630,7 @@ function MissionDebrief({ mode, cleared, next, reward, onDeploy, onRetry, onExit
         )}
         {mode === 'finale' ? (
           <>
+            {card && <div style={{ display: 'flex', justifyContent: 'center', marginBottom: 24 }}><RunStatsCard card={card} hideXp /></div>}
             <div style={{ fontSize: 13, letterSpacing: 8, color: '#9fb4c8' }}>THE FIRE IS OUT</div>
             <div style={{ fontSize: 48, fontWeight: 800, letterSpacing: 5, margin: '10px 0', color: '#ff5a47' }}>VALOR IS DEAD</div>
             <div style={{ fontSize: 14, color: '#c6b4ae', letterSpacing: 1, lineHeight: 1.6 }}>You walked all the way into the dark and out the other side. The radio is quiet now. Ashfall can begin again.</div>
@@ -4560,7 +4642,9 @@ function MissionDebrief({ mode, cleared, next, reward, onDeploy, onRetry, onExit
         ) : (
           <>
             <div style={{ fontSize: 12, letterSpacing: 6, color: '#5fe0a8' }}>{cleared.name} · CLEARED</div>
-            <div style={{ width: 60, height: 1, background: '#2a3440', margin: '18px auto' }} />
+            {/* How the op you just cleared went, before the story of the next. */}
+            {card && <div style={{ display: 'flex', justifyContent: 'center', marginTop: 14 }}><RunStatsCard card={card} hideXp /></div>}
+            <div className="vrs-pgap" style={{ width: 60, height: 1, background: '#2a3440', margin: '18px auto' }} />
             <div style={{ fontSize: 12, letterSpacing: 6, color: '#37d0e0' }}>{next?.op}</div>
             <div style={{ fontSize: 34, fontWeight: 800, letterSpacing: 3, margin: '8px 0 14px' }}>{next?.name}</div>
             <div style={{ fontSize: 15, color: '#c7d2dc', letterSpacing: 0.3, lineHeight: 1.7 }}>{next?.story ?? next?.brief}</div>
@@ -4642,8 +4726,9 @@ function SurvivalRearmControls({ walletAddress }: { walletAddress: string }) {
   // Down → offer REVIVE above the survEnd overlay (z50 > survEnd's z40).
   if (hud.survOver) {
     return (
-      <div style={{ position: 'absolute', inset: 0, zIndex: 50, display: 'flex', alignItems: 'flex-start', justifyContent: 'center', pointerEvents: 'none' }}>
-        <div style={{ marginTop: '58vh', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 8 }}>
+      // At the bottom edge: the overrun screen's stat card fills the middle.
+      <div style={{ position: 'absolute', inset: 0, zIndex: 50, display: 'flex', alignItems: 'flex-end', justifyContent: 'center', pointerEvents: 'none' }}>
+        <div style={{ marginBottom: 16, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 8 }}>
           {chip(busy ? 'REVIVING…' : `REVIVE — ${rearmCostPreview('revive', hud.wave)} G$`, 'revive', '#5fe0a8')}
           {msg && <div style={{ fontSize: 11, color: '#9fb4c8', letterSpacing: 1 }}>{msg}</div>}
         </div>
@@ -4851,6 +4936,7 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
     slotCard: [], slotAmmo: [], slotMode: [], slotReload: [], dockPlate: null, dockPlateCount: null, dockPlateFill: null, dockNade: null, dockNadeCount: null, nadeBtn: null, armorP1: null, armorP2: null,
     barRoot: [], barTrail: [], barFill: [],
     objText: null, survEnd: null, survEndText: null, waveHud: null, waveLabel: null, waveRooms: null, waveDone: null, waveDoneText: null, waveDoneSub: null, objArrow: null, briefing: null, complete: null, perf: null,
+    runCard: null, showDeathCard: null, deathSkip: false, showEndCard: null,
     lockReticle: null,
     adsBtn: null,
     crouchBtn: null,
@@ -4991,6 +5077,7 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
   // ── Between-mission debrief: clear an op → story of the next → deploy/retry/exit ──
   const clearComplete = () => { if (hud.current.complete) hud.current.complete.style.opacity = '0'; };
   const handleComplete = (stats: { kills: number; headshots: number }) => {
+    setEndCard(hud.current.runCard?.() ?? null); // the op you just cleared, on the debrief
     unlock(missionIndex + 1); // the next op is unlocked the moment this one is cleared
     const last = missionIndex >= CAMPAIGN.length - 1;
     if (last) setCampaignDone(true);
@@ -5119,6 +5206,19 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
   }, [setView]);
   // Pause menu page: the main actions, or the settings panel.
   const [pauseView, setPauseView] = useState<'main' | 'settings'>('main');
+  // The run's stat card: on the death screen (with the respawn countdown) and at
+  // the top of the pause menu. FpsWorld builds it; see engine/fps/runCard.
+  const [deathCard, setDeathCard] = useState<{ card: RunCard; ms: number; at: number } | null>(null);
+  const [pauseCard, setPauseCard] = useState<RunCard | null>(null);
+  /** The run's card on an end screen: the op debrief, or Survival / Gauntlet overrun. */
+  const [endCard, setEndCard] = useState<RunCard | null>(null);
+  useEffect(() => {
+    hud.current.showDeathCard = (card, ms = DEATH_CARD_MS) => setDeathCard(card ? { card, ms, at: performance.now() } : null);
+    hud.current.showEndCard = setEndCard;
+    return () => { hud.current.showDeathCard = null; hud.current.showEndCard = null; };
+  }, []);
+  // A new fight never inherits the last one's card.
+  useEffect(() => { setDeathCard(null); setEndCard(null); }, [mode, missionIndex, runNonce]);
   /** Which equipment is on, for the Settings toggles (read from the fight on pause). */
   const [equipOn, setEquipOn] = useState<Attachment[]>([]);
   // Mobile HUD layout (positions / sizes / opacity), editable from SETTINGS.
@@ -5237,6 +5337,7 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
   // so an accidental open is a one-tap RESUME away (unlike the old exit-to-OPS button).
   const openPause = () => {
     setEquipOn([...hud.current.activeAttachments]);
+    setPauseCard(hud.current.runCard?.() ?? null);
     setPauseView('main'); setPaused(true); try { document.exitPointerLock?.(); } catch { /* ignore */ }
   };
   const resume = () => setPaused(false);
@@ -5622,7 +5723,28 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
           <div key={i} ref={(r) => { hud.current.arrows[i] = r; }} style={{ position: 'absolute', opacity: 0, color: '#ff5a3a', fontSize: 24, pointerEvents: 'none', textShadow: '0 0 5px #000', transition: 'opacity .12s' }}>▲</div>
         ))}
 
-        {/* DOWN */}
+        {/* The death card: the run's stats while you wait to respawn. Tap = respawn now. */}
+        {deathCard && (
+          <div
+            onPointerDown={(e) => { e.stopPropagation(); hud.current.deathSkip = true; }}
+            onTouchStart={(e) => { e.stopPropagation(); hud.current.deathSkip = true; }}
+            style={{ position: 'absolute', inset: 0, zIndex: 40, pointerEvents: 'auto', cursor: 'pointer', display: 'flex', overflowY: 'auto', background: 'radial-gradient(ellipse at 50% 40%, rgba(40,4,4,.82), rgba(6,2,3,.94))', fontFamily: UI_FONT, color: '#e9edf2', animation: 'valorFadeIn .35s ease-out' }}>
+            <style>{'@keyframes valorFadeIn{from{opacity:0}to{opacity:1}}@keyframes valorDrain{from{transform:scaleX(1)}to{transform:scaleX(0)}}'}</style>
+            <div style={{ margin: 'auto', padding: '16px', width: '100%', display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
+              <RunStatsCard card={deathCard.card} title="DOWN" titleColor="#ff5a47" />
+              <div style={{ width: 'min(560px, calc(100vw - 32px))', marginTop: 14 }}>
+                <div style={{ height: 3, borderRadius: 2, background: 'rgba(255,255,255,.1)', overflow: 'hidden' }}>
+                  <div key={deathCard.at} style={{ height: '100%', background: '#ff5a47', transformOrigin: 'left', animation: `valorDrain ${deathCard.ms}ms linear forwards` }} />
+                </div>
+                <div style={{ fontSize: 11, letterSpacing: 2, color: '#9fb4c8', textAlign: 'center', marginTop: 8 }}>
+                  {mode === 'endless' ? 'BACK TO THE START OF THE WAVE' : 'RESTARTING THE OP'} · {isTouch ? 'TAP' : 'CLICK'} TO RESPAWN NOW
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* DOWN (Survival's beat before its run-over screen; second wind) */}
         <div ref={(r) => { hud.current.down = r; }} style={{ position: 'absolute', inset: 0, opacity: 0, pointerEvents: 'none', display: 'flex', alignItems: 'center', justifyContent: 'center', background: 'rgba(24,0,0,.5)', color: '#ff5a47', fontSize: 46, fontWeight: 800, letterSpacing: 8 }}>DOWN</div>
 
         {/* objective banner (top-centre) */}
@@ -5677,7 +5799,8 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
           <div style={{ fontSize: 13, letterSpacing: 8, color: '#c98' }}>THE KILL-HOUSE</div>
           <div style={{ fontSize: 44, fontWeight: 800, letterSpacing: 4, margin: '8px 0', color: '#ff5a47' }}>OVERRUN</div>
           <div ref={(r) => { hud.current.survEndText = r; }} style={{ fontSize: 14, color: '#e6c2bc', letterSpacing: 1 }}>you held 0 waves</div>
-          <div style={{ display: 'flex', gap: 12, marginTop: 26 }}>
+          {endCard && <div className="vrs-pgap" style={{ marginTop: 18 }}><RunStatsCard card={endCard} /></div>}
+          <div className="vrs-pgap" style={{ display: 'flex', gap: 12, marginTop: 26 }}>
             <button onClick={() => { if (hud.current.survEnd) { hud.current.survEnd.style.opacity = '0'; hud.current.survEnd.style.pointerEvents = 'none'; } setRunNonce((n) => n + 1); }} style={{ pointerEvents: 'inherit', cursor: 'pointer', background: 'transparent', border: '1px solid #ff8a7a', color: '#ff8a7a', fontFamily: 'inherit', fontSize: 13, letterSpacing: 3, padding: '10px 20px', borderRadius: 5 }}>{iconRow('refresh', 'AGAIN', 14)}</button>
             <button onClick={() => { if (hud.current.survEnd) { hud.current.survEnd.style.opacity = '0'; hud.current.survEnd.style.pointerEvents = 'none'; } setSelect(true); }} style={{ pointerEvents: 'inherit', cursor: 'pointer', background: 'transparent', border: '1px solid #9fb4c8', color: '#9fb4c8', fontFamily: 'inherit', fontSize: 13, letterSpacing: 3, padding: '10px 20px', borderRadius: 5 }}>{iconRow('menu', 'OPERATIONS', 14)}</button>
           </div>
@@ -5687,7 +5810,7 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
         {/* Prestige Gauntlet run token + ranked result (B2) */}
         {walletAddress && <GauntletRunController walletAddress={walletAddress} />}
         {/* C4 · pause menu — deliberate, non-destructive, works in every mode */}
-        {paused && !selectOpen && !debrief && !editingLayout && (
+        {paused && !selectOpen && !debrief && !editingLayout && (<>
           // Scrolls on a short landscape phone; the inner margin:auto keeps it centred
           // when it fits (justify-content:center would clip the top instead).
           <div style={{ position: 'absolute', inset: 0, zIndex: 46, background: 'rgba(3,6,10,.9)', display: 'flex', overflowY: 'auto', fontFamily: UI_FONT, color: '#e9edf2', pointerEvents: 'auto', cursor: 'auto', touchAction: 'pan-y' }}>
@@ -5708,11 +5831,13 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
             />
           ) : (<>
             <div style={{ fontSize: 12, letterSpacing: 8, color: '#37d0e0' }}>PAUSED</div>
-            <div style={{ fontSize: 30, fontWeight: 800, letterSpacing: 3, margin: '10px 0 4px' }}>
+            <div className="vrs-ptitle" style={{ fontSize: 30, fontWeight: 800, letterSpacing: 3, margin: '10px 0 4px' }}>
               {mode === 'endless' ? mission.name : mode === 'gauntlet' ? 'THE GAUNTLET' : mode === 'survival' ? 'THE KILL-HOUSE' : mission.name}
             </div>
             <div style={{ fontSize: 12, color: '#6f7d8c', letterSpacing: 1 }}>{mode === 'campaign' ? `OP ${missionIndex + 1} / ${CAMPAIGN.length}` : mode === 'endless' ? (seasonal ? 'SEASONAL' : 'ENDLESS') : mode === 'gauntlet' ? 'RANKED' : 'ENDLESS'}</div>
-            <div style={{ display: 'flex', gap: 12, marginTop: 26, flexWrap: 'wrap', justifyContent: 'center' }}>
+            {/* What you've done so far this run — the buttons sit below it. */}
+            {pauseCard && <div className="vrs-pgap" style={{ marginTop: 18, width: '100%', display: 'flex', justifyContent: 'center' }}><RunStatsCard card={pauseCard} /></div>}
+            <div className="vrs-pgap" style={{ display: 'flex', gap: 12, marginTop: pauseCard ? 20 : 26, flexWrap: 'wrap', justifyContent: 'center' }}>
               <button onClick={resume} style={{ ...btnC4('#37d0e0'), background: 'rgba(55,208,224,.12)', fontWeight: 700 }}>{iconRow('play', 'RESUME', 13)}</button>
               <button onClick={restartFromPause} style={btnC4('#9fb4c8')}>{iconRow('refresh', 'RESTART', 14)}</button>
               <button onClick={exitToOps} style={btnC4('#6f7d8c')}>{iconRow('menu', 'OPERATIONS', 14)}</button>
@@ -5724,14 +5849,19 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
                 </button>
               )}
             </div>
-            {/* Graphics, aim speeds and the button layout live one tap away; the
-                values are live, so RESUME straight from there tests them at once. */}
-            <button onClick={() => setPauseView('settings')} style={{ ...btnC4('#37d0e0'), marginTop: 18, padding: '8px 18px', fontSize: 12, letterSpacing: 2 }}>SETTINGS</button>
-            <div style={{ fontSize: 11, color: '#4a5763', letterSpacing: 1, marginTop: 18 }}>{isTouch ? 'tap RESUME to return to the fight' : 'ESC resumes · this pause is safe, nothing is lost'}</div>
+            <div className="vrs-hide-short" style={{ fontSize: 11, color: '#4a5763', letterSpacing: 1, marginTop: 18 }}>{isTouch ? 'tap RESUME to return to the fight' : 'ESC resumes · this pause is safe, nothing is lost'}</div>
           </>)}
           </div>
           </div>
-        )}
+          {/* Settings: a gear pinned to the corner, outside the scroll, so the whole
+              menu fits on a phone without scrolling to find it. */}
+          {pauseView === 'main' && (
+            <button onClick={() => setPauseView('settings')} title="Settings" aria-label="Settings"
+              style={{ position: 'absolute', right: 16, bottom: 14, zIndex: 47, width: 44, height: 44, display: 'flex', alignItems: 'center', justifyContent: 'center', borderRadius: 10, background: 'rgba(55,208,224,.10)', border: '1px solid #37d0e0', color: '#37d0e0', cursor: 'pointer', pointerEvents: 'auto' }}>
+              <Icon name="gear" size={22} />
+            </button>
+          )}
+        </>)}
         {editingLayout && (
           <ControlLayoutEditor
             initial={layout}
@@ -5746,6 +5876,7 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
             cleared={CAMPAIGN[Math.min(missionIndex, CAMPAIGN.length - 1)]}
             next={debrief === 'next' ? CAMPAIGN[missionIndex + 1] : null}
             reward={lastReward}
+            card={endCard}
             onDeploy={deployNext}
             onRetry={retryMission}
             onExit={exitHome}
