@@ -17,6 +17,7 @@ import {
   FpsSim, FPS_TUNING,
   xpForKill, rankForXp, xpIntoRank, xpBarSize, rankUpsBetween, gReward, careerXpFor, XP_REWARD, rayAABB, aabbOfCover, slideMove, type FpsInput, type Vec3, type CoverBox, type Rank, type Attachment,
 } from '../fps';
+import type { KitCarry } from '../fps/FpsSim';
 import { RANK_COLORS } from '../../lib/constants';
 import { linesFor, SPEAKER_META, type PresenceLine, type PresenceTrigger } from '../story/presence';
 import { GUN_FEEL } from '../combat/GunFeel';
@@ -833,12 +834,15 @@ function PerfHud({ hud }: { hud: React.MutableRefObject<Hud> }) {
   return null;
 }
 
-function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, onComplete, onDeath, pausedRef, gateRef, accountRank, accountXp, equippedGun, equippedSidearm, onLoadout, equippedAmmo, equippedMods, fieldKit, endlessOpts, coop, supplies, onSupplyUsed }: {
+function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, onComplete, carryIn, onDeath, pausedRef, gateRef, accountRank, accountXp, equippedGun, equippedSidearm, onLoadout, equippedAmmo, equippedMods, fieldKit, endlessOpts, coop, supplies, onSupplyUsed }: {
   hud: React.MutableRefObject<Hud>; controls: React.MutableRefObject<Controls>;
   // lowSpec = touch device (drives touch input/aim-assist). lightFx = drop the
   // expensive postprocessing. minimal = the aggressive tier for a struggling
   // desktop/laptop: also kills shadows + set-dressing (mobile never sets this).
-  audio: FpsAudio; lowSpec: boolean; lightFx: boolean; minimal: boolean; mission: Mission; onComplete: (stats: { kills: number; headshots: number }) => void;
+  audio: FpsAudio; lowSpec: boolean; lightFx: boolean; minimal: boolean; mission: Mission; onComplete: (stats: { kills: number; headshots: number; kit?: KitCarry }) => void;
+  /** Campaign: the kit (armor, free pickups) walking in from the op just cleared.
+   *  Set only by DEPLOY NEXT; a retry or a fresh pick starts with nothing. */
+  carryIn?: React.MutableRefObject<KitCarry | null>;
   // Fires once per death, just before the op auto-restarts. The scene records the loss
   // (campaign only). Omitted where losses aren't recorded (/dev/verb).
   onDeath?: (stats: { kills: number; headshots: number }) => void;
@@ -1018,6 +1022,11 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
     return spawnPointFor(zForWaveStart(wave, endlessOpts?.seed ?? 1));
   }, [endless, mission.start, endlessOpts?.startWave, endlessOpts?.seed]);
 
+  // The carried kit is read by the sim below and dropped once this fight has
+  // really mounted (not at render: a render that suspends re-runs the memo), so a
+  // later retry / restart / pick from the board starts from nothing.
+  useEffect(() => { if (carryIn) carryIn.current = null; }, [carryIn]);
+
   const sim = useMemo(() => {
     // The op's issued kit (e.g. NVG in the Rift) plus the player's chosen field kit.
     const attachments = [...new Set([...(mission.attachments ?? []), ...(fieldKit ?? [])])];
@@ -1025,6 +1034,9 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
       loadout: LOADOUT, attachments, ammoId: equippedAmmo, gunMods: equippedMods, enemies: ENEMIES, cover: COLLIDERS, hostage: mission.hostage, respawnEnabled: false,
       supplies: kitEnabled ? suppliesAtStart.current : undefined,
     });
+    // Cleared the last op and deployed straight into this one: you're still
+    // wearing your plates. (Was: every op started at 0 armor, which read as a reset.)
+    if (kitEnabled && carryIn?.current) s.applyCarry(carryIn.current);
     s.setAllActive(false); // rooms start dormant; breaching each one wakes it
     if (kitEnabled && suppliesAtStart.current) suppliesLoaded.current = true;
     if (endless) {
@@ -3470,7 +3482,7 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
     if (completeAt.current > 0 && performance.now() - completeWallAt.current > 2200 && !advanced.current) {
       advanced.current = true;
       const st = sim.snapshot().stats;
-      onComplete({ kills: st.kills, headshots: st.headshots }); // per-run performance → capped skill bonus
+      onComplete({ kills: st.kills, headshots: st.headshots, kit: sim.kitCarry() }); // per-run performance → capped skill bonus
     }
 
     updateHud(snap);
@@ -4989,8 +5001,12 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
   };
 
   // ── Between-mission debrief: clear an op → story of the next → deploy/retry/exit ──
+  // Armor + free pickups carried from a cleared op into the next (DEPLOY only).
+  const lastKit = useRef<KitCarry | null>(null);
+  const kitCarryIn = useRef<KitCarry | null>(null);
   const clearComplete = () => { if (hud.current.complete) hud.current.complete.style.opacity = '0'; };
-  const handleComplete = (stats: { kills: number; headshots: number }) => {
+  const handleComplete = (stats: { kills: number; headshots: number; kit?: KitCarry }) => {
+    lastKit.current = stats.kit ?? null;
     unlock(missionIndex + 1); // the next op is unlocked the moment this one is cleared
     const last = missionIndex >= CAMPAIGN.length - 1;
     if (last) setCampaignDone(true);
@@ -5014,6 +5030,7 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
     onOpFailed?.(stats);
   };
   const deployNext = () => {
+    kitCarryIn.current = lastKit.current; // walk into the next op wearing what you had
     const next = Math.min(CAMPAIGN.length - 1, missionIndex + 1);
     try { window.localStorage.setItem(CAMPAIGN_KEY, String(next)); } catch { /* ignore */ }
     clearComplete(); setDebrief(null); menuOpenRef.current = false;
@@ -5451,7 +5468,7 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
         <AdaptiveDpr />
         {perfOn && <PerfHud hud={hud} />}
         <Suspense fallback={null}>
-          <FpsWorld key={`${mode}-${missionIndex}-${runNonce}`} hud={hud} controls={controls} audio={audio} lowSpec={isTouch} lightFx={lightFx} minimal={minimal} mission={mission} onComplete={handleComplete} onDeath={handleDeath} pausedRef={menuOpenRef} gateRef={gateRef} accountRank={accountRank} accountXp={accountXp} equippedGun={equippedGun} equippedSidearm={equippedSidearm} equippedAmmo={equippedAmmo} equippedMods={equippedMods} fieldKit={fieldKit} endlessOpts={mode === 'endless' ? endless : undefined} coop={mode === 'endless' ? coop : undefined} supplies={supplies} onSupplyUsed={onSupplyUsed} onLoadout={setDockGuns} />
+          <FpsWorld key={`${mode}-${missionIndex}-${runNonce}`} hud={hud} controls={controls} audio={audio} lowSpec={isTouch} lightFx={lightFx} minimal={minimal} mission={mission} onComplete={handleComplete} carryIn={kitCarryIn} onDeath={handleDeath} pausedRef={menuOpenRef} gateRef={gateRef} accountRank={accountRank} accountXp={accountXp} equippedGun={equippedGun} equippedSidearm={equippedSidearm} equippedAmmo={equippedAmmo} equippedMods={equippedMods} fieldKit={fieldKit} endlessOpts={mode === 'endless' ? endless : undefined} coop={mode === 'endless' ? coop : undefined} supplies={supplies} onSupplyUsed={onSupplyUsed} onLoadout={setDockGuns} />
         </Suspense>
       </Canvas>
 

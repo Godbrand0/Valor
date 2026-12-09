@@ -129,6 +129,9 @@ export interface FpsInput {
   wantGrenade?: boolean;
 }
 
+/** Kit that carries from a cleared campaign op into the next (see FpsSim.kitCarry). */
+export interface KitCarry { armor: number; freePlates: number; freeGrenades: number }
+
 /** Something a killed enemy dropped, lying on the floor until you walk over it. */
 export interface Drop { id: number; kind: 'plate' | 'grenade'; x: number; z: number; until: number }
 
@@ -525,10 +528,32 @@ export class FpsSim {
     if (opts.supplies) this.setSupplies(opts.supplies.plates, opts.supplies.grenades);
   }
 
-  /** Load bought supplies (capped to what can be carried); all count as paid stock. */
+  /** Load bought supplies (capped to what can be carried) as paid stock. Free
+   *  pickups already in the pouch (carried in from the last op) stay on top. */
   setSupplies(plates: number, grenades: number): void {
-    this.platesSpare = this.platesStock = Math.max(0, Math.min(FPS_TUNING.ARMOR.CARRY, Math.floor(plates)));
-    this.grenades = this.grenadesStock = Math.max(0, Math.min(FPS_TUNING.GRENADE_CARRY, Math.floor(grenades)));
+    const freePlates = Math.max(0, this.platesSpare - this.platesStock);
+    const freeNades = Math.max(0, this.grenades - this.grenadesStock);
+    this.platesStock = Math.max(0, Math.min(FPS_TUNING.ARMOR.CARRY, Math.floor(plates)));
+    this.grenadesStock = Math.max(0, Math.min(FPS_TUNING.GRENADE_CARRY, Math.floor(grenades)));
+    this.platesSpare = Math.min(FPS_TUNING.ARMOR.CARRY, this.platesStock + freePlates);
+    this.grenades = Math.min(FPS_TUNING.GRENADE_CARRY, this.grenadesStock + freeNades);
+  }
+
+  /** What walks out of a cleared op into the next one: the armor you're wearing
+   *  and the free pickups in your pouch. (Bought stock is re-read from the server.) */
+  kitCarry(): KitCarry {
+    return {
+      armor: this.armor,
+      freePlates: Math.max(0, this.platesSpare - this.platesStock),
+      freeGrenades: Math.max(0, this.grenades - this.grenadesStock),
+    };
+  }
+
+  /** Start this op wearing the last one's kit (campaign: clear → deploy next). */
+  applyCarry(c: KitCarry): void {
+    this.armor = Math.max(0, Math.min(FPS_TUNING.ARMOR.MAX, c.armor));
+    this.platesSpare = Math.min(FPS_TUNING.ARMOR.CARRY, this.platesSpare + Math.max(0, Math.floor(c.freePlates)));
+    this.grenades = Math.min(FPS_TUNING.GRENADE_CARRY, this.grenades + Math.max(0, Math.floor(c.freeGrenades)));
   }
 
   /**
