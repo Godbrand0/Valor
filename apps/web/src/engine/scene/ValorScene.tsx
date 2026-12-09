@@ -4612,45 +4612,48 @@ function MissionDebrief({ mode, cleared, next, reward, card, onDeploy, onRetry, 
     pointerEvents: 'auto', cursor: 'pointer', background: 'transparent', border: `1px solid ${color}`,
     color, fontFamily: 'inherit', fontSize: 12, letterSpacing: 3, padding: '11px 22px', borderRadius: 5,
   });
+  // One screen, no scrolling: what you got, how it went, what's next, and go.
+  // The next op's long story lives in its own briefing when it starts; here it's
+  // just the name and a one-line brief.
+  const chip = (text: string, color: string) => (
+    <span style={{ fontSize: 11, letterSpacing: 2, fontWeight: 700, color, padding: '3px 9px', borderRadius: 999, border: `1px solid ${color}55`, background: `${color}14`, whiteSpace: 'nowrap' }}>{text}</span>
+  );
+  const rewards = reward && (
+    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', justifyContent: 'center' }}>
+      {chip(`+${reward.xpAwarded} XP`, '#5fe0a8')}
+      {reward.bountyAwarded > 0 && chip(`${reward.firstClear ? 'FIRST CLEAR' : 'BOUNTY'} +${reward.bountyAwarded} G$`, '#ffcf5f')}
+      {reward.rankedUp && reward.newRank && chip(`RANK UP → ${reward.newRank.toUpperCase()} +${reward.gAwarded} G$`, '#37d0e0')}
+    </div>
+  );
   return (
-    <div style={{ position: 'absolute', inset: 0, zIndex: 40, background: 'rgba(3,6,10,.97)', color: '#e9edf2', fontFamily: UI_FONT, cursor: 'auto', pointerEvents: 'auto', display: 'flex', overflowY: 'auto', padding: '24px 16px' }}>
-      <div style={{ maxWidth: 620, textAlign: 'center', margin: 'auto' }}>
-        {/* The REAL, server-confirmed reward for the op just cleared. A rank-up / G$
-            line only appears when the server actually credited it. */}
-        {reward && (
-          <div style={{ marginBottom: 22 }}>
-            <div style={{ fontSize: 14, letterSpacing: 3, color: '#5fe0a8', fontWeight: 700 }}>+{reward.xpAwarded} XP</div>
-            {reward.bountyAwarded > 0 && (
-              <div style={{ fontSize: 12, letterSpacing: 2, color: '#ffcf5f', marginTop: 7 }}>{reward.firstClear ? 'FIRST CLEAR BONUS' : 'OP BOUNTY'} · +{reward.bountyAwarded} G$</div>
-            )}
-            {reward.rankedUp && reward.newRank && (
-              <div style={{ fontSize: 16, letterSpacing: 3, color: '#37d0e0', fontWeight: 800, marginTop: 7 }}>RANK UP → {reward.newRank.toUpperCase()} · +{reward.gAwarded} G$</div>
-            )}
-          </div>
-        )}
+    <div style={{ position: 'absolute', inset: 0, zIndex: 40, background: 'rgba(3,6,10,.97)', color: '#e9edf2', fontFamily: UI_FONT, cursor: 'auto', pointerEvents: 'auto', display: 'flex', overflowY: 'auto', padding: '14px 16px' }}>
+      <div style={{ maxWidth: 620, textAlign: 'center', margin: 'auto', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 12 }}>
         {mode === 'finale' ? (
           <>
-            {card && <div style={{ display: 'flex', justifyContent: 'center', marginBottom: 24 }}><RunStatsCard card={card} hideXp /></div>}
-            <div style={{ fontSize: 13, letterSpacing: 8, color: '#9fb4c8' }}>THE FIRE IS OUT</div>
-            <div style={{ fontSize: 48, fontWeight: 800, letterSpacing: 5, margin: '10px 0', color: '#ff5a47' }}>VALOR IS DEAD</div>
-            <div style={{ fontSize: 14, color: '#c6b4ae', letterSpacing: 1, lineHeight: 1.6 }}>You walked all the way into the dark and out the other side. The radio is quiet now. Ashfall can begin again.</div>
-            <div style={{ display: 'flex', gap: 12, justifyContent: 'center', marginTop: 30 }}>
+            <div>
+              <div style={{ fontSize: 12, letterSpacing: 8, color: '#9fb4c8' }}>THE FIRE IS OUT</div>
+              <div className="vrs-dtitle" style={{ fontSize: 40, fontWeight: 800, letterSpacing: 5, marginTop: 4, color: '#ff5a47' }}>VALOR IS DEAD</div>
+            </div>
+            {rewards}
+            {card && <RunStatsCard card={card} hideXp />}
+            <div style={{ display: 'flex', gap: 12, justifyContent: 'center', flexWrap: 'wrap' }}>
               <button onClick={onRetry} style={btn('#ff8a7a')}>{iconRow('refresh', 'REPLAY FINALE', 14)}</button>
               <button onClick={onExit} style={btn('#9fb4c8')}>{iconRow('menu', 'OPERATIONS', 14)}</button>
             </div>
           </>
         ) : (
           <>
-            <div style={{ fontSize: 12, letterSpacing: 6, color: '#5fe0a8' }}>{cleared.name} · CLEARED</div>
-            {/* How the op you just cleared went, before the story of the next. */}
-            {card && <div style={{ display: 'flex', justifyContent: 'center', marginTop: 14 }}><RunStatsCard card={card} hideXp /></div>}
-            <div className="vrs-pgap" style={{ width: 60, height: 1, background: '#2a3440', margin: '18px auto' }} />
-            <div style={{ fontSize: 12, letterSpacing: 6, color: '#37d0e0' }}>{next?.op}</div>
-            <div style={{ fontSize: 34, fontWeight: 800, letterSpacing: 3, margin: '8px 0 14px' }}>{next?.name}</div>
-            <div style={{ fontSize: 15, color: '#c7d2dc', letterSpacing: 0.3, lineHeight: 1.7 }}>{next?.story ?? next?.brief}</div>
-            <div style={{ fontSize: 12, color: '#7f8c99', letterSpacing: 1, marginTop: 12 }}>{next?.brief}</div>
-            <div style={{ fontSize: 13, letterSpacing: 3, color: '#9fb4c8', marginTop: 26 }}>ready?</div>
-            <div style={{ display: 'flex', gap: 12, justifyContent: 'center', marginTop: 12 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', justifyContent: 'center' }}>
+              <div style={{ fontSize: 12, letterSpacing: 5, color: '#5fe0a8', fontWeight: 700 }}>{cleared.name} · CLEARED</div>
+              {rewards}
+            </div>
+            {card && <RunStatsCard card={card} hideXp />}
+            <div>
+              <div style={{ fontSize: 11, letterSpacing: 5, color: '#37d0e0' }}>NEXT · {next?.op}</div>
+              <div className="vrs-dtitle" style={{ fontSize: 28, fontWeight: 800, letterSpacing: 3, marginTop: 2 }}>{next?.name}</div>
+              {next?.brief && <div style={{ fontSize: 12, color: '#8c99a6', letterSpacing: 1, marginTop: 4 }}>{next.brief}</div>}
+            </div>
+            <div style={{ display: 'flex', gap: 12, justifyContent: 'center', flexWrap: 'wrap' }}>
               <button onClick={onDeploy} style={{ ...btn('#37d0e0'), background: 'rgba(55,208,224,.12)', fontWeight: 700 }}>{iconRow('play', 'DEPLOY', 13)}</button>
               <button onClick={onRetry} style={btn('#9fb4c8')}>{iconRow('refresh', 'RETRY', 14)}</button>
               <button onClick={onExit} style={btn('#6f7d8c')}>{iconRow('menu', 'EXIT', 14)}</button>

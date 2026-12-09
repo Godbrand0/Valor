@@ -21,6 +21,7 @@ const COMPACT_CSS = `@media (max-height: 480px){
 .vrs-ptitle{font-size:20px!important;margin:4px 0 0!important}
 .vrs-pgap{margin-top:10px!important}
 .vrs-hide-short{display:none!important}
+.vrs-dtitle{font-size:20px!important}
 }`;
 const BEST = '#ffc857';
 
