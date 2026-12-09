@@ -14,9 +14,10 @@ import { authedFetch } from './playerAuth'
 
 const CELO_RPC_URL = process.env.NEXT_PUBLIC_CELO_RPC_URL ?? 'https://forno.celo.org'
 
-/** Enough for a few records (~0.013 CELO each at a 200 gwei base fee); the server
- *  tops up to 0.3 CELO below this. */
-const MIN_PLAY_GAS_WEI = 50_000_000_000_000_000n // 0.05 CELO
+// A wallet must hold gas LIMIT x MAX fee up front (about twice the real cost): a
+// purchase or reward claim needs ~0.125-0.145 CELO on hand at a 200 gwei base fee. Ask
+// for a top-up below this, or those sends are refused and the relay takes them.
+const MIN_PLAY_GAS_WEI = 200_000_000_000_000_000n // 0.2 CELO (the server refills to 0.45)
 
 function publicClient() {
   return createPublicClient({ chain: activeChain(), transport: http(CELO_RPC_URL) })
@@ -48,7 +49,7 @@ export async function ensurePlayGas(
     { background: true },
   ).catch(() => null)
   if (!res || !res.ok) return false
-  return waitForBalance(account, MIN_PLAY_GAS_WEI / 4n, 30_000)
+  return waitForBalance(account, MIN_PLAY_GAS_WEI, 30_000)
 }
 
 /** How long a wallet prompt may stay open before the relay takes the record instead. */

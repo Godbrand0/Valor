@@ -131,8 +131,12 @@ pub async fn gas_topup(
 // small balance, and capped per day, so it can't be farmed for CELO.
 // A record costs ~0.013 CELO at Celo's 200 gwei base fee, so 0.3 CELO is ~23 records
 // and the day cap ~150: a long Endless session, not a farm.
-const PLAY_MIN_WEI: u128 = 50_000_000_000_000_000;         // top up below 0.05 CELO
-const PLAY_TARGET_WEI: u128 = 300_000_000_000_000_000;     // ...back up to 0.3 CELO
+// A wallet must hold gas LIMIT x MAX fee up front, about twice what a tx actually costs:
+// a purchase (~308k gas) or reward claim (~357k) needs ~0.125-0.145 CELO on hand at
+// Celo's 200 gwei base fee, even though it spends ~0.06-0.07. Below that the wallet
+// refuses the send and the relay takes it. So refill well before that point.
+const PLAY_MIN_WEI: u128 = 200_000_000_000_000_000;        // top up below 0.2 CELO
+const PLAY_TARGET_WEI: u128 = 450_000_000_000_000_000;     // ...back up to 0.45 CELO
 const PLAY_DAY_CAP_WEI: u128 = 2_000_000_000_000_000_000;  // at most 2 CELO per wallet per day
 
 /// `for_purchase`: gas for a purchase or gift the player sends themselves. There are no
