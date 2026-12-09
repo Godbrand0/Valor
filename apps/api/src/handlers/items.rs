@@ -8,6 +8,10 @@ use crate::AppState;
 use crate::models::item::Item;
 use crate::utils::normalize_wallet;
 
+/// Every item, each tagged with `drop_state` ("live" | "upcoming" | "vaulted",
+/// null for ordinary items) and `drop_edition`. Nothing is filtered out: owners'
+/// inventories resolve their items from this list, vaulted drops included. The
+/// shop hides upcoming/vaulted exclusives itself; purchases are gated server-side.
 pub async fn list_items(state: web::Data<AppState>) -> HttpResponse {
     let result = sqlx::query_as::<_, Item>(
         "SELECT * FROM items ORDER BY price_g ASC",
@@ -15,7 +19,7 @@ pub async fn list_items(state: web::Data<AppState>) -> HttpResponse {
     .fetch_all(&state.db)
     .await;
 
-    let mut items = match result {
+    let items = match result {
         Ok(i) => i,
         Err(e) => {
             tracing::error!("Failed to fetch items: {}", e);
@@ -23,7 +27,20 @@ pub async fn list_items(state: web::Data<AppState>) -> HttpResponse {
         }
     };
 
-    HttpResponse::Ok().json(items)
+    let drops = crate::handlers::weapon_drops::item_drop_states(&state.db).await;
+    let tagged: Vec<serde_json::Value> = items
+        .iter()
+        .map(|i| {
+            let mut v = serde_json::to_value(i).unwrap_or(serde_json::Value::Null);
+            if let Some(o) = v.as_object_mut() {
+                let (st, ed) = drops.get(&i.id).map_or((None, None), |(s, e)| (Some(*s), *e));
+                o.insert("drop_state".into(), json!(st));
+                o.insert("drop_edition".into(), json!(ed));
+            }
+            v
+        })
+        .collect();
+    HttpResponse::Ok().json(tagged)
 }
 
 // ── POST /items/:id/purchase ──────────────────────────────────────────────────
@@ -170,6 +187,11 @@ pub async fn purchase_item_relay(
         if remaining <= 0 {
             return HttpResponse::Conflict().json(json!({"error": "Item sold out"}));
         }
+    }
+
+    // An exclusive drop weapon is only on sale while its drop is live.
+    if let Err(why) = crate::handlers::weapon_drops::exclusive_gate(&state.db, item_id).await {
+        return HttpResponse::Conflict().json(json!({"error": why}));
     }
 
     // Guard against double-purchase

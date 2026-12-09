@@ -128,6 +128,8 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ("add_vanguard_rifle.sql",    include_str!("../migrations/add_vanguard_rifle.sql")),
     ("add_supplies.sql",          include_str!("../migrations/add_supplies.sql")),
     ("add_class_guns.sql",        include_str!("../migrations/add_class_guns.sql")),
+    // After add_class_guns.sql: schedules the Breacher 12 / Longhorn .44 as exclusive drops.
+    ("add_exclusive_drops.sql",   include_str!("../migrations/add_exclusive_drops.sql")),
 ];
 
 /// Apply every migration not yet recorded, in order, each in its own transaction. Called

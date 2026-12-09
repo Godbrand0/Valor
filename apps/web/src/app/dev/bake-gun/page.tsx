@@ -19,12 +19,17 @@ import { buildProceduralGun, type ProceduralGunId } from '@/engine/scene/procedu
 const LEN: Record<string, number> = {
   ashfall_carbine: 0.72, warden_repeater: 1.06, rift_lance: 1.16, seraph_lmg: 1.02, ember_halo: 0.9,
   vanguard_rifle: 0.9,
+  breacher: 0.95, longhorn: 0.3,
 };
+const FIT: Record<string, number> = { longhorn: 0.6 };
 
 function Gun({ id }: { id: ProceduralGunId }) {
   const model = useMemo(() => {
     const g = buildProceduralGun(id, LEN[id]);
-    g.scale.setScalar(1 / LEN[id]); // normalise so every gun frames identically
+    // Normalise so every gun frames identically, by LENGTH — except a gun that's
+    // tall for its length (a revolver's grip), which framed by length alone
+    // overflows the card; FIT shrinks it back into frame.
+    g.scale.setScalar((FIT[id] ?? 1) / LEN[id]);
     return g;
   }, [id]);
   // EXACTLY the pose the existing catalogue art is baked at (see dev/bake-items):

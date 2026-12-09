@@ -12,6 +12,7 @@
 //!   - the daily G$ claim is ready
 //!   - a seasonal campaign is live
 //!   - something new dropped in the Market (added in the last week)
+//!   - an exclusive weapon drop: teased, live, and last call (only if you don't own it)
 
 use actix_web::{web, HttpRequest, HttpResponse};
 use chrono::{DateTime, Duration, Utc};
@@ -143,12 +144,69 @@ pub async fn list(req: HttpRequest, state: web::Data<AppState>, path: web::Path<
         });
     }
 
-    // Fresh Market drops still on sale.
+    // Exclusive weapon drops: the teaser, the reveal, and the last call. Each is
+    // its own feed item, dated when that stage began, so each one reads as new.
+    let xdrops: Vec<(Uuid, String, DateTime<Utc>, DateTime<Utc>, i32, Option<i32>, bool)> = sqlx::query_as(
+        "SELECT d.id, i.name, d.starts_at, d.ends_at, d.teaser_hours, i.remaining_supply,
+                EXISTS(SELECT 1 FROM inventory v WHERE v.wallet_address = $1 AND v.item_id = d.item_id)
+         FROM weapon_drops d JOIN items i ON i.id = d.item_id
+         WHERE d.exclusive
+           AND d.starts_at - make_interval(hours => d.teaser_hours) <= now()
+           AND d.ends_at >= now()
+         ORDER BY d.starts_at LIMIT 2",
+    )
+    .bind(&wallet)
+    .fetch_all(db)
+    .await
+    .unwrap_or_default();
+    for (id, name, starts_at, ends_at, teaser_hours, remaining, owned) in xdrops {
+        if now < starts_at {
+            let hours = (starts_at - now).num_hours().max(1);
+            items.push(FeedItem {
+                id: format!("xdrop:teaser:{id}"),
+                kind: "drop".into(),
+                title: "Something is dropping".into(),
+                body: format!("A limited weapon drops in {hours}h. Only on sale for 72 hours."),
+                url: Some("/marketplace".into()),
+                created_at: starts_at - Duration::hours(teaser_hours as i64),
+                unread: false,
+            });
+            continue;
+        }
+        let sold_out = remaining.is_some_and(|r| r <= 0);
+        let left = remaining.map(|r| format!(" {r} left.")).unwrap_or_default();
+        items.push(FeedItem {
+            id: format!("xdrop:live:{id}"),
+            kind: "drop".into(),
+            title: format!("Drop live: {name}"),
+            body: if sold_out { "Sold out.".into() } else { format!("Limited, and gone when the drop ends.{left}") },
+            url: Some("/marketplace".into()),
+            created_at: starts_at,
+            unread: false,
+        });
+        let last_call_at = ends_at - Duration::hours(crate::handlers::weapon_drops::LAST_CALL_HOURS);
+        if now >= last_call_at && !owned && !sold_out {
+            let hours = (ends_at - now).num_hours().max(1);
+            items.push(FeedItem {
+                id: format!("xdrop:last:{id}"),
+                kind: "drop".into(),
+                title: format!("Last day: {name}"),
+                body: format!("{hours}h left, then it's vaulted for good.{left}"),
+                url: Some("/marketplace".into()),
+                created_at: last_call_at,
+                unread: false,
+            });
+        }
+    }
+
+    // Fresh Market drops still on sale (exclusives that aren't live have their own
+    // items above, or are vaulted — never "new").
     let drops: Vec<(Uuid, String, String, DateTime<Utc>)> = sqlx::query_as(
         "SELECT id, name, rarity, created_at FROM items
          WHERE created_at > now() - make_interval(days => $1)
            AND (sale_ends_at IS NULL OR sale_ends_at > now())
            AND (remaining_supply IS NULL OR remaining_supply > 0)
+           AND NOT EXISTS (SELECT 1 FROM weapon_drops d WHERE d.item_id = items.id AND d.exclusive)
          ORDER BY created_at DESC LIMIT 5",
     )
     .bind(NEW_DROP_DAYS as i32)

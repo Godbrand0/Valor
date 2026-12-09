@@ -87,6 +87,10 @@ pub async fn gift_item(
     if item.sale_ends_at.is_some_and(|t| t <= Utc::now()) {
         return HttpResponse::Conflict().json(json!({"error": "This item is no longer on sale"}));
     }
+    // An exclusive drop weapon can only be bought (or gifted) while its drop is live.
+    if let Err(why) = crate::handlers::weapon_drops::exclusive_gate(&state.db, item_id).await {
+        return HttpResponse::Conflict().json(json!({"error": why}));
+    }
 
     let recipient_exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM players WHERE wallet_address = $1)")
         .bind(&recipient).fetch_one(&state.db).await.unwrap_or(false);

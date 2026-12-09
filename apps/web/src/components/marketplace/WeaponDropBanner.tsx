@@ -31,7 +31,9 @@ interface Props {
 export default function WeaponDropBanner({ item, drop, walletAddress }: Props) {
   const { purchase, pendingItemId } = usePurchaseItem(walletAddress)
   const inventory = usePlayerStore((s) => s.inventory)
-  const endsAt = new Date(drop.ends_at).getTime()
+  // A teased drop counts down to its REVEAL; a live one to when it's vaulted.
+  const teaser = !!drop.teaser
+  const endsAt = new Date(teaser ? drop.starts_at : drop.ends_at).getTime()
   const [timeLeft, setTimeLeft] = useState(Math.max(0, endsAt - Date.now()))
   const [showConfirm, setShowConfirm] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -64,11 +66,52 @@ export default function WeaponDropBanner({ item, drop, walletAddress }: Props) {
     }
   }
 
+  // ── Teaser: a silhouette and a countdown. No name, no stats, nothing to buy. ──
+  if (teaser) {
+    return (
+      <motion.div
+        className="relative overflow-hidden rounded-2xl border-2 bg-valor-surface"
+        style={{ borderColor: 'rgba(148,163,184,0.35)', boxShadow: '0 0 32px rgba(148,163,184,0.08)' }}
+        initial={{ opacity: 0, y: 12 }}
+        animate={{ opacity: 1, y: 0 }}
+      >
+        <div className="relative z-10 p-6 flex flex-col sm:flex-row gap-6 items-center">
+          <div className="w-44 h-28 rounded-2xl border-2 border-slate-600/40 flex items-center justify-center shrink-0 px-2"
+            style={{ background: 'radial-gradient(ellipse at 50% 45%, rgba(148,163,184,0.18) 0%, transparent 70%)' }}>
+            {/* The real art, blacked out: the shape is the tease. */}
+            <div style={{ filter: 'brightness(0) drop-shadow(0 0 10px rgba(226,232,240,0.55))' }}>
+              <ItemArt item={item} color="#94a3b8" size="banner" />
+            </div>
+          </div>
+          <div className="flex-1 min-w-0 flex flex-col gap-2 text-center sm:text-left">
+            <span className="self-center sm:self-start text-xs font-bold px-2.5 py-1 rounded-full bg-slate-500/15 text-slate-300 border border-slate-500/40 tracking-widest">
+              CLASSIFIED{drop.edition ? ` · DROP #${drop.edition}` : ''}
+            </span>
+            <p className="font-display font-bold text-white text-xl">Something is dropping</p>
+            <p className="text-slate-400 text-sm">
+              A limited weapon, on sale for 72 hours only
+              {item.total_supply ? ` · ${item.total_supply} units` : ''} · then vaulted for good.
+            </p>
+          </div>
+          <div className="text-center shrink-0">
+            <p className="text-xs text-slate-500 mb-1">Revealed in</p>
+            <p className="font-mono font-bold text-slate-200 text-lg">{formatCountdown(timeLeft)}</p>
+          </div>
+        </div>
+      </motion.div>
+    )
+  }
+
+  const exclusive = !!drop.exclusive
+  const lastCall = !!drop.last_call && !isSoldOut && !alreadyOwned
+  const accent = lastCall ? '#f87171' : '#eab308'
+  const pctLeft = isLimited && item.total_supply ? Math.max(0, Math.min(100, ((item.remaining_supply ?? 0) / item.total_supply) * 100)) : 0
+
   return (
     <>
       <motion.div
         className="relative overflow-hidden rounded-2xl border-2 border-valor-gold/60 bg-valor-surface"
-        style={{ boxShadow: '0 0 32px rgba(234,179,8,0.12)' }}
+        style={{ boxShadow: `0 0 32px ${accent}1f`, borderColor: `${accent}99` }}
         initial={{ opacity: 0, y: 12 }}
         animate={{ opacity: 1, y: 0 }}
       >
@@ -86,14 +129,25 @@ export default function WeaponDropBanner({ item, drop, walletAddress }: Props) {
           <div className="flex-1 min-w-0 flex flex-col gap-3">
             <div className="flex items-center gap-2 flex-wrap">
               <span className="text-xs font-bold px-2.5 py-1 rounded-full bg-valor-gold/20 text-valor-gold border border-valor-gold/40">
-                WEAPON OF THE WEEK
+                {exclusive ? `EXCLUSIVE DROP${drop.edition ? ` #${drop.edition}` : ''}` : 'WEAPON OF THE WEEK'}
               </span>
+              {lastCall && (
+                <span className="text-xs font-black px-2.5 py-1 rounded-full bg-red-500/15 text-red-400 border border-red-500/40 animate-pulse">
+                  LAST DAY
+                </span>
+              )}
               {isLimited && (
                 <span className="text-xs font-bold text-orange-400">
-                  {isSoldOut ? 'SOLD OUT' : `${item.remaining_supply} / ${item.total_supply} remaining`}
+                  {isSoldOut ? 'SOLD OUT' : `${item.remaining_supply} / ${item.total_supply} left`}
                 </span>
               )}
             </div>
+            {/* What's left of the run: the reason to buy now. */}
+            {isLimited && !isSoldOut && (
+              <div className="h-1.5 rounded-full overflow-hidden bg-white/5 max-w-sm">
+                <div className="h-full rounded-full" style={{ width: `${pctLeft}%`, background: `linear-gradient(90deg, ${accent}99, ${accent})` }} />
+              </div>
+            )}
 
             <div>
               <p className="font-display font-bold text-white text-xl">{item.name}</p>
@@ -127,8 +181,8 @@ export default function WeaponDropBanner({ item, drop, walletAddress }: Props) {
           <div className="flex flex-col gap-3 items-center shrink-0">
             {!isSoldOut && timeLeft > 0 && (
               <div className="text-center">
-                <p className="text-xs text-slate-500 mb-1">Ends in</p>
-                <p className="font-mono font-bold text-valor-gold text-lg">
+                <p className="text-xs text-slate-500 mb-1">{exclusive ? 'Vaulted in' : 'Ends in'}</p>
+                <p className="font-mono font-bold text-lg" style={{ color: accent }}>
                   {formatCountdown(timeLeft)}
                 </p>
               </div>

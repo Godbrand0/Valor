@@ -27,7 +27,11 @@ export default function MarketplaceGrid({ walletAddress }: Props) {
 
   // Hide melee-era relics: 'weapon' rows that don't map to a gun in the
   // shooter's catalogue (swords from before the pivot still live in the DB).
-  const items = rawItems.filter((i) => i.category !== 'weapon' || gunIdFromItemId(i.id))
+  // Exclusive drop weapons are only in the shop while their drop is live: a teased
+  // one is a silhouette in the banner, a vaulted one is gone (the server refuses
+  // either way — this just keeps them off the shelf).
+  const items = rawItems.filter((i) => (i.category !== 'weapon' || gunIdFromItemId(i.id))
+    && i.drop_state !== 'upcoming' && i.drop_state !== 'vaulted')
 
   // Every item — weapons included — uses the same card. Guns previously got
   // full-width hero banners per legendary, which stacked up once there were several;
@@ -50,7 +54,7 @@ export default function MarketplaceGrid({ walletAddress }: Props) {
       {/* This week's featured weapon — one hero slot for the single current
           drop, not one per legendary (see the comment above on why per-item
           banners were removed). Only rendered while the drop is actually live. */}
-      {dropData?.drop?.active && dropData.item && (
+      {(dropData?.drop?.active || dropData?.drop?.teaser) && dropData.item && (
         <WeaponDropBanner item={dropData.item} drop={dropData.drop} walletAddress={walletAddress} />
       )}
 

@@ -59,8 +59,17 @@ export interface WeaponDrop {
   starts_at: string
   ends_at: string
   active: boolean
+  /** Not live yet (teased or further out). */
   upcoming: boolean
   ended: boolean
+  /** Inside the teaser window before the reveal: the item is CLASSIFIED (name redacted). */
+  teaser?: boolean
+  teaser_at?: string
+  /** The final 24h of a live drop. */
+  last_call?: boolean
+  /** Only on sale during this window; vaulted after. */
+  exclusive?: boolean
+  edition?: number | null
 }
 
 export function useWeaponDrop() {

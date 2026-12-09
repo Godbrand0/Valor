@@ -139,6 +139,10 @@ export interface Item {
   total_supply: number | null
   remaining_supply: number | null
   weapon_stats: Record<string, unknown> | null
+  /** Exclusive weekly-drop weapons only (GET /items): where its drop stands. The shop
+   *  shows it only while 'live'; owners keep it forever with the edition badge. */
+  drop_state?: 'live' | 'upcoming' | 'vaulted' | null
+  drop_edition?: number | null
 }
 
 export interface InventoryItem {
