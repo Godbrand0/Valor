@@ -31,17 +31,19 @@ pub struct Pack {
     pub price_g: u64,
 }
 
-/// One of each, priced per unit: a tap buys exactly one. Plates are the dearer
-/// of the two (one is half your armor bar). These are a revenue line, priced as
-/// such; enemies still drop the occasional free one (rarely, see FpsSim).
+/// One of each, priced per unit: a tap buys exactly one. Plates are something
+/// you use most matches, so they're priced to buy two or three at a time, not
+/// to stockpile; grenades are the cheaper extra. Enemies still drop the
+/// occasional free one (rarely, see FpsSim).
 pub const PACKS: [Pack; 2] = [
-    Pack { id: "plate",   name: "Armor Plate",  plates: 1, grenades: 0, price_g: 100 },
-    Pack { id: "grenade", name: "Frag Grenade", plates: 0, grenades: 1, price_g: 40 },
+    Pack { id: "plate",   name: "Armor Plate",  plates: 1, grenades: 0, price_g: 50 },
+    Pack { id: "grenade", name: "Frag Grenade", plates: 0, grenades: 1, price_g: 20 },
 ];
 
-/// Most of either a player can stockpile — a cap on a runaway client, not a
-/// gameplay limit (a fight only lets you carry a few at a time).
-pub const MAX_STOCK: i32 = 99;
+/// Most of either a player can hold in stock. Supplies are for the next few
+/// fights, not a hoard: a fight carries at most 3 of each, so 10 is a few
+/// matches' worth. The buy handler refuses a purchase past this.
+pub const MAX_STOCK: i32 = 10;
 
 pub fn pack(id: &str) -> Option<Pack> {
     PACKS.iter().copied().find(|p| p.id == id)
@@ -267,15 +269,15 @@ mod tests {
     #[test]
     fn each_buy_is_exactly_one_at_its_unit_price() {
         let plate = pack("plate").unwrap();
-        assert_eq!((plate.plates, plate.grenades, plate.price_g), (1, 0, 100));
+        assert_eq!((plate.plates, plate.grenades, plate.price_g), (1, 0, 50));
         let nade = pack("grenade").unwrap();
-        assert_eq!((nade.plates, nade.grenades, nade.price_g), (0, 1, 40));
+        assert_eq!((nade.plates, nade.grenades, nade.price_g), (0, 1, 20));
         // The old bulk packs are gone: a stale client can't buy at the old rates.
         assert_eq!(pack("plates_10"), None);
     }
 
     #[test]
     fn price_is_whole_g_in_wei() {
-        assert_eq!(price_wei(&pack("plate").unwrap()), U256::from(100u64) * U256::exp10(18));
+        assert_eq!(price_wei(&pack("plate").unwrap()), U256::from(50u64) * U256::exp10(18));
     }
 }

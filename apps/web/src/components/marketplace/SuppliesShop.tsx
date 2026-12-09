@@ -41,7 +41,7 @@ export default function SuppliesShop({ walletAddress }: { walletAddress: string 
       <div className="rounded-xl border border-valor-border bg-valor-surface p-4 text-xs text-slate-400 leading-relaxed">
         <p><span className="text-sky-300 font-bold">Armor plates</span> sit on top of your health and take damage first. One plate fills half the armor bar; two fill it. Press <b className="text-white">H</b> (or PLATE on mobile) to fit one.</p>
         <p className="mt-2"><span className="text-amber-300 font-bold">Frag grenades</span> arc, bounce and go off after a moment — walls block the blast. Press <b className="text-white">G</b> (or NADE on mobile) to throw.</p>
-        <p className="mt-2">You carry up to 3 of each into a fight. Enemies sometimes drop them too — those are free.</p>
+        <p className="mt-2">You carry up to 3 of each into a fight and can hold 10 in stock. Enemies rarely drop one — those are free.</p>
       </div>
 
       {/* One of each: every tap buys exactly one */}
@@ -50,6 +50,7 @@ export default function SuppliesShop({ walletAddress }: { walletAddress: string 
           const plate = p.plates > 0
           const color = plate ? '#7fd6ff' : '#ffb347'
           const owned = plate ? (data?.plates ?? 0) : (data?.grenades ?? 0)
+          const full = owned >= (data?.max_stock ?? 10)
           const busy = pendingPack === p.id
           return (
             <motion.div key={p.id} className="rounded-xl p-4 flex flex-col gap-3"
@@ -61,14 +62,14 @@ export default function SuppliesShop({ walletAddress }: { walletAddress: string 
                 </span>
                 <div className="min-w-0 flex-1">
                   <p className="text-white font-bold text-sm truncate">{p.name}</p>
-                  <p className="text-[11px] text-slate-500">You have {owned}</p>
+                  <p className="text-[11px] text-slate-500">You have {owned}{full ? ' (max)' : ''}</p>
                 </div>
                 <span className="font-black text-lg whitespace-nowrap" style={{ color }}>{p.price_g} G$</span>
               </div>
-              <button onClick={() => void onBuy(p)} disabled={!walletAddress || !!pendingPack}
+              <button onClick={() => void onBuy(p)} disabled={!walletAddress || !!pendingPack || full}
                 className="min-h-11 rounded-lg font-bold text-sm text-black disabled:opacity-40 flex items-center justify-center gap-2"
                 style={{ background: color }}>
-                {busy ? <><Loader2 size={15} className="animate-spin" /> Confirm in wallet…</> : !walletAddress ? 'Sign in to buy' : `Buy 1 · ${p.price_g} G$`}
+                {busy ? <><Loader2 size={15} className="animate-spin" /> Confirm in wallet…</> : !walletAddress ? 'Sign in to buy' : full ? `Holding the max (${data?.max_stock ?? 10})` : `Buy 1 · ${p.price_g} G$`}
               </button>
               {msg?.pack === p.id && (
                 <p className={`text-xs flex items-center gap-1 ${msg.ok ? 'text-emerald-400' : 'text-red-400'}`}>
