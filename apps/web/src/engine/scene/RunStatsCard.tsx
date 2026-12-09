@@ -39,7 +39,7 @@ function Tile({ label, value, sub, best }: { label: string; value: string; sub?:
   );
 }
 
-export function RunStatsCard({ card, title, titleColor = ACCENT }: { card: RunCard; title?: string; titleColor?: string }) {
+export function RunStatsCard({ card, title, titleColor = ACCENT, hideXp = false }: { card: RunCard; title?: string; titleColor?: string; /** The op debrief shows the server's real XP instead. */ hideXp?: boolean }) {
   const s = card.stats;
   const best = (k: BestKey) => card.newBests.includes(k);
   const pct = (v: number) => `${Math.round(v * 100)}%`;
@@ -48,7 +48,7 @@ export function RunStatsCard({ card, title, titleColor = ACCENT }: { card: RunCa
   const barPct = card.xpBar > 0 ? Math.min(100, Math.round((card.xpInto / card.xpBar) * 100)) : 0;
 
   return (
-    <div style={{ width: 'min(560px, calc(100vw - 32px))', boxSizing: 'border-box' }}>
+    <div style={{ width: 'min(560px, calc(100vw - 32px))', boxSizing: 'border-box', textAlign: 'left' }}>
       {/* Header: what this was, how far you got, how long you lasted */}
       <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap', marginBottom: 10 }}>
         <div style={{ display: 'flex', alignItems: 'baseline', gap: 12, minWidth: 0 }}>
@@ -78,7 +78,7 @@ export function RunStatsCard({ card, title, titleColor = ACCENT }: { card: RunCa
       </div>
 
       {/* XP */}
-      <div style={{ marginTop: 10, display: 'flex', alignItems: 'center', gap: 10 }}>
+      {!hideXp && <div style={{ marginTop: 10, display: 'flex', alignItems: 'center', gap: 10 }}>
         <div style={{ fontSize: 11, letterSpacing: 1.5, color: rankColor, fontWeight: 700, whiteSpace: 'nowrap' }}>{card.rank.toUpperCase()}</div>
         <div style={{ flex: 1, height: 5, borderRadius: 3, background: 'rgba(255,255,255,.08)', overflow: 'hidden' }}>
           <div style={{ width: `${barPct}%`, height: '100%', background: rankColor }} />
@@ -86,7 +86,7 @@ export function RunStatsCard({ card, title, titleColor = ACCENT }: { card: RunCa
         <div style={{ fontSize: 11, color: '#9fb4c8', whiteSpace: 'nowrap', fontVariantNumeric: 'tabular-nums' }}>
           <span style={{ color: '#5fe0a8', fontWeight: 700 }}>+{card.xpEarned} XP</span> this run
         </div>
-      </div>
+      </div>}
     </div>
   );
 }

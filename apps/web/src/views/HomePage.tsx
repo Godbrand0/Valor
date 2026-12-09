@@ -11,6 +11,7 @@ import { useResolvedAuth } from '@/hooks/useResolvedAuth'
 import { useUnreadCounts } from '@/hooks/useChat'
 import LandingPage from '@/components/landing/LandingPage'
 import LoadingScreen from '@/components/ui/LoadingScreen'
+import HomeRewards from '@/components/home/HomeRewards'
 import { CLASS_DEFINITIONS } from '@/lib/classes'
 import { xpForNextRank, nextRankReward } from '@/lib/constants'
 import { rankLabel } from '@/lib/ranks'
@@ -114,6 +115,9 @@ export default function HomePage() {
         <div className="absolute inset-x-0 top-0 h-16 pointer-events-none" style={{
           background: 'linear-gradient(180deg, rgba(4,3,12,0.7) 0%, transparent 100%)',
         }}/>
+
+        {/* What's waiting for you: the weekly drop + today's G$ claim */}
+        <HomeRewards walletAddress={address as `0x${string}` | undefined} />
 
         {/* Corner scanlines */}
         <div className="absolute inset-0 pointer-events-none" style={{
