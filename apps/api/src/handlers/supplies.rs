@@ -1,7 +1,7 @@
-//! Supplies: armor plates and grenades bought in packs and brought into fights.
+//! Supplies: armor plates and grenades, bought one at a time and brought into fights.
 //!
 //! `inventory` is own-it-or-don't; supplies are COUNTS that go down as they're
-//! used, so they live in `player_supplies`. A pack is paid in G$ with one signed
+//! used, so they live in `player_supplies`. Each one is paid in G$ with one signed
 //! EIP-2612 permit: the relay moves player → reward pool (the same path a debt
 //! settlement takes), then the pack is credited. The game reports each bought
 //! plate fitted / grenade thrown through `use`; free pickups from enemies never
@@ -31,11 +31,12 @@ pub struct Pack {
     pub price_g: u64,
 }
 
-pub const PACKS: [Pack; 4] = [
-    Pack { id: "plates_3",    name: "Armor Plates ×3",  plates: 3,  grenades: 0,  price_g: 15 },
-    Pack { id: "plates_10",   name: "Armor Plates ×10", plates: 10, grenades: 0,  price_g: 45 },
-    Pack { id: "grenades_3",  name: "Frag Grenades ×3", plates: 0,  grenades: 3,  price_g: 20 },
-    Pack { id: "grenades_10", name: "Frag Grenades ×10", plates: 0, grenades: 10, price_g: 60 },
+/// One of each, priced per unit: a tap buys exactly one. Plates are the dearer
+/// of the two (one is half your armor bar). These are a revenue line, priced as
+/// such; enemies still drop the occasional free one (rarely, see FpsSim).
+pub const PACKS: [Pack; 2] = [
+    Pack { id: "plate",   name: "Armor Plate",  plates: 1, grenades: 0, price_g: 100 },
+    Pack { id: "grenade", name: "Frag Grenade", plates: 0, grenades: 1, price_g: 40 },
 ];
 
 /// Most of either a player can stockpile — a cap on a runaway client, not a
@@ -264,14 +265,17 @@ mod tests {
     }
 
     #[test]
-    fn bigger_packs_are_cheaper_per_item() {
-        let per = |id: &str| { let p = pack(id).unwrap(); p.price_g as f64 / (p.plates + p.grenades) as f64 };
-        assert!(per("plates_10") < per("plates_3"));
-        assert!(per("grenades_10") < per("grenades_3"));
+    fn each_buy_is_exactly_one_at_its_unit_price() {
+        let plate = pack("plate").unwrap();
+        assert_eq!((plate.plates, plate.grenades, plate.price_g), (1, 0, 100));
+        let nade = pack("grenade").unwrap();
+        assert_eq!((nade.plates, nade.grenades, nade.price_g), (0, 1, 40));
+        // The old bulk packs are gone: a stale client can't buy at the old rates.
+        assert_eq!(pack("plates_10"), None);
     }
 
     #[test]
     fn price_is_whole_g_in_wei() {
-        assert_eq!(price_wei(&pack("plates_3").unwrap()), U256::from(15u64) * U256::exp10(18));
+        assert_eq!(price_wei(&pack("plate").unwrap()), U256::from(100u64) * U256::exp10(18));
     }
 }

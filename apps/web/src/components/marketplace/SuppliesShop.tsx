@@ -24,7 +24,7 @@ export default function SuppliesShop({ walletAddress }: { walletAddress: string 
     setMsg(null)
     try {
       await buy(p)
-      setMsg({ pack: p.id, text: 'Added to your supplies', ok: true })
+      setMsg({ pack: p.id, text: `+1 ${p.plates > 0 ? 'plate' : 'grenade'} added`, ok: true })
     } catch (e) {
       if (isUserRejection(e)) return
       setMsg({ pack: p.id, text: (e as Error).message, ok: false })
@@ -44,12 +44,12 @@ export default function SuppliesShop({ walletAddress }: { walletAddress: string 
         <p className="mt-2">You carry up to 3 of each into a fight. Enemies sometimes drop them too — those are free.</p>
       </div>
 
-      {/* Packs */}
+      {/* One of each: every tap buys exactly one */}
       <div className="grid sm:grid-cols-2 gap-3">
         {packs.map((p) => {
           const plate = p.plates > 0
           const color = plate ? '#7fd6ff' : '#ffb347'
-          const qty = plate ? p.plates : p.grenades
+          const owned = plate ? (data?.plates ?? 0) : (data?.grenades ?? 0)
           const busy = pendingPack === p.id
           return (
             <motion.div key={p.id} className="rounded-xl p-4 flex flex-col gap-3"
@@ -61,14 +61,14 @@ export default function SuppliesShop({ walletAddress }: { walletAddress: string 
                 </span>
                 <div className="min-w-0 flex-1">
                   <p className="text-white font-bold text-sm truncate">{p.name}</p>
-                  <p className="text-[11px] text-slate-500">{(p.price_g / qty).toFixed(1)} G$ each</p>
+                  <p className="text-[11px] text-slate-500">You have {owned}</p>
                 </div>
-                <span className="font-black text-lg" style={{ color }}>×{qty}</span>
+                <span className="font-black text-lg whitespace-nowrap" style={{ color }}>{p.price_g} G$</span>
               </div>
               <button onClick={() => void onBuy(p)} disabled={!walletAddress || !!pendingPack}
                 className="min-h-11 rounded-lg font-bold text-sm text-black disabled:opacity-40 flex items-center justify-center gap-2"
                 style={{ background: color }}>
-                {busy ? <><Loader2 size={15} className="animate-spin" /> Confirm in wallet…</> : !walletAddress ? 'Sign in to buy' : `Buy · ${p.price_g} G$`}
+                {busy ? <><Loader2 size={15} className="animate-spin" /> Confirm in wallet…</> : !walletAddress ? 'Sign in to buy' : `Buy 1 · ${p.price_g} G$`}
               </button>
               {msg?.pack === p.id && (
                 <p className={`text-xs flex items-center gap-1 ${msg.ok ? 'text-emerald-400' : 'text-red-400'}`}>
