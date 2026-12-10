@@ -36,6 +36,7 @@ import {
 import { dressingFor, dressingColliders, type PropSpec } from './setDressing';
 import { useSurvivalRearm, NeedArmError, type RearmAction } from '@/hooks/useSurvivalRearm';
 import { useGauntlet, type GauntletBoardRow, type SeasonInfo } from '@/hooks/useGauntlet';
+import { assistPull, LOCK_BREAK_PX } from '../input/aimAssist';
 import { AIM_DEFAULTS, SENS_MIN, SENS_MAX, SMOOTH_RATE, touchFlickGain, loadAimSettings, saveAimSettings, type AimSettings, type AimSmoothing } from '../input/aimSettings';
 import { loadSoundSettings, saveSoundSettings, type SoundSettings } from '../audio/soundSettings';
 import { controlStyle, loadControlLayout, saveControlLayout, type ControlLayout } from '../input/controlLayout';
@@ -1322,7 +1323,9 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
   const wantReload = useRef(false);
   const cycleFireMode = useRef(false);
   const lockTarget = useRef<number | null>(null); // id of the locked-on enemy, or null
-  const lockPulse = useRef(0); // brief pop on the reticle the frame a lock is acquired
+  const lockPulse = useRef(0);
+  /** Finger travel since the current lock was taken (px) — enough of it breaks the lock. */
+  const lockDrag = useRef(0); // brief pop on the reticle the frame a lock is acquired
   const locked = useRef(false);
 
   // ── Scene objects ──
@@ -1916,12 +1919,19 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
     // smaller per frame (that is the fix above working), and testing the smoothed number
     // against a fixed threshold would have quietly made lock-on harder to break by
     // dragging — worst on the slow devices this is all for.
+    //
+    // Touch counts TOTAL finger travel since the lock was taken, not travel per frame:
+    // per-frame, a slow precise drag (under 1.5px a frame) never broke the lock, and
+    // the lock kept dragging the view back onto its target against your finger.
+    if (lockTarget.current == null) lockDrag.current = 0;
+    else lockDrag.current += Math.hypot(rawTouchX, rawTouchY);
     const manualLook = Math.abs(mouseDX.current) > 0.5 || Math.abs(mouseDY.current) > 0.5
-      || Math.abs(rawTouchX) > 1.5 || Math.abs(rawTouchY) > 1.5;
+      || lockDrag.current > LOCK_BREAK_PX;
     // The player's multiplier scales mouse and touch together — whichever they use is
     // the one they are tuning, and a device is effectively one or the other.
     const sens = adsMult * aim.look;
     const invY = aim.invertY ? -1 : 1;
+    const yaw0 = yaw.current, pitch0 = pitch.current;
     yaw.current -= (mouseDX.current * LOOK_SENS + tx * TOUCH_LOOK_SENS) * sens;
     pitch.current -= (mouseDY.current * LOOK_SENS + ty * TOUCH_LOOK_SENS) * sens * invY;
     mouseDX.current = 0; mouseDY.current = 0;
@@ -1930,6 +1940,8 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
     if (held('ArrowRight')) yaw.current -= keyStep;
     if (held('ArrowUp')) pitch.current += keyStep * invY;
     if (held('ArrowDown')) pitch.current -= keyStep * invY;
+    // What the player's own look did this frame — aim assist never pulls against it.
+    const inYaw = yaw.current - yaw0, inPitch = pitch.current - pitch0;
 
     // ── Assisted targeting: hard lock-on + tap-to-target ──
     // Point-and-tap for people who can't flick-aim. A Target button locks the nearest
@@ -2023,7 +2035,7 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
     if (lowSpec && lockTarget.current == null && (ct.fire || adsCur.current > 0.35)) {
       const eyeApprox = feetVis.current + THREE.MathUtils.lerp(EYE_STAND, EYE_CROUCH, crouchCur.current);
       const px = pos.current.x, pz = pos.current.z;
-      let bestDiff = 0.3; // ~17° acquisition cone
+      let bestDiff = Infinity;
       let tYaw = 0, tPitch = 0, found = false;
       for (const e of sim.getEnemies()) {
         if (!e.alive || !e.active) continue;
@@ -2045,9 +2057,11 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
         if (diff < bestDiff) { bestDiff = diff; tYaw = wantYaw; tPitch = wantPitch; found = true; }
       }
       if (found) {
-        const k = Math.min(0.22, (ct.fire ? 6 : 3.5) * dt); // gentle magnetism, not a snap
-        yaw.current += angleDiff(tYaw, yaw.current) * k;
-        pitch.current += (tPitch - pitch.current) * k;
+        // A gentle, capped pull onto someone you're already nearly on, and never
+        // against your finger (see input/aimAssist for what this replaced).
+        const [py, pp] = assistPull(angleDiff(tYaw, yaw.current), tPitch - pitch.current, inYaw, inPitch, dt, !!ct.fire);
+        yaw.current += py;
+        pitch.current += pp;
       }
     }
 
@@ -5328,6 +5342,26 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
       }
     }
   };
+  // The weapon dock on touch: a look drag unless it's a quick still tap on a card.
+  const dockAction = useRef<string | null>(null);
+  const dockTouchStart = (e: React.TouchEvent) => {
+    e.stopPropagation();
+    const el = (e.target as HTMLElement).closest('[data-dock]') as HTMLElement | null;
+    dockAction.current = el?.dataset.dock ?? null;
+    lookStart(e);
+  };
+  const dockTouchEnd = (e: React.TouchEvent) => {
+    e.stopPropagation();
+    for (const t of Array.from(e.changedTouches)) if (t.identifier === lookId.current) {
+      lookId.current = null;
+      const a = dockAction.current;
+      dockAction.current = null;
+      if (lookMoved.current || !a || performance.now() - lookStartPos.current.t > 350) continue;
+      if (a === 'plate') controls.current.plate = true;
+      else if (a === 'nade') controls.current.grenade = true;
+      else if (a.startsWith('slot:')) controls.current.slotTap = Number(a.slice(5));
+    }
+  };
   const lookEnd = (e: React.TouchEvent) => {
     for (const t of Array.from(e.changedTouches)) if (t.identifier === lookId.current) {
       lookId.current = null;
@@ -5528,14 +5562,20 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
             sit beside them; tap to fit / throw. On touch it centres in the gap
             between the move stick and the action buttons, so it never covers them. */}
         {dockGuns.length > 0 && !selectOpen && (
-          <div style={{ position: 'absolute', bottom: isTouch ? 10 : 16, left: isTouch ? 'calc(50% - 46px)' : '50%', transform: 'translateX(-50%)', display: 'flex', flexDirection: 'column', alignItems: 'stretch', gap: 5, pointerEvents: 'auto', zIndex: 4 }}>
+          // On touch the dock is part of the look surface: a drag that starts on it
+          // turns the camera like anywhere else, and only a quick, still tap does the
+          // card's action. (It used to swallow every touch, leaving a dead patch in the
+          // lower middle of the screen where swiping did nothing.)
+          <div onTouchStart={dockTouchStart} onTouchMove={lookMove} onTouchEnd={dockTouchEnd} onTouchCancel={dockTouchEnd}
+            style={{ position: 'absolute', bottom: isTouch ? 10 : 16, left: isTouch ? 'calc(50% - 46px)' : '50%', transform: 'translateX(-50%)', display: 'flex', flexDirection: 'column', alignItems: 'stretch', gap: 5, pointerEvents: 'auto', zIndex: 4, touchAction: 'none' }}>
             {/* row 1: the weapons, then the plate */}
             <div style={{ display: 'flex', alignItems: 'stretch', gap: isTouch ? 5 : 6 }}>
               {dockGuns.map((g, i) => (
                 <div key={`${i}-${g}`} ref={(r) => { hud.current.slotCard[i] = r; }}
                   role="button" aria-label={`${GUN_CATALOG[g].name}${i === 0 ? ' (primary)' : ' (pistol)'}`}
                   onMouseDown={(e) => e.stopPropagation()}
-                  onPointerDown={(e) => { e.preventDefault(); e.stopPropagation(); controls.current.slotTap = i; }}
+                  data-dock={`slot:${i}`}
+                  onPointerDown={(e) => { if (e.pointerType !== 'mouse') return; e.preventDefault(); e.stopPropagation(); controls.current.slotTap = i; }}
                   style={{ position: 'relative', width: isTouch ? 132 : 188, height: isTouch ? 36 : 44, display: 'flex', alignItems: 'center', gap: isTouch ? 6 : 9, padding: isTouch ? '0 8px' : '0 11px', borderRadius: 8, border: '1px solid rgba(255,255,255,.12)', background: 'rgba(6,10,16,.55)', backdropFilter: 'blur(4px)', cursor: 'pointer', transition: 'background .12s, border-color .12s, opacity .12s', touchAction: 'none', overflow: 'hidden', boxSizing: 'border-box' }}>
                   <GunIcon gunId={g} size={isTouch ? 30 : 38} color="#cfe0ea" />
                   <div style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', justifyContent: 'center' }}>
@@ -5554,7 +5594,8 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
               {!coopNonHost && (
                 <div ref={(r) => { hud.current.dockPlate = r; }} role="button" aria-label="Fit an armor plate"
                   onMouseDown={(e) => e.stopPropagation()}
-                  onPointerDown={(e) => { e.preventDefault(); e.stopPropagation(); controls.current.plate = true; }}
+                  data-dock="plate"
+                  onPointerDown={(e) => { if (e.pointerType !== 'mouse') return; e.preventDefault(); e.stopPropagation(); controls.current.plate = true; }}
                   style={{ position: 'relative', width: isTouch ? 56 : 70, height: isTouch ? 36 : 44, display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 5, borderRadius: 8, border: '1px solid rgba(127,214,255,.35)', background: 'rgba(6,10,16,.6)', backdropFilter: 'blur(4px)', cursor: 'pointer', touchAction: 'none', overflow: 'hidden', boxSizing: 'border-box' }}>
                   <svg width={isTouch ? 16 : 20} height={isTouch ? 16 : 20} viewBox="0 0 24 24" fill="none" stroke="#7fd6ff" strokeWidth="2"><path d="M12 3l7 3v5c0 4.5-3 8-7 10-4-2-7-5.5-7-10V6z" /></svg>
                   <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start' }}>
@@ -5570,7 +5611,8 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
               {!isTouch && !coopNonHost && (
                 <div ref={(r) => { hud.current.dockNade = r; }} role="button" aria-label="Throw a grenade"
                   onMouseDown={(e) => e.stopPropagation()}
-                  onPointerDown={(e) => { e.preventDefault(); e.stopPropagation(); controls.current.grenade = true; }}
+                  data-dock="nade"
+                  onPointerDown={(e) => { if (e.pointerType !== 'mouse') return; e.preventDefault(); e.stopPropagation(); controls.current.grenade = true; }}
                   style={{ width: 70, height: 44, display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 5, borderRadius: 8, border: '1px solid rgba(255,179,71,.35)', background: 'rgba(6,10,16,.6)', backdropFilter: 'blur(4px)', cursor: 'pointer', boxSizing: 'border-box' }}>
                   <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#ffb347" strokeWidth="2"><circle cx="12" cy="14" r="6" /><path d="M12 8V5h3M15 5l2-2" /></svg>
                   <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start' }}>
