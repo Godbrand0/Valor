@@ -23,6 +23,8 @@ export default function IdentityVerification({ walletAddress, onVerified }: Prop
   // "Verification Required" button for a frame first.
   const [signing, setSigning] = useState(true)
   const autoChecked = useRef(false)
+  // True once a re-check has come back "no", so the button never looks dead.
+  const [stillUnverified, setStillUnverified] = useState(false)
 
   // Detection only: read-only whitelist check keyed to the wallet address.
   // Needs no Magic wallet / signature, so it works on every device and lets
@@ -105,6 +107,7 @@ export default function IdentityVerification({ walletAddress, onVerified }: Prop
         setTimeout(onVerified, 900)
       } else {
         console.log('[IdentityVerification] handleRecheckAfterFV: still not whitelisted')
+        setStillUnverified(true)
       }
     } catch (err) {
       console.error('[IdentityVerification] handleRecheckAfterFV encountered unexpected error:', err)
@@ -253,6 +256,18 @@ export default function IdentityVerification({ walletAddress, onVerified }: Prop
             >
               Already verified — continue
             </button>
+
+            {stillUnverified && (
+              <div role="status" className="px-4 py-3 rounded-xl w-full"
+                style={{ background: 'rgba(234,179,8,0.08)', border: '1px solid rgba(234,179,8,0.3)' }}>
+                <p className="text-amber-300 text-sm leading-relaxed">
+                  GoodDollar hasn&apos;t approved this wallet yet. If you just finished the face check, give it a while and try again.
+                </p>
+                <p className="text-slate-500 text-xs mt-2">
+                  Wallet checked: {walletAddress.slice(0, 6)}…{walletAddress.slice(-4)}
+                </p>
+              </div>
+            )}
           </motion.div>
         )}
 
