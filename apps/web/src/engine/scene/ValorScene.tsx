@@ -29,7 +29,7 @@ import { useGunPrototypes, GUN_LENGTH } from './gunModels';
 import { OperatorRig, type OperatorApi } from './OperatorRig';
 import { FieldScenery } from './FieldScenery';
 import { useShaderWarmup } from './shaderWarmup';
-import { FINALE_ID } from '../fps/campaign';
+import { FINALE_ID, STORY_OPS } from '../fps/campaign';
 import { CAMPAIGN, CAMPAIGN_KEY, PROGRESS_KEY, ZONE_THEMES, themeForMission, SURVIVAL_MISSION, GAUNTLET_MISSION, ENDLESS_MISSION, SEASONAL_MISSION, survivalWaveCount, survivalWaveHp, gauntletWaveCount, gauntletWaveHp, type Mission } from '../fps/campaign';
 import {
   buildChain, generateRoom, entryCap, spawnPointFor, zForWaveStart, firstRoomOfWave, roomsForWave, ROOM_W,
@@ -5016,7 +5016,7 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
     : mode === 'survival' ? SURVIVAL_MISSION
     : CAMPAIGN[Math.min(missionIndex, CAMPAIGN.length - 1)];
   // The Gauntlet is a prestige tier — earned by finishing the campaign.
-  const gauntletUnlocked = progress >= CAMPAIGN.length;
+  const gauntletUnlocked = progress >= STORY_OPS; // the server's gate: pve_level 15
 
   const unlock = (upto: number) => setProgress((pr) => {
     const np = Math.min(CAMPAIGN.length, Math.max(pr, upto));

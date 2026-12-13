@@ -487,6 +487,11 @@ export const CAMPAIGN: Mission[] = [
 /** The op whose clear is the story's ending (VALOR IS DEAD). Not the last op any more:
  *  the open-road chapter continues after it. */
 export const FINALE_ID = 'rift-valor';
+/** Ops in the STORY (up to and including the finale): what "finished the campaign"
+ *  means for unlocks. Endless and the Gauntlet open here (the server's Gauntlet gate
+ *  is pve_level 15), not at CAMPAIGN.length — that grows as chapters are added, and
+ *  tying unlocks to it would re-lock them for everyone who'd already beaten Valor. */
+export const STORY_OPS = CAMPAIGN.findIndex((m) => m.id === FINALE_ID) + 1;
 
 // ── SURVIVAL · an open kill-house; the pool spawns in escalating waves ──
 const SURV_WALLS: CoverBox[] = [
