@@ -80,9 +80,9 @@ const GRASS_A = new THREE.Color('#5f8236'), GRASS_B = new THREE.Color('#79963f')
 const DIRT = new THREE.Color('#8a6e4a'), DIRT_DARK = new THREE.Color('#6b5236'), GRAVEL = new THREE.Color('#8b8778');
 
 function groundGeometry(b: Bounds, path: readonly [number, number][], road?: { z: number; width: number }) {
-  const pad = 10;
+  const pad = 4; // a little under the foot of the hills (Outskirts) on every side
   const w = b.maxX - b.minX + pad * 2, d = b.maxZ - b.minZ + pad * 2;
-  const g = new THREE.PlaneGeometry(w, d, Math.round(w / 0.7), Math.round(d / 0.7));
+  const g = new THREE.PlaneGeometry(w, d, Math.round(w / 0.9), Math.round(d / 0.9));
   g.rotateX(-Math.PI / 2);
   g.translate((b.minX + b.maxX) / 2, 0, (b.minZ + b.maxZ) / 2);
   const pos = g.attributes.position as THREE.BufferAttribute;
@@ -277,36 +277,10 @@ function barrierGeometry(c: CoverBox, seed: number): THREE.BufferGeometry {
   return mergeGeometries(parts);
 }
 
-/** A rail fence on the map's edge, with a gap (and a barrier) where the road leaves. */
-function fenceGeometry(b: Bounds, road?: { z: number; width: number }): THREE.BufferGeometry {
+/** Where the road meets the hills, a barrier across it on each side. */
+function roadEndsGeometry(b: Bounds, road?: { z: number; width: number }): THREE.BufferGeometry {
   const parts: THREE.BufferGeometry[] = [];
-  const x0 = b.minX - 0.9, x1 = b.maxX + 0.9, z0 = b.minZ - 0.9, z1 = b.maxZ + 0.9;
-  const inRoad = (z: number) => !!road && Math.abs(z - road.z) < road.width / 2 + 0.6;
-  const post = (x: number, z: number, i: number) => {
-    const p = new THREE.BoxGeometry(0.14, 1.25 + (i % 3) * 0.06, 0.14); p.translate(x, 0.6, z);
-    p.rotateY(0); parts.push(paint(p, '#6a5238', 0.2, i));
-  };
-  const rail = (ax: number, az: number, bx: number, bz: number, y: number, i: number) => {
-    const len = Math.hypot(bx - ax, bz - az);
-    const r = new THREE.BoxGeometry(len, 0.09, 0.06);
-    r.rotateY(-Math.atan2(bz - az, bx - ax));
-    r.translate((ax + bx) / 2, y, (az + bz) / 2);
-    parts.push(paint(r, '#7d6244', 0.15, i));
-  };
-  let i = 0;
-  const run = (ax: number, az: number, bx: number, bz: number) => {
-    const len = Math.hypot(bx - ax, bz - az), n = Math.max(1, Math.round(len / 2.6));
-    let prev: [number, number] | null = null;
-    for (let k = 0; k <= n; k++) {
-      const x = ax + ((bx - ax) * k) / n, z = az + ((bz - az) * k) / n;
-      if (inRoad(z) && ax === bx) { prev = null; continue; }
-      post(x, z, i++);
-      if (prev) { rail(prev[0], prev[1], x, z, 0.55, i); rail(prev[0], prev[1], x, z, 1.0, i + 1); }
-      prev = [x, z];
-    }
-  };
-  run(x0, z0, x1, z0); run(x0, z1, x1, z1); run(x0, z0, x0, z1); run(x1, z0, x1, z1);
-  if (road) for (const x of [x0, x1]) {
+  if (road) for (const x of [b.minX - 0.4, b.maxX + 0.4]) {
     parts.push(barrierGeometry({ x, z: road.z, w: 0.6, d: road.width * 0.8, h: 0.9 }, 7));
   }
   return mergeGeometries(parts);
@@ -348,7 +322,14 @@ function swayMaterial(uTime: { value: number }, amp: number): THREE.MeshLambertM
   return m;
 }
 
-export function FieldScenery({ cover, bounds, path, road, minimal, lightFx }: {
+/** Grass grows in a window of CELL-sized squares around the viewer (WINDOW cells each
+ *  way), re-laid as they cross into a new cell. Every cell's grass is seeded by the
+ *  cell, so walking back somewhere shows the same tufts. */
+const CELL = 8, WINDOW = 4;
+
+export function FieldScenery({ cover, bounds, path, road, minimal, lightFx, viewPos }: {
+  /** Where the viewer is (the grass window follows it). */
+  viewPos: () => { x: number; z: number };
   cover: readonly CoverBox[];
   bounds: Bounds;
   path: readonly [number, number][];
@@ -373,7 +354,9 @@ export function FieldScenery({ cover, bounds, path, road, minimal, lightFx }: {
         ...by('truck').map((c, i) => truckGeometry(c, 50 + i)),
         ...by('barrier').map((c, i) => barrierGeometry(c, 80 + i)),
       ]),
-      fence: fenceGeometry(bounds, road),
+      // No perimeter fence: the map's edge is the foot of the hills. The road is
+      // closed off with a barrier where it meets them.
+      fence: roadEndsGeometry(bounds, road),
     };
   }, [cover, bounds, road]);
 
@@ -389,10 +372,12 @@ export function FieldScenery({ cover, bounds, path, road, minimal, lightFx }: {
     flower: new THREE.MeshLambertMaterial({ vertexColors: false }),
   }), []);
 
-  // Grass, tall clumps, flowers: instanced, placed once.
-  const grassCount = minimal ? 0 : lightFx ? 2600 : 5200;
-  const tallCount = minimal ? 0 : lightFx ? 160 : 340;
-  const flowerCount = minimal ? 0 : lightFx ? 140 : 300;
+  // Grass, tall clumps, flowers: instanced, grown in a window around the viewer.
+  const cells = (WINDOW * 2 + 1) ** 2;
+  const perGrass = minimal ? 0 : lightFx ? 28 : 58;
+  const perTall = minimal ? 0 : lightFx ? 2 : 4;
+  const perFlower = minimal ? 0 : lightFx ? 2 : 4;
+  const grassCount = perGrass * cells, tallCount = perTall * cells, flowerCount = perFlower * cells;
   const geos = useMemo(() => ({
     tuft: tuftGeometry(3, 0.3, '#56782f', '#b9c46a'),
     tall: tuftGeometry(6, 0.85, '#4f6e2c', '#c8bd6a'),
@@ -401,49 +386,76 @@ export function FieldScenery({ cover, bounds, path, road, minimal, lightFx }: {
   const grassRef = useRef<THREE.InstancedMesh>(null);
   const tallRef = useRef<THREE.InstancedMesh>(null);
   const flowerRef = useRef<THREE.InstancedMesh>(null);
-  useEffect(() => {
-    const r = rng(9001);
-    const m = new THREE.Matrix4(), q = new THREE.Quaternion(), p = new THREE.Vector3(), s = new THREE.Vector3(), up = new THREE.Vector3(0, 1, 0);
-    const pad = 2.5;
-    const blocked = (x: number, z: number, margin: number) =>
-      (road && Math.abs(z - road.z) < road.width / 2 + 0.5) ||
-      cover.some((c) => Math.abs(x - c.x) < c.w / 2 + margin && Math.abs(z - c.z) < c.d / 2 + margin);
-    const place = (mesh: THREE.InstancedMesh | null, n: number, accept: (x: number, z: number) => boolean, scale: () => number, color?: () => THREE.Color) => {
-      if (!mesh) return;
-      let k = 0;
-      for (let tries = 0; tries < n * 8 && k < n; tries++) {
-        const x = bounds.minX - pad + r() * (bounds.maxX - bounds.minX + pad * 2);
-        const z = bounds.minZ - pad + r() * (bounds.maxZ - bounds.minZ + pad * 2);
-        if (!accept(x, z)) continue;
-        q.setFromAxisAngle(up, r() * Math.PI * 2);
-        const k2 = scale();
-        mesh.setMatrixAt(k, m.compose(p.set(x, 0, z), q, s.set(k2, k2, k2)));
-        if (color) mesh.setColorAt(k, color());
-        k++;
+  // Covers bucketed by cell, so a tuft only checks the boxes near it.
+  const coverByCell = useMemo(() => {
+    const m = new Map<string, CoverBox[]>();
+    for (const c of cover) {
+      const x0 = Math.floor((c.x - c.w / 2 - 1) / CELL), x1 = Math.floor((c.x + c.w / 2 + 1) / CELL);
+      const z0 = Math.floor((c.z - c.d / 2 - 1) / CELL), z1 = Math.floor((c.z + c.d / 2 + 1) / CELL);
+      for (let i = x0; i <= x1; i++) for (let j = z0; j <= z1; j++) {
+        const k = `${i},${j}`; (m.get(k) ?? m.set(k, []).get(k)!).push(c);
       }
-      mesh.count = k;
+    }
+    return m;
+  }, [cover]);
+  const shownCell = useRef<string | null>(null);
+  const petals = useMemo(() => [new THREE.Color('#efeadf'), new THREE.Color('#e6c95a'), new THREE.Color('#b49ad0'), new THREE.Color('#d98a80')], []);
+
+  const layoutGrass = (ccx: number, ccz: number) => {
+    const m = new THREE.Matrix4(), q = new THREE.Quaternion(), p = new THREE.Vector3(), s3 = new THREE.Vector3(), up = new THREE.Vector3(0, 1, 0);
+    let ng = 0, nt = 0, nf = 0;
+    const put = (mesh: THREE.InstancedMesh | null, i: number, x: number, y: number, z: number, k: number, rot: number) => {
+      if (!mesh) return;
+      q.setFromAxisAngle(up, rot);
+      mesh.setMatrixAt(i, m.compose(p.set(x, y, z), q, s3.set(k, k, k)));
+    };
+    for (let ci = ccx - WINDOW; ci <= ccx + WINDOW; ci++) for (let cj = ccz - WINDOW; cj <= ccz + WINDOW; cj++) {
+      const x0 = ci * CELL, z0 = cj * CELL;
+      // Nothing to grow beyond the foot of the hills.
+      if (x0 + CELL < bounds.minX - 3 || x0 > bounds.maxX + 3 || z0 + CELL < bounds.minZ - 3 || z0 > bounds.maxZ + 3) continue;
+      const near = coverByCell.get(`${ci},${cj}`) ?? [];
+      const r = rng(((ci * 73856093) ^ (cj * 19349663)) | 0);
+      const blocked = (x: number, z: number, margin: number) =>
+        (road && Math.abs(z - road.z) < road.width / 2 + 0.5) ||
+        near.some((c) => Math.abs(x - c.x) < c.w / 2 + margin && Math.abs(z - c.z) < c.d / 2 + margin);
+      const onPath = (x: number, z: number, d: number) => distToPath(x, z, path) < d;
+      for (let k = 0; k < perGrass * 2 && ng < grassCount; k++) {
+        const x = x0 + r() * CELL, z = z0 + r() * CELL, rot = r() * 6.283, sc = 0.7 + r() * 0.9, roll = r();
+        if (blocked(x, z, 0.15)) continue;
+        if (roll >= (onPath(x, z, 1.2) ? 0.08 : 0.35 + fbm(x * 0.12, z * 0.12) * 0.9)) continue;
+        put(grassRef.current, ng++, x, 0, z, sc, rot);
+      }
+      for (let k = 0; k < perTall * 3 && nt < tallCount; k++) {
+        const x = x0 + r() * CELL, z = z0 + r() * CELL, rot = r() * 6.283, sc = 0.85 + r() * 0.5;
+        if (fbm(x * 0.07 + 9, z * 0.07) <= 0.56 || blocked(x, z, 0.4) || onPath(x, z, 2.5)) continue;
+        put(tallRef.current, nt++, x, 0, z, sc, rot);
+      }
+      for (let k = 0; k < perFlower * 3 && nf < flowerCount; k++) {
+        const x = x0 + r() * CELL, z = z0 + r() * CELL, sc = 0.8 + r() * 0.6, col = petals[Math.floor(r() * petals.length)];
+        if (fbm(x * 0.1 + 3, z * 0.1) <= 0.5 || blocked(x, z, 0.3) || onPath(x, z, 1.6)) continue;
+        put(flowerRef.current, nf, x, 0.22 + (nf % 5) * 0.03, z, sc, 0);
+        flowerRef.current?.setColorAt(nf, col);
+        nf++;
+      }
+    }
+    for (const [mesh, n] of [[grassRef.current, ng], [tallRef.current, nt], [flowerRef.current, nf]] as const) {
+      if (!mesh) continue;
+      mesh.count = n;
       mesh.instanceMatrix.needsUpdate = true;
       if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
       mesh.computeBoundingSphere();
-    };
-    // Clumped: a tuft lands where the noise says "meadow", sparse on the worn path.
-    place(grassRef.current, grassCount, (x, z) => {
-      if (blocked(x, z, 0.15)) return false;
-      const onPath = distToPath(x, z, path) < 1.2;
-      return r() < (onPath ? 0.08 : 0.35 + fbm(x * 0.12, z * 0.12) * 0.9);
-    }, () => 0.7 + r() * 0.9);
-    // Tall grass in patches away from the path: long enough to hide a crouched body.
-    place(tallRef.current, tallCount, (x, z) => !blocked(x, z, 0.4) && distToPath(x, z, path) > 2.5 && fbm(x * 0.07 + 9, z * 0.07) > 0.56, () => 0.85 + r() * 0.5);
-    const petals = [new THREE.Color('#efeadf'), new THREE.Color('#e6c95a'), new THREE.Color('#b49ad0'), new THREE.Color('#d98a80')];
-    place(flowerRef.current, flowerCount, (x, z) => !blocked(x, z, 0.3) && distToPath(x, z, path) > 1.6 && fbm(x * 0.1 + 3, z * 0.1) > 0.5,
-      () => 0.8 + r() * 0.6, () => petals[Math.floor(r() * petals.length)]);
-    // Flowers sit on a stem's height.
-    if (flowerRef.current) {
-      const fm = flowerRef.current, mm = new THREE.Matrix4();
-      for (let i = 0; i < fm.count; i++) { fm.getMatrixAt(i, mm); mm.elements[13] = 0.22 + (i % 5) * 0.03; fm.setMatrixAt(i, mm); }
-      fm.instanceMatrix.needsUpdate = true;
     }
-  }, [grassCount, tallCount, flowerCount, cover, bounds, path, road]);
+  };
+  useFrame(() => {
+    if (grassCount === 0) return;
+    const v = viewPos();
+    const cx = Math.floor(v.x / CELL), cz = Math.floor(v.z / CELL);
+    const key = `${cx},${cz}`;
+    if (shownCell.current === key) return;
+    shownCell.current = key;
+    layoutGrass(cx, cz);
+  });
+  useEffect(() => { shownCell.current = null; }, [coverByCell, grassCount]);
 
   useEffect(() => () => {
     Object.values(mats).forEach((m) => m.dispose());

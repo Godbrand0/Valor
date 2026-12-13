@@ -570,10 +570,16 @@ const ENDLESS_RIG_STEP = ENDLESS_FLOOR_D / 20;
  *  juddering, while a texel-sized step keeps shadow edges stable against the world. */
 const ENDLESS_SHADOW_TEXEL = 44 / 2048;
 /** Where an open field's hills begin: just past its fence (stable per bounds object). */
-const fieldOutskirtsCache = new WeakMap<object, { inner: number; halfD: number }>();
+// The hills start right at the map's edge, so the ground rising in front of you is the
+// boundary (no fence), and they ring the MAP's centre, which isn't the origin.
+const fieldOutskirtsCache = new WeakMap<object, { inner: number; halfD: number; centerZ: number; halfW: number }>();
 function FIELD_OUTSKIRTS(b: { minX: number; maxX: number; minZ: number; maxZ: number }) {
   let v = fieldOutskirtsCache.get(b);
-  if (!v) { v = { inner: Math.max(-b.minX, b.maxX) + 4, halfD: Math.max(-b.minZ, b.maxZ) + 4 }; fieldOutskirtsCache.set(b, v); }
+  if (!v) {
+    const inner = Math.max(-b.minX, b.maxX) + 1;
+    v = { inner, halfD: (b.maxZ - b.minZ) / 2 + 1, centerZ: (b.minZ + b.maxZ) / 2, halfW: inner + 46 };
+    fieldOutskirtsCache.set(b, v);
+  }
   return v;
 }
 
@@ -947,6 +953,8 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
   const theme = themeForMission(mission);
   /** An open-country op (no compound): see scene/FieldScenery. */
   const isField = mission.terrain === 'field';
+  /** The player's ground position, read each frame by the field's grass window. */
+  const viewPosOf = useCallback(() => ({ x: pos.current.x, z: pos.current.z }), []); // eslint-disable-line react-hooks/exhaustive-deps
   const outskirtsStyle: OutskirtsStyle = isField ? 'field'
     : mission.zone === 'PROVING GROUND' ? 'proving'
     : mission.zone === 'THE RIFT' ? 'rift'
@@ -4167,7 +4175,7 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
           are still the colliders — these meshes are built to sit on them) */}
       {isField && mission.bounds && (
         <FieldScenery cover={mission.cover} bounds={mission.bounds} path={mission.field?.path ?? []}
-          road={mission.field?.road} minimal={minimal} lightFx={lightFx} />
+          road={mission.field?.road} minimal={minimal} lightFx={lightFx} viewPos={viewPosOf} />
       )}
 
       {/* armor plates / grenades dropped by the dead (placed per frame) */}
