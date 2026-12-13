@@ -44,9 +44,16 @@ export interface OutskirtsOpts {
   halfD?: number;
   /** Houses on the hillsides (default true; open country has none). */
   houses?: boolean;
+  /** Where the flat ground is centred along Z (default 0). An open map isn't
+   *  centred on the origin: the hills ring IT, not the origin. */
+  centerZ?: number;
+  /** Terrain half-width (default HALF_W): a wide open map needs its hills further out. */
+  halfW?: number;
 }
 const innerOf = (o: OutskirtsOpts) => o.inner ?? INNER;
 const halfDOf = (o: OutskirtsOpts) => o.halfD ?? COMPOUND_HALF_D;
+const cZ = (o: OutskirtsOpts) => o.centerZ ?? 0;
+export const halfWOf = (o: OutskirtsOpts) => o.halfW ?? HALF_W;
 
 const smooth = (t: number) => { const c = Math.max(0, Math.min(1, t)); return c * c * (3 - 2 * c); };
 const K = (2 * Math.PI) / TILE; // z frequency that repeats exactly once per tile
@@ -58,7 +65,7 @@ const K = (2 * Math.PI) / TILE; // z frequency that repeats exactly once per til
  */
 export function hillHeight(x: number, z: number, opts: OutskirtsOpts): number {
   const side = smooth((Math.abs(x) - innerOf(opts)) / 24);
-  const end = opts.ends ? smooth((Math.abs(z) - halfDOf(opts)) / 22) : 0;
+  const end = opts.ends ? smooth((Math.abs(z - cZ(opts)) - halfDOf(opts)) / 22) : 0;
   const g = Math.max(side, end);
   if (g <= 0) return VALLEY_Y;
   // Integer multiples of K in z keep every term periodic over one TILE.
@@ -101,7 +108,7 @@ function pickKind(style: OutskirtsStyle, r: number): TreeKind {
 
 /** Is (x,z) on the compound / corridor, where nothing tall may stand? */
 function onPlayfield(x: number, z: number, opts: OutskirtsOpts): boolean {
-  if (Math.abs(x) < innerOf(opts) + 2.5) return opts.ends ? Math.abs(z) < halfDOf(opts) + 3 : true;
+  if (Math.abs(x) < innerOf(opts) + 2.5) return opts.ends ? Math.abs(z - cZ(opts)) < halfDOf(opts) + 3 : true;
   return false;
 }
 
@@ -118,7 +125,7 @@ export function treesForTile(z0: number, style: OutskirtsStyle, opts: OutskirtsO
     const side = r() < 0.5 ? -1 : 1;
     // Denser near the compound (where you can see them), thinning toward the fog.
     const inner = innerOf(opts);
-    const x = side * (inner + 4 + Math.pow(r(), 1.6) * (HALF_W - inner - 10));
+    const x = side * (inner + 4 + Math.pow(r(), 1.6) * (halfWOf(opts) - inner - 10));
     const z = z0 + r() * TILE;
     if (onPlayfield(x, z, opts)) continue;
     // Keep clear of each other a little, so the canopy reads as trees, not a hedge.

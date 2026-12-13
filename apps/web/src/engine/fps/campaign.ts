@@ -230,18 +230,22 @@ const C_OBJ = { breach: [0, 4.5] as [number, number], push: [0, -5.5] as [number
 //    truck abandoned on it), then on into a treeline. Cover is what the land has:
 //    rocks, tree trunks, fallen logs and the vehicles. Fewer trees than grass. +z is
 //    south (the start), the push runs toward −z. ──
-const F_BOUNDS = { minX: -29.4, maxX: 29.4, minZ: -45.4, maxZ: 41.6 };
+// The map runs well past the original route in every direction: x ±62, z −98..64.
+// No fence: its edge is the foot of the hills (Outskirts rings exactly this box).
+const F_BOUNDS = { minX: -62, maxX: 62, minZ: -98, maxZ: 64 };
 const F_START: [number, number] = [0, 39];
-/** The map's edge: four invisible walls (drawn as a fence by FieldScenery). */
+/** The map's edge: four invisible walls where the hills begin (the climb is the
+ *  boundary you see; these just keep bodies on the flat). */
 const F_WALLS: CoverBox[] = [
-  { x: -30.3, z: -2, w: 0.6, d: 89, h: WALL_H }, { x: 30.3, z: -2, w: 0.6, d: 89, h: WALL_H },
-  { x: 0, z: 42.5, w: 61.2, d: 0.6, h: WALL_H }, { x: 0, z: -46.3, w: 61.2, d: 0.6, h: WALL_H },
+  { x: -62.6, z: -17, w: 0.6, d: 164, h: WALL_H }, { x: 62.6, z: -17, w: 0.6, d: 164, h: WALL_H },
+  { x: 0, z: 64.6, w: 125.8, d: 0.6, h: WALL_H }, { x: 0, z: -98.6, w: 125.8, d: 0.6, h: WALL_H },
 ];
 /** The road: centre line z, full width (both lanes). Scenery reads it too. */
 export const F_ROAD = { z: -20, width: 7 };
 /** The dirt path the level is walked along, as a polyline (scenery paints it). */
 export const F_PATH: [number, number][] = [
-  [0, 42], [0, 34], [-3, 26], [-2.5, 17], [1.5, 7], [1, -4], [-1, -14], [-1, -24], [2.5, -32], [4, -45],
+  [0, 64], [0.5, 52], [0, 42], [0, 34], [-3, 26], [-2.5, 17], [1.5, 7], [1, -4], [-1, -14], [-1, -24], [2.5, -32], [4, -45],
+  [8, -62], [6, -80], [9, -98],
 ];
 /**
  * A car parked along X, as TWO boxes: the body (sill to bonnet, full length) and the
@@ -286,8 +290,79 @@ const F_COVER: CoverBox[] = [
   { x: -6, z: -36, w: 3.2, d: 0.7, h: 0.6, kind: 'log' },
   // the road: abandoned cars, a truck across one lane, a concrete barrier
   ...car(-22, -18.3), ...car(-8, -21.6), ...truck(5, -18.6), ...car(18, -21.4), ...car(-15, -26.2),
+  // further along the road, both ways
+  ...car(-50, -21.4), ...car(-37, -18.4), ...truck(36, -21.2), ...car(52, -18.3), ...car(44, -25.8),
   { x: 0.5, z: -22.8, w: 2.6, d: 0.6, h: 0.9, kind: 'barrier' },
 ];
+// ── Squads all over the wider map (rooms 4-8): optional, posted in pairs behind
+//    their own rocks. Out here they wake on sight or sound, then hunt. ──
+const F_SQUAD_ROCKS: CoverBox[] = [
+  { x: -46, z: 24, w: 2.4, d: 1.8, h: 1.4, kind: 'rock' }, { x: -41, z: 19, w: 2.0, d: 1.6, h: 1.3, kind: 'rock' },   // west meadow
+  { x: 44, z: 28, w: 2.6, d: 2.0, h: 1.5, kind: 'rock' }, { x: 49, z: 22, w: 2.0, d: 1.8, h: 1.3, kind: 'rock' },     // east meadow
+  { x: -44, z: -36, w: 2.4, d: 2.0, h: 1.5, kind: 'rock' }, { x: -50, z: -42, w: 2.0, d: 1.6, h: 1.2, kind: 'rock' }, // west, over the road
+  { x: 42, z: -48, w: 2.6, d: 2.0, h: 1.6, kind: 'rock' }, { x: 47, z: -55, w: 2.2, d: 1.8, h: 1.4, kind: 'rock' },   // east, over the road
+  { x: -4, z: -76, w: 2.6, d: 2.0, h: 1.5, kind: 'rock' }, { x: 4, z: -80, w: 2.4, d: 1.8, h: 1.4, kind: 'rock' },    // north woods
+];
+const F_SQUADS: EnemySpec[] = [
+  { pos: [-48, 24], room: 4 }, { pos: [-42.8, 19], room: 4 },
+  { pos: [46.1, 28], room: 5 }, { pos: [50.8, 22], room: 5 },
+  { pos: [-44, -37.8], room: 6 }, { pos: [-50, -43.6], room: 6 },
+  { pos: [42, -49.8], room: 7 }, { pos: [47, -56.7], room: 7 },
+  { pos: [-4, -77.8], room: 8 }, { pos: [4, -81.7], room: 8 },
+];
+
+/** Distance from (x,z) to a polyline. */
+function distToPolyline(x: number, z: number, path: readonly [number, number][]): number {
+  let best = Infinity;
+  for (let i = 0; i < path.length - 1; i++) {
+    const [ax, az] = path[i], [bx, bz] = path[i + 1];
+    const dx = bx - ax, dz = bz - az;
+    const t = Math.max(0, Math.min(1, ((x - ax) * dx + (z - az) * dz) / (dx * dx + dz * dz || 1)));
+    best = Math.min(best, Math.hypot(x - (ax + dx * t), z - (az + dz * t)));
+  }
+  return best;
+}
+
+/**
+ * The rest of the land: rocks, trees (fewer) and fallen logs strewn over everything
+ * outside the authored route. Deterministic (one seed), so every client — and the
+ * server's anti-cheat — sees the same map. Kept off the road, the path, the start,
+ * and clear of every authored box and enemy post.
+ */
+function fieldScatter(fixed: readonly CoverBox[], posts: readonly [number, number][]): CoverBox[] {
+  let seed = 1601;
+  const r = () => {
+    seed = (seed + 0x6d2b79f5) | 0;
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  const out: CoverBox[] = [];
+  const r1 = (v: number) => Math.round(v * 10) / 10;
+  const clear = (c: CoverBox, gap: number) => [...fixed, ...out].every((o) =>
+    Math.abs(c.x - o.x) > (c.w + o.w) / 2 + gap || Math.abs(c.z - o.z) > (c.d + o.d) / 2 + gap);
+  for (let tries = 0; tries < 3000 && out.length < 80; tries++) {
+    const x = F_BOUNDS.minX + 4 + r() * (F_BOUNDS.maxX - F_BOUNDS.minX - 8);
+    const z = F_BOUNDS.minZ + 4 + r() * (F_BOUNDS.maxZ - F_BOUNDS.minZ - 8);
+    if (Math.abs(x) < 31 && z > -47 && z < 44) continue;                    // the authored route
+    if (Math.abs(z - F_ROAD.z) < F_ROAD.width / 2 + 2.5) continue;           // the road
+    if (distToPolyline(x, z, F_PATH) < 3) continue;                          // the path
+    if (Math.hypot(x - F_START[0], z - F_START[1]) < 10) continue;          // the start
+    if (posts.some(([px, pz]) => Math.hypot(x - px, z - pz) < 3.5)) continue; // enemy posts
+    const roll = r();
+    let c: CoverBox;
+    if (roll < 0.58) c = { x: r1(x), z: r1(z), w: r1(1.6 + r() * 1.8), d: r1(1.4 + r() * 1.4), h: r1(0.9 + r() * 1.0), kind: 'rock' };
+    else if (roll < 0.8) c = { x: r1(x), z: r1(z), w: 0.5, d: 0.5, h: 6, kind: 'tree' };
+    else {
+      const along = r() < 0.5, len = r1(3 + r() * 1.2);
+      c = { x: r1(x), z: r1(z), w: along ? len : 0.7, d: along ? 0.7 : len, h: 0.6, kind: 'log' };
+    }
+    if (!clear(c, 3.5)) continue;
+    out.push(c);
+  }
+  return out;
+}
+
 const F_ENEMIES: EnemySpec[] = [
   // room 1 · the rock outcrop, each one tucked behind a rock (north side: away from you)
   { pos: [-6, 9.9], room: 1 }, { pos: [4, 8.4], room: 1 }, { pos: [14, 6.2], room: 1 }, { pos: [-16, 4.2], room: 1 },
@@ -295,7 +370,10 @@ const F_ENEMIES: EnemySpec[] = [
   { pos: [-8, -23.6], room: 2 }, { pos: [5, -21], room: 2 }, { pos: [18, -23.4], room: 2 }, { pos: [-22, -20.2], room: 2 }, { pos: [0.5, -24.1], room: 2 },
   // room 3 · the treeline over the road
   { pos: [-10, -33.4], room: 3 }, { pos: [9, -36], room: 3 }, { pos: [15, -42.2], room: 3 }, { pos: [6, -40.2], room: 3 },
+  ...F_SQUADS,
 ];
+const F_ALL_COVER: CoverBox[] = [...F_COVER, ...F_SQUAD_ROCKS];
+const F_FULL_COVER: CoverBox[] = [...F_ALL_COVER, ...fieldScatter([...F_WALLS, ...F_ALL_COVER], F_ENEMIES.map((e) => e.pos))];
 const F_OBJECTIVES: Objective[] = [
   { text: 'MOVE UP THE TRAIL', kind: 'reach', pos: [-2.5, 22], activateRoom: 1 },
   { text: 'CLEAR THE OUTCROP', kind: 'clear', room: 1, pos: [0, 8] },
@@ -497,7 +575,7 @@ export const CAMPAIGN: Mission[] = [
     story: "Valor is gone, but his crew isn't. What's left of them ran for the highway north. No walls out here, no doors to kick — just grass, rock and a long road. Use the land.",
     brief: 'up the trail · clear the outcrop · break the roadblock · take the treeline',
     terrain: 'field', bounds: F_BOUNDS, field: { path: F_PATH, road: F_ROAD },
-    start: F_START, walls: F_WALLS, cover: F_COVER,
+    start: F_START, walls: F_WALLS, cover: F_FULL_COVER,
     enemies: F_ENEMIES,
     objectives: F_OBJECTIVES,
   },

@@ -754,7 +754,7 @@ fn max_rewardable_kills(level: i32) -> i32 {
         1 => 9,  2 => 12, 3 => 20, 4 => 11, 5 => 8,
         6 => 9,  7 => 11, 8 => 8,  9 => 11, 10 => 11,
         11 => 9, 12 => 10, 13 => 8, 14 => 11, 15 => 8,
-        16 => 13, // THE OPEN ROAD · COUNTRY MILE (open country, three squads)
+        16 => 23, // THE OPEN ROAD · COUNTRY MILE (open country: 3 route squads + 5 roaming)
         _ => 10,
     }
 }

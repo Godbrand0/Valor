@@ -16,7 +16,7 @@ import { useFrame } from '@react-three/fiber';
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import {
-  TILE, HALF_W, hillHeight, treesForTile, housesForTile, grassForTile, tilesAround,
+  TILE, halfWOf, hillHeight, treesForTile, housesForTile, grassForTile, tilesAround,
   COMPOUND_HALF_D, type OutskirtsStyle, type OutskirtsOpts, type TreeSpec,
 } from './outskirtsLayout';
 
@@ -74,7 +74,7 @@ const PALETTES: Record<OutskirtsStyle, Palette> = {
 
 /** One terrain tile: a segmented plane with heights and vertex colours baked in. */
 function terrainGeometry(z0: number, opts: OutskirtsOpts, pal: Palette): THREE.BufferGeometry {
-  const g = new THREE.PlaneGeometry(HALF_W * 2, TILE, 56, 16);
+  const g = new THREE.PlaneGeometry(halfWOf(opts) * 2, TILE, 56, 16);
   g.rotateX(-Math.PI / 2);
   const pos = g.attributes.position as THREE.BufferAttribute;
   const colors = new Float32Array(pos.count * 3);
@@ -154,7 +154,7 @@ export function Outskirts({ style, endless, minimal, viewZ, field }: {
   style: OutskirtsStyle;
   /** Open-country op: hills start past the field's edge, no houses, no floor grass
    *  (FieldScenery grows its own). */
-  field?: { inner: number; halfD: number };
+  field?: { inner: number; halfD: number; centerZ: number; halfW: number };
   endless: boolean;
   /** Lowest quality tier: no grass, half the trees. */
   minimal: boolean;
@@ -162,8 +162,8 @@ export function Outskirts({ style, endless, minimal, viewZ, field }: {
   viewZ: () => number;
 }) {
   const opts = useMemo<OutskirtsOpts>(
-    () => (field ? { ends: true, inner: field.inner, halfD: field.halfD, houses: false } : { ends: !endless }),
-    [endless, field?.inner, field?.halfD], // eslint-disable-line react-hooks/exhaustive-deps
+    () => (field ? { ends: true, inner: field.inner, halfD: field.halfD, centerZ: field.centerZ, halfW: field.halfW, houses: false } : { ends: !endless }),
+    [endless, field?.inner, field?.halfD, field?.centerZ, field?.halfW], // eslint-disable-line react-hooks/exhaustive-deps
   );
   const pal = PALETTES[style];
   const treesPerTile = minimal ? 22 : 46;
@@ -194,7 +194,12 @@ export function Outskirts({ style, endless, minimal, viewZ, field }: {
   }, [mats, geos]);
 
   // Authored ops: four fixed tiles centred on the compound. Endless: four that move.
-  const fixedTiles = useMemo(() => [-2, -1, 0, 1].map((k) => k * TILE), []);
+  // (An open map spans more: enough tiles to reach past its end hills both ways.)
+  const fixedTiles = useMemo(() => {
+    if (!field) return [-2, -1, 0, 1].map((k) => k * TILE);
+    const lo = Math.floor((field.centerZ - field.halfD - 40) / TILE), hi = Math.ceil((field.centerZ + field.halfD + 40) / TILE);
+    return Array.from({ length: hi - lo }, (_, i) => (lo + i) * TILE);
+  }, [field?.centerZ, field?.halfD]); // eslint-disable-line react-hooks/exhaustive-deps
   const tileRefs = useRef<Array<THREE.Mesh | null>>([]);
   const terrainGeos = useRef<Map<number, THREE.BufferGeometry>>(new Map());
   const geoFor = (z0: number) => {
@@ -206,7 +211,7 @@ export function Outskirts({ style, endless, minimal, viewZ, field }: {
   };
   useEffect(() => () => { terrainGeos.current.forEach((g) => g.dispose()); terrainGeos.current.clear(); }, [opts, pal]);
 
-  const MAX_TILES = 4;
+  const MAX_TILES = Math.max(4, fixedTiles.length);
   const trunkRef = useRef<THREE.InstancedMesh>(null);
   const deadRef = useRef<THREE.InstancedMesh>(null);
   const roundRef = useRef<THREE.InstancedMesh>(null);
