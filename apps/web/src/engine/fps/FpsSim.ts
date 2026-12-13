@@ -108,6 +108,8 @@ export interface CoverBox {
   w: number; // full extent on X
   d: number; // full extent on Z
   h: number; // height (from y=0)
+  /** What it LOOKS like (scenery only — the sim treats every box the same). */
+  kind?: 'crate' | 'rock' | 'tree' | 'log' | 'car' | 'truck' | 'barrier';
 }
 
 export interface FpsInput {
@@ -232,6 +234,9 @@ export interface FpsSimOptions {
   rng?: () => number;
   /** Sandbox respawns cleared enemies; a mission does not (default true). */
   respawnEnabled?: boolean;
+  /** The enemies' safety box for a map bigger than the default origin box (an
+   *  open-country op). Same as calling setBounds right after construction. */
+  bounds?: { minX: number; maxX: number; minZ: number; maxZ: number };
   /** Bought supplies the player brings into this fight (capped to what they can
    *  carry). Using one of these — not a free pickup — emits `fromStock: true` so
    *  the scene can deduct it from their account. */
@@ -519,6 +524,7 @@ export class FpsSim {
     this.cover = opts.cover ?? [];
     this.rng = opts.rng ?? Math.random;
     this.respawnEnabled = opts.respawnEnabled ?? true;
+    if (opts.bounds) this.bounds = { ...opts.bounds };
     if (opts.hostage) this.hostage = { x: opts.hostage[0], z: opts.hostage[1], spawn: [opts.hostage[0], opts.hostage[1]], rescued: false };
     for (const e of opts.enemies) this.addEnemy(e);
     this.dropsEnabled = opts.drops ?? true;

@@ -43,6 +43,8 @@ function mulberry(seed: number): () => number {
 const KINDS: PropKind[] = ['barrels', 'crates', 'sandbags', 'debris'];
 
 export function dressingFor(mission: Mission): PropSpec[] {
+  // Open country has no compound walls to hug: its clutter is the land (FieldScenery).
+  if (mission.terrain === 'field') return [];
   const rng = mulberry(hashStr(mission.id));
   const solids = [...mission.walls, ...mission.cover];
   const avoid: [number, number][] = [mission.start, ...mission.enemies.map((e) => e.pos), ...mission.objectives.map((o) => o.pos)];

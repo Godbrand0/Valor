@@ -27,7 +27,9 @@ import { FpsAudio } from '../audio';
 import { computeEdgeArrow } from '../verb/threatArrow';
 import { useGunPrototypes, GUN_LENGTH } from './gunModels';
 import { OperatorRig, type OperatorApi } from './OperatorRig';
+import { FieldScenery } from './FieldScenery';
 import { useShaderWarmup } from './shaderWarmup';
+import { FINALE_ID } from '../fps/campaign';
 import { CAMPAIGN, CAMPAIGN_KEY, PROGRESS_KEY, ZONE_THEMES, themeForMission, SURVIVAL_MISSION, GAUNTLET_MISSION, ENDLESS_MISSION, SEASONAL_MISSION, survivalWaveCount, survivalWaveHp, gauntletWaveCount, gauntletWaveHp, type Mission } from '../fps/campaign';
 import {
   buildChain, generateRoom, entryCap, spawnPointFor, zForWaveStart, firstRoomOfWave, roomsForWave, ROOM_W,
@@ -139,8 +141,14 @@ function SkyDome({ top, bottom }: { top: string; bottom: string }) {
     (mat.uniforms.uTop.value as THREE.Color).set(top);
     (mat.uniforms.uBottom.value as THREE.Color).set(bottom);
   }, [top, bottom, mat]);
+  // The dome rides with the camera. Centred on the origin it was fine inside a
+  // compound, but on an open field you start ~40 m out, the far side of a 300 m
+  // dome passed the camera's 320 m far plane, and the clipped hole showed up as a
+  // pale triangular "mountain" of background colour on the horizon.
+  const ref = useRef<THREE.Mesh>(null);
+  useFrame(({ camera }) => { ref.current?.position.copy(camera.position); });
   return (
-    <mesh scale={[300, 300, 300]} renderOrder={-1} frustumCulled={false}>
+    <mesh ref={ref} scale={[280, 280, 280]} renderOrder={-1} frustumCulled={false}>
       <sphereGeometry args={[1, 24, 16]} />
       <primitive object={mat} attach="material" />
     </mesh>
@@ -561,6 +569,13 @@ const ENDLESS_RIG_STEP = ENDLESS_FLOOR_D / 20;
  *  step makes every shadow in the compound jump at once, which looks like the building
  *  juddering, while a texel-sized step keeps shadow edges stable against the world. */
 const ENDLESS_SHADOW_TEXEL = 44 / 2048;
+/** Where an open field's hills begin: just past its fence (stable per bounds object). */
+const fieldOutskirtsCache = new WeakMap<object, { inner: number; halfD: number }>();
+function FIELD_OUTSKIRTS(b: { minX: number; maxX: number; minZ: number; maxZ: number }) {
+  let v = fieldOutskirtsCache.get(b);
+  if (!v) { v = { inner: Math.max(-b.minX, b.maxX) + 4, halfD: Math.max(-b.minZ, b.maxZ) + 4 }; fieldOutskirtsCache.set(b, v); }
+  return v;
+}
 
 /** The parameters and callbacks for a generated-chain run. */
 export interface EndlessOpts {
@@ -913,7 +928,8 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
   // The clutter hugging the walls. Authored missions only — survival and endless
   // don't dress their rooms.
   const DRESSING = useMemo(
-    () => (mission.survival || mission.endless ? [] : dressingFor(mission)),
+    // Open country isn't dressed either: its clutter is the land itself (FieldScenery).
+    () => (mission.survival || mission.endless || mission.terrain === 'field' ? [] : dressingFor(mission)),
     [mission],
   );
   // Barrels, crates and sandbags are SOLID, alongside the walls and cover. They were
@@ -929,11 +945,15 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
     [mission, DRESSING],
   );
   const theme = themeForMission(mission);
-  const outskirtsStyle: OutskirtsStyle = mission.zone === 'PROVING GROUND' ? 'proving'
+  /** An open-country op (no compound): see scene/FieldScenery. */
+  const isField = mission.terrain === 'field';
+  const outskirtsStyle: OutskirtsStyle = isField ? 'field'
+    : mission.zone === 'PROVING GROUND' ? 'proving'
     : mission.zone === 'THE RIFT' ? 'rift'
     : mission.zone === 'SURVIVAL' || mission.survival ? 'survival'
     : 'ashfall';
-  const isFinale = !endless && mission.id === CAMPAIGN[CAMPAIGN.length - 1].id;
+  // The story's ending (Valor's room) — by id: the open-road chapter comes after it.
+  const isFinale = !endless && mission.id === FINALE_ID;
   const survival = !!mission.survival;
   const blackout = !!mission.blackout; // the Rift with NVG jammed — fight by muzzle-flash
 
@@ -1023,9 +1043,13 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
     const attachments = [...new Set([...(mission.attachments ?? []), ...(fieldKit ?? [])])];
     const s = new FpsSim({
       loadout: LOADOUT, attachments, ammoId: equippedAmmo, gunMods: equippedMods, enemies: ENEMIES, cover: COLLIDERS, hostage: mission.hostage, respawnEnabled: false,
+      // An open field is far bigger than the origin box the enemies' safety clamp
+      // defaults to; without its own bounds they'd be yanked into the middle.
+      bounds: mission.bounds,
       supplies: kitEnabled ? suppliesAtStart.current : undefined,
     });
     s.setAllActive(false); // rooms start dormant; breaching each one wakes it
+
     if (kitEnabled && suppliesAtStart.current) suppliesLoaded.current = true;
     if (endless) {
       const seed = endlessOpts?.seed ?? 1;
@@ -1664,10 +1688,10 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
   // own. Endless needs that to walk the shadow frustum along with the player; every
   // other mode keeps the default origin aim, which is what the authored ops expect.
   useEffect(() => {
-    if (!endless || !sunRef.current || !sunTargetRef.current) return;
+    if (!(endless || isField) || !sunRef.current || !sunTargetRef.current) return;
     sunRef.current.target = sunTargetRef.current;
     sunRef.current.updateMatrixWorld();
-  }, [endless]);
+  }, [endless, isField]);
 
   // Load this op's ambience bed (retunes the room tone + zone drone; the mission
   // remounts per op, so this fires whenever the zone changes).
@@ -2198,6 +2222,19 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
     shake.current = settle(shake.current);
     shoveX.current = settle(shoveX.current);
     shoveZ.current = settle(shoveZ.current);
+
+    // Open field: the sun's ±22 m shadow box would leave most of the map unshadowed,
+    // so it rides along with the player (same texel-snapped step as endless).
+    if (isField && sunRef.current && sunTargetRef.current) {
+      const sx = Math.round(pos.current.x / ENDLESS_SHADOW_TEXEL) * ENDLESS_SHADOW_TEXEL;
+      const sz = Math.round(pos.current.z / ENDLESS_SHADOW_TEXEL) * ENDLESS_SHADOW_TEXEL;
+      if (sunTargetRef.current.position.x !== sx || sunTargetRef.current.position.z !== sz) {
+        sunTargetRef.current.position.set(sx, 0, sz);
+        sunTargetRef.current.updateMatrixWorld();
+        sunRef.current.position.set(sx + 9, 16, sz + 10);
+        sunRef.current.updateMatrixWorld();
+      }
+    }
 
     // ── Viewmodel transform (locked to view + sway/bob/recoil + per-weapon framing) ──
     const activeId = sim.gun.id;
@@ -3520,6 +3557,11 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
       const front = rooms.length ? rooms[rooms.length - 1].zFar : -1;
       cx = Math.max(-ENDLESS_HALF_W, Math.min(ENDLESS_HALF_W, cx));
       cz = Math.max(front + 0.5, Math.min(back - 0.2, cz));
+    } else if (mission.bounds) {
+      // An authored map with its own extent (the open-country ops).
+      const b = mission.bounds;
+      cx = Math.max(b.minX, Math.min(b.maxX, cx));
+      cz = Math.max(b.minZ, Math.min(b.maxZ, cz));
     } else {
       // Arena bounds.
       cx = Math.max(-9.4, Math.min(9.4, cx));
@@ -4108,7 +4150,7 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
           geometry work did not fix a phone that was fill-bound rather than
           vertex-bound. Dropping these four leaves the two flash lights, which have to
           stay — they are the "someone fired" read. */}
-      {!endless && !minimal && <>
+      {!endless && !isField && !minimal && <>
         <pointLight position={[0, 2.6, 12]} intensity={theme.practicalIntensity * 0.9} distance={9} decay={2} color={theme.practical} />
         <pointLight position={[0, 2.6, 4]} intensity={theme.practicalIntensity} distance={10} decay={2} color={theme.practical} />
         <pointLight position={[0, 2.6, -4]} intensity={theme.practicalIntensity} distance={10} decay={2} color={theme.practical} />
@@ -4117,7 +4159,14 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
 
       {/* the land past the walls: hills rising above them, tree lines, houses, and
           grass on the floor. Scenery only — nothing in it collides (see Outskirts). */}
-      <Outskirts style={outskirtsStyle} endless={endless} minimal={minimal} viewZ={viewZOf} />
+      <Outskirts style={outskirtsStyle} endless={endless} minimal={minimal} viewZ={viewZOf}
+        field={isField && mission.bounds ? FIELD_OUTSKIRTS(mission.bounds) : undefined} />
+      {/* open country: grass, path, road, rocks, trees, cars, the fence (cover boxes
+          are still the colliders — these meshes are built to sit on them) */}
+      {isField && mission.bounds && (
+        <FieldScenery cover={mission.cover} bounds={mission.bounds} path={mission.field?.path ?? []}
+          road={mission.field?.road} minimal={minimal} lightFx={lightFx} />
+      )}
 
       {/* armor plates / grenades dropped by the dead (placed per frame) */}
       {Array.from({ length: DROP_POOL }, (_, i) => (
@@ -4159,7 +4208,7 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
       {/* burned ground */}
       {/* endless rides this plane along under the player (see the endless flow), so
           the chain can run to -Z forever without an enormous floor */}
-      <mesh ref={floorRef} rotation={[-Math.PI / 2, 0, 0]} receiveShadow>
+      <mesh ref={floorRef} rotation={[-Math.PI / 2, 0, 0]} receiveShadow visible={!isField}>
         <planeGeometry args={[FLOOR_W, endless ? ENDLESS_FLOOR_D : FLOOR_D]} />
         {/* World-space texturing pins the ground to the WORLD, not to the plane, so
             the endless floor can jump along Z to follow the player without the
@@ -4173,7 +4222,8 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
           off the FRONT of this list, which shifts every later index and would make
           React re-render every wall in the world on each room advance — a hitch per
           doorway. Keyed this way, the walls that didn't change keep their identity. */}
-      {LEVEL_WALLS.map((c, i) => (
+      {/* (an open field's walls are just the invisible map edge: FieldScenery fences it) */}
+      {(isField ? [] : LEVEL_WALLS).map((c, i) => (
         <group key={`w${c.x}_${c.z}_${c.w}_${c.d}`}>
           {/* Every wall SHARES one unit cube and is scaled to size. Authoring a fresh
               boxGeometry per wall allocates and frees a GPU buffer per wall — fine for
@@ -4194,7 +4244,7 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
       ))}
 
       {/* cover: scorched planking */}
-      {LEVEL_COVER.map((c) => (
+      {(isField ? [] : LEVEL_COVER).map((c) => (
         <mesh key={`c${c.x}_${c.z}_${c.w}_${c.d}`} geometry={UNIT_BOX} position={[c.x, c.h / 2, c.z]} scale={[c.w, c.h, c.d]} castShadow receiveShadow>
           <primitive object={shellMaterials.plank} attach="material" />
         </mesh>
@@ -4524,7 +4574,7 @@ export interface OpReward {
  * becomes the campaign's ending instead.
  */
 function MissionDebrief({ mode, cleared, next, reward, onDeploy, onRetry, onExit }: {
-  mode: 'next' | 'finale'; cleared: Mission; next: Mission | null; reward: OpReward | null;
+  mode: 'next' | 'finale' | 'end'; cleared: Mission; next: Mission | null; reward: OpReward | null;
   onDeploy: () => void; onRetry: () => void; onExit: () => void;
 }) {
   const btn = (color: string): React.CSSProperties => ({
@@ -4552,9 +4602,25 @@ function MissionDebrief({ mode, cleared, next, reward, onDeploy, onRetry, onExit
             <div style={{ fontSize: 13, letterSpacing: 8, color: '#9fb4c8' }}>THE FIRE IS OUT</div>
             <div style={{ fontSize: 48, fontWeight: 800, letterSpacing: 5, margin: '10px 0', color: '#ff5a47' }}>VALOR IS DEAD</div>
             <div style={{ fontSize: 14, color: '#c6b4ae', letterSpacing: 1, lineHeight: 1.6 }}>You walked all the way into the dark and out the other side. The radio is quiet now. Ashfall can begin again.</div>
-            <div style={{ display: 'flex', gap: 12, justifyContent: 'center', marginTop: 30 }}>
+            {next && (
+              <div style={{ fontSize: 12, letterSpacing: 3, color: '#37d0e0', marginTop: 22 }}>
+                BUT HIS CREW RAN FOR THE ROAD · {next.op} · {next.name}
+              </div>
+            )}
+            <div style={{ display: 'flex', gap: 12, justifyContent: 'center', marginTop: next ? 14 : 30, flexWrap: 'wrap' }}>
+              {next && <button data-pad-default onClick={onDeploy} style={{ ...btn('#37d0e0'), background: 'rgba(55,208,224,.12)', fontWeight: 700 }}>{iconRow('play', 'CONTINUE', 13)}</button>}
               <button onClick={onRetry} style={btn('#ff8a7a')}>{iconRow('refresh', 'REPLAY FINALE', 14)}</button>
               <button onClick={onExit} style={btn('#9fb4c8')}>{iconRow('menu', 'OPERATIONS', 14)}</button>
+            </div>
+          </>
+        ) : mode === 'end' ? (
+          <>
+            <div style={{ fontSize: 12, letterSpacing: 6, color: '#5fe0a8' }}>{cleared.name} · CLEARED</div>
+            <div style={{ fontSize: 34, fontWeight: 800, letterSpacing: 3, margin: '10px 0 8px' }}>{cleared.zone}</div>
+            <div style={{ fontSize: 14, color: '#c7d2dc', letterSpacing: 0.3 }}>The road keeps going. More of it is coming.</div>
+            <div style={{ display: 'flex', gap: 12, justifyContent: 'center', marginTop: 26, flexWrap: 'wrap' }}>
+              <button data-pad-default onClick={onRetry} style={btn('#9fb4c8')}>{iconRow('refresh', 'REPLAY', 14)}</button>
+              <button onClick={onExit} style={btn('#6f7d8c')}>{iconRow('menu', 'OPERATIONS', 14)}</button>
             </div>
           </>
         ) : (
@@ -4895,7 +4961,7 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
     if (v) { try { document.exitPointerLock?.(); } catch { /* ignore */ } }
   };
   const [mode, setMode] = useState<'campaign' | 'survival' | 'gauntlet' | 'endless'>(endless ? 'endless' : 'campaign');
-  const [debrief, setDebrief] = useState<null | 'next' | 'finale'>(null);
+  const [debrief, setDebrief] = useState<null | 'next' | 'finale' | 'end'>(null);
   const [lastReward, setLastReward] = useState<OpReward | null>(null); // real server reward for the debrief
   const missionStartWall = useRef(performance.now()); // for the op's clear time
   // Latest onOpStart in a ref so firing it can't churn the op-start effect's deps.
@@ -4993,9 +5059,11 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
   const clearComplete = () => { if (hud.current.complete) hud.current.complete.style.opacity = '0'; };
   const handleComplete = (stats: { kills: number; headshots: number }) => {
     unlock(missionIndex + 1); // the next op is unlocked the moment this one is cleared
+    // Valor's room ends the STORY (the finale screen, which now carries on into the
+    // open-road chapter); the last op that exists ends the campaign so far.
     const last = missionIndex >= CAMPAIGN.length - 1;
     if (last) setCampaignDone(true);
-    setDebrief(last ? 'finale' : 'next');
+    setDebrief(CAMPAIGN[missionIndex]?.id === FINALE_ID ? 'finale' : last ? 'end' : 'next');
     menuOpenRef.current = true;                 // freeze the scene behind the debrief
     try { document.exitPointerLock?.(); } catch { /* ignore */ }
     // Record the op with the server (kills/headshots feed the capped skill bonus) and
@@ -5745,7 +5813,7 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
           <MissionDebrief
             mode={debrief}
             cleared={CAMPAIGN[Math.min(missionIndex, CAMPAIGN.length - 1)]}
-            next={debrief === 'next' ? CAMPAIGN[missionIndex + 1] : null}
+            next={CAMPAIGN[missionIndex + 1] ?? null}
             reward={lastReward}
             onDeploy={deployNext}
             onRetry={retryMission}

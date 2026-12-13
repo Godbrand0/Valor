@@ -47,6 +47,15 @@ export interface Mission {
   boss?: boolean;
   survival?: boolean; // endless-wave arena instead of a doorkicker (no objectives)
   gauntlet?: boolean; // the PRESTIGE survival tier: steeper curve, ranked (B2)
+  /** An OPEN-COUNTRY op instead of a walled compound: grass ground, rocks, trees,
+   *  a road with cars (see scene/FieldScenery). Its walls are only the invisible
+   *  edge of the map, drawn as a fence. */
+  terrain?: 'field';
+  /** Open-country scenery: the dirt path (a polyline) and the road (along X). */
+  field?: { path: [number, number][]; road?: { z: number; width: number } };
+  /** Where the player (and the enemies' safety box) may go. Defaults to the
+   *  authored compound's box (x ±9.4, z −17.6..17.4). */
+  bounds?: { minX: number; maxX: number; minZ: number; maxZ: number };
   /** ENDLESS: the generated room chain (fps/endless.ts) instead of authored rooms.
    *  Same doorkicker gameplay, but rooms are streamed in ahead of the player and
    *  never run out, so a run is one continuous session with no mission list. Drives
@@ -102,6 +111,15 @@ export const ZONE_THEMES: Record<string, ZoneTheme> = {
     sun: { color: '#93aade', intensity: 1.0 }, fill: { color: '#6a55d0', intensity: 0.5 },
     ambient: 0.24, practical: '#9a6bff', practicalIntensity: 2.2, floorTint: '#5c5c68', wallTint: '#545660',
     sky: { top: '#0a1122', bottom: '#1e2f4e' },
+  },
+  // THE OPEN ROAD — a clear late morning in open country: high bright sun, a deep
+  // blue sky and long, clean sightlines (the fog sits far out so you can see the
+  // road and the treeline from the start of the path).
+  'THE OPEN ROAD': {
+    bg: '#a9cbe8', fog: ['#c6dbe9', 60, 170], hemi: ['#cfe6ff', '#5b6b3a', 1.0],
+    sun: { color: '#fff1d6', intensity: 2.9 }, fill: { color: '#9cc0e6', intensity: 0.55 },
+    ambient: 0.62, practical: '#ffd8a8', practicalIntensity: 0, floorTint: '#7d8a4a', wallTint: '#8a7a62',
+    sky: { top: '#2f73c8', bottom: '#d6e6f0' },
   },
   // SURVIVAL — a stark, red-lit kill-house for the endless mode.
   SURVIVAL: {
@@ -206,6 +224,68 @@ const C_COVER: CoverBox[] = [
   { x: -3, z: -11, w: 1.6, d: 1.6, h: 1.4 }, { x: 3, z: -12, w: 1.4, d: 1.0, h: 1.3 }, { x: 0, z: -9, w: 1.2, d: 2.0, h: 1.5 },
 ];
 const C_OBJ = { breach: [0, 4.5] as [number, number], push: [0, -5.5] as [number, number], extract: [0, -13] as [number, number] };
+
+// ── LAYOUT F · open country (op 16). No compound: a meadow ~60 × 88 m with a dirt
+//    path from the south edge up through rock outcrops to a two-lane road (cars and a
+//    truck abandoned on it), then on into a treeline. Cover is what the land has:
+//    rocks, tree trunks, fallen logs and the vehicles. Fewer trees than grass. +z is
+//    south (the start), the push runs toward −z. ──
+const F_BOUNDS = { minX: -29.4, maxX: 29.4, minZ: -45.4, maxZ: 41.6 };
+const F_START: [number, number] = [0, 39];
+/** The map's edge: four invisible walls (drawn as a fence by FieldScenery). */
+const F_WALLS: CoverBox[] = [
+  { x: -30.3, z: -2, w: 0.6, d: 89, h: WALL_H }, { x: 30.3, z: -2, w: 0.6, d: 89, h: WALL_H },
+  { x: 0, z: 42.5, w: 61.2, d: 0.6, h: WALL_H }, { x: 0, z: -46.3, w: 61.2, d: 0.6, h: WALL_H },
+];
+/** The road: centre line z, full width (both lanes). Scenery reads it too. */
+export const F_ROAD = { z: -20, width: 7 };
+/** The dirt path the level is walked along, as a polyline (scenery paints it). */
+export const F_PATH: [number, number][] = [
+  [0, 42], [0, 34], [-3, 26], [-2.5, 17], [1.5, 7], [1, -4], [-1, -14], [-1, -24], [2.5, -32], [4, -45],
+];
+const F_COVER: CoverBox[] = [
+  // rocks: low enough to crouch behind, a few boulders you can stand behind
+  { x: -8, z: 30, w: 2.4, d: 1.8, h: 1.2, kind: 'rock' }, { x: 7.5, z: 26, w: 3.2, d: 2.4, h: 1.8, kind: 'rock' },
+  { x: -14, z: 20, w: 1.8, d: 1.6, h: 1.1, kind: 'rock' }, { x: 12, z: 17, w: 2.2, d: 1.6, h: 1.3, kind: 'rock' },
+  { x: -6, z: 12, w: 2.6, d: 2.0, h: 1.5, kind: 'rock' }, { x: 4, z: 10, w: 1.8, d: 1.4, h: 1.2, kind: 'rock' },
+  { x: 14, z: 8, w: 3.0, d: 2.2, h: 1.7, kind: 'rock' }, { x: -16, z: 6, w: 2.0, d: 1.8, h: 1.3, kind: 'rock' },
+  { x: 8, z: 0, w: 1.6, d: 1.4, h: 1.0, kind: 'rock' }, { x: -10, z: -4, w: 2.4, d: 1.8, h: 1.4, kind: 'rock' },
+  { x: 18, z: -6, w: 2.0, d: 2.0, h: 1.5, kind: 'rock' }, { x: -4, z: -9, w: 1.8, d: 1.5, h: 1.1, kind: 'rock' },
+  { x: -10, z: -31, w: 2.6, d: 2.0, h: 1.6, kind: 'rock' }, { x: 9, z: -34, w: 2.2, d: 1.8, h: 1.4, kind: 'rock' },
+  { x: 6, z: -38.3, w: 1.8, d: 1.6, h: 1.2, kind: 'rock' }, { x: 15, z: -40, w: 2.6, d: 2.0, h: 1.5, kind: 'rock' },
+  // trees: the trunk is the solid part (the canopy is over your head)
+  { x: -20, z: 33, w: 0.7, d: 0.7, h: 6, kind: 'tree' }, { x: 19, z: 34, w: 0.7, d: 0.7, h: 6, kind: 'tree' },
+  { x: -23, z: 16, w: 0.7, d: 0.7, h: 6, kind: 'tree' }, { x: 22, z: 22, w: 0.7, d: 0.7, h: 6, kind: 'tree' },
+  { x: 4, z: 21, w: 0.7, d: 0.7, h: 6, kind: 'tree' }, { x: -18, z: -1, w: 0.7, d: 0.7, h: 6, kind: 'tree' },
+  { x: 24, z: 4, w: 0.7, d: 0.7, h: 6, kind: 'tree' }, { x: 10, z: -11, w: 0.7, d: 0.7, h: 6, kind: 'tree' },
+  { x: -24, z: -10, w: 0.7, d: 0.7, h: 6, kind: 'tree' }, { x: -18, z: -36, w: 0.7, d: 0.7, h: 6, kind: 'tree' },
+  { x: 21, z: -30, w: 0.7, d: 0.7, h: 6, kind: 'tree' }, { x: -24, z: -42, w: 0.7, d: 0.7, h: 6, kind: 'tree' },
+  { x: 23, z: -43, w: 0.7, d: 0.7, h: 6, kind: 'tree' },
+  // fallen logs: crouch cover
+  { x: -12, z: 24, w: 3.6, d: 0.7, h: 0.65, kind: 'log' }, { x: 16, z: -12, w: 0.7, d: 3.4, h: 0.6, kind: 'log' },
+  { x: -6, z: -36, w: 3.2, d: 0.7, h: 0.6, kind: 'log' },
+  // the road: abandoned cars, a truck across one lane, a concrete barrier
+  { x: -22, z: -18.3, w: 4.4, d: 1.9, h: 1.45, kind: 'car' }, { x: -8, z: -21.6, w: 4.4, d: 1.9, h: 1.45, kind: 'car' },
+  { x: 5, z: -18.6, w: 6.2, d: 2.4, h: 2.6, kind: 'truck' }, { x: 18, z: -21.4, w: 4.4, d: 1.9, h: 1.45, kind: 'car' },
+  { x: -15, z: -26.2, w: 4.4, d: 1.9, h: 1.45, kind: 'car' }, { x: 0.5, z: -22.8, w: 2.6, d: 0.6, h: 0.9, kind: 'barrier' },
+];
+const F_ENEMIES: EnemySpec[] = [
+  // room 1 · the rock outcrop, each one tucked behind a rock (north side: away from you)
+  { pos: [-6, 9.9], room: 1 }, { pos: [4, 8.4], room: 1 }, { pos: [14, 6.2], room: 1 }, { pos: [-16, 4.2], room: 1 },
+  // room 2 · the roadblock, behind the vehicles
+  { pos: [-8, -23.6], room: 2 }, { pos: [5, -21], room: 2 }, { pos: [18, -23.4], room: 2 }, { pos: [-22, -20.2], room: 2 }, { pos: [0.5, -24.1], room: 2 },
+  // room 3 · the treeline over the road
+  { pos: [-10, -33.4], room: 3 }, { pos: [9, -36], room: 3 }, { pos: [15, -42.2], room: 3 }, { pos: [6, -40.2], room: 3 },
+];
+const F_OBJECTIVES: Objective[] = [
+  { text: 'MOVE UP THE TRAIL', kind: 'reach', pos: [-2.5, 22], activateRoom: 1 },
+  { text: 'CLEAR THE OUTCROP', kind: 'clear', room: 1, pos: [0, 8] },
+  { text: 'REACH THE ROAD', kind: 'reach', pos: [-1, -12], activateRoom: 2 },
+  { text: 'BREAK THE ROADBLOCK', kind: 'clear', room: 2, pos: [0, -20] },
+  { text: 'CROSS INTO THE TREELINE', kind: 'reach', pos: [2, -28], activateRoom: 3 },
+  { text: 'CLEAR THE TREELINE', kind: 'clear', room: 3, pos: [3, -38] },
+  { text: 'EXTRACT', kind: 'reach', pos: [4, -43.5] },
+];
 
 const AR = 'assault_rifle' as GunId;
 const SMG = 'smg' as GunId;
@@ -392,7 +472,21 @@ export const CAMPAIGN: Mission[] = [
     ],
     objectives: twoRoom({ ...C_OBJ, clear2: 'KILL VALOR' }),
   },
+  // ── Chapter 2 · THE OPEN ROAD (open country; daylight) ──
+  {
+    id: 'road-1', zone: 'THE OPEN ROAD', op: 'OPERATION OPEN ROAD', name: 'COUNTRY MILE', gun: DMR, secondary: AR,
+    story: "Valor is gone, but his crew isn't. What's left of them ran for the highway north. No walls out here, no doors to kick — just grass, rock and a long road. Use the land.",
+    brief: 'up the trail · clear the outcrop · break the roadblock · take the treeline',
+    terrain: 'field', bounds: F_BOUNDS, field: { path: F_PATH, road: F_ROAD },
+    start: F_START, walls: F_WALLS, cover: F_COVER,
+    enemies: F_ENEMIES,
+    objectives: F_OBJECTIVES,
+  },
 ];
+
+/** The op whose clear is the story's ending (VALOR IS DEAD). Not the last op any more:
+ *  the open-road chapter continues after it. */
+export const FINALE_ID = 'rift-valor';
 
 // ── SURVIVAL · an open kill-house; the pool spawns in escalating waves ──
 const SURV_WALLS: CoverBox[] = [

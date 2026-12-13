@@ -53,6 +53,15 @@ const PALETTES: Record<OutskirtsStyle, Palette> = {
     window: '#ffc070', windowGlow: 1.6,
     grass: '#2e4a3e', grassTip: '#4f7a62',
   },
+  // Open country on a clear morning: the valley matches the field's grass so the
+  // ground runs on past the fence into the hills without a seam.
+  field: {
+    low: '#6f8a3e', mid: '#5f7c36', high: '#48652d',
+    leaf: '#4f7a2e', pine: '#2f5230', bark: '#4a3826', dead: '#4a3c30',
+    wall: '#c9b99a', roof: '#8c3f2c', trim: '#5a4634',
+    window: '#2a3440', windowGlow: 0,
+    grass: '#6f8a3a', grassTip: '#b8c46a',
+  },
   // The red kill-house: scorched, dead country.
   survival: {
     low: '#4a3036', mid: '#3c262c', high: '#2c1c22',
@@ -141,15 +150,21 @@ function tuftGeometry(pal: Palette): THREE.BufferGeometry {
   return g;
 }
 
-export function Outskirts({ style, endless, minimal, viewZ }: {
+export function Outskirts({ style, endless, minimal, viewZ, field }: {
   style: OutskirtsStyle;
+  /** Open-country op: hills start past the field's edge, no houses, no floor grass
+   *  (FieldScenery grows its own). */
+  field?: { inner: number; halfD: number };
   endless: boolean;
   /** Lowest quality tier: no grass, half the trees. */
   minimal: boolean;
   /** Where the viewer is along Z (endless only; authored ops are fixed). */
   viewZ: () => number;
 }) {
-  const opts = useMemo<OutskirtsOpts>(() => ({ ends: !endless }), [endless]);
+  const opts = useMemo<OutskirtsOpts>(
+    () => (field ? { ends: true, inner: field.inner, halfD: field.halfD, houses: false } : { ends: !endless }),
+    [endless, field?.inner, field?.halfD], // eslint-disable-line react-hooks/exhaustive-deps
+  );
   const pal = PALETTES[style];
   const treesPerTile = minimal ? 22 : 46;
 
@@ -199,7 +214,7 @@ export function Outskirts({ style, endless, minimal, viewZ }: {
   const houseRef = useRef<THREE.InstancedMesh>(null);
   const windowRef = useRef<THREE.InstancedMesh>(null);
   const grassRef = useRef<THREE.InstancedMesh>(null);
-  const grassPerTile = minimal ? 0 : 560;
+  const grassPerTile = minimal || field ? 0 : 560;
   const shownBase = useRef<number | null>(null);
 
   /** Rewrite every instance for the tiles starting at `tiles`. */
