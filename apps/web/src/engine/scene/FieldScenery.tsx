@@ -157,7 +157,9 @@ function rockGeometry(c: CoverBox, seed: number): THREE.BufferGeometry {
   g.computeVertexNormals();
   const ni = g.toNonIndexed();
   ni.deleteAttribute('uv');
-  ni.scale(c.w * 0.58, c.h * 0.78, c.d * 0.6);
+  // A touch bigger than its collision box, so the box's square corners sit inside the
+  // stone: a round shot at the edge of a rock should hit stone, not air.
+  ni.scale(c.w * 0.7, c.h * 0.8, c.d * 0.72);
   ni.rotateY((r() - 0.5) * 0.5);
   ni.translate(c.x, c.h * 0.3, c.z);
   // Grey stone, warmer in the cracks, moss where the face looks up.
@@ -219,8 +221,9 @@ function carGeometry(c: CoverBox, seed: number): THREE.BufferGeometry {
   };
   box(L, 0.62, W * 0.96, 0, 0.62, 0, paintHex);                         // body
   box(L * 0.97, 0.12, W * 0.98, 0, 0.34, 0, '#2a2b2d');                 // sill / bumpers
-  box(L * 0.5, 0.5, W * 0.84, -dir * L * 0.05, 1.18, 0, '#26323b', 0.02); // glass cabin
-  box(L * 0.46, 0.07, W * 0.8, -dir * L * 0.05, 1.44, 0, paintHex);     // roof
+  // Centred: the cabin's collision box (campaign `car`) sits exactly here.
+  box(L * 0.5, 0.5, W * 0.84, 0, 1.18, 0, '#26323b', 0.02);             // glass cabin
+  box(L * 0.46, 0.07, W * 0.8, 0, 1.44, 0, paintHex);                   // roof
   box(0.06, 0.12, 0.34, dir * L * 0.5, 0.72, W * 0.3, '#f2e7c4', 0);    // headlights
   box(0.06, 0.12, 0.34, dir * L * 0.5, 0.72, -W * 0.3, '#f2e7c4', 0);
   box(0.06, 0.1, 0.3, -dir * L * 0.5, 0.74, W * 0.32, '#8e2a22', 0);    // tail lights

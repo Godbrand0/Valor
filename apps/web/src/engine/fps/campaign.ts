@@ -243,6 +243,26 @@ export const F_ROAD = { z: -20, width: 7 };
 export const F_PATH: [number, number][] = [
   [0, 42], [0, 34], [-3, 26], [-2.5, 17], [1.5, 7], [1, -4], [-1, -14], [-1, -24], [2.5, -32], [4, -45],
 ];
+/**
+ * A car parked along X, as TWO boxes: the body (sill to bonnet, full length) and the
+ * cabin on top. One 1.45 m box over the whole car stopped every round aimed over the
+ * bonnet in mid-air. FieldScenery draws the car from the 'car' box's footprint.
+ */
+function car(x: number, z: number): CoverBox[] {
+  return [
+    { x, z, w: 4.4, d: 1.9, h: 1.0, kind: 'car' },
+    { x, z, w: 2.2, d: 1.6, h: 1.45, kind: 'cabin' },
+  ];
+}
+/** A box truck along X: the lower body, then the cargo box and the cab above it. */
+function truck(x: number, z: number): CoverBox[] {
+  const L = 6.2, W = 2.4;
+  return [
+    { x, z, w: L, d: W, h: 1.6, kind: 'truck' },
+    { x: x - L * 0.16, z, w: L * 0.68, d: W, h: 2.6, kind: 'cabin' },
+    { x: x + L * 0.37, z, w: L * 0.2, d: W * 0.86, h: 1.85, kind: 'cabin' },
+  ];
+}
 const F_COVER: CoverBox[] = [
   // rocks: low enough to crouch behind, a few boulders you can stand behind
   { x: -8, z: 30, w: 2.4, d: 1.8, h: 1.2, kind: 'rock' }, { x: 7.5, z: 26, w: 3.2, d: 2.4, h: 1.8, kind: 'rock' },
@@ -254,20 +274,19 @@ const F_COVER: CoverBox[] = [
   { x: -10, z: -31, w: 2.6, d: 2.0, h: 1.6, kind: 'rock' }, { x: 9, z: -34, w: 2.2, d: 1.8, h: 1.4, kind: 'rock' },
   { x: 6, z: -38.3, w: 1.8, d: 1.6, h: 1.2, kind: 'rock' }, { x: 15, z: -40, w: 2.6, d: 2.0, h: 1.5, kind: 'rock' },
   // trees: the trunk is the solid part (the canopy is over your head)
-  { x: -20, z: 33, w: 0.7, d: 0.7, h: 6, kind: 'tree' }, { x: 19, z: 34, w: 0.7, d: 0.7, h: 6, kind: 'tree' },
-  { x: -23, z: 16, w: 0.7, d: 0.7, h: 6, kind: 'tree' }, { x: 22, z: 22, w: 0.7, d: 0.7, h: 6, kind: 'tree' },
-  { x: 4, z: 21, w: 0.7, d: 0.7, h: 6, kind: 'tree' }, { x: -18, z: -1, w: 0.7, d: 0.7, h: 6, kind: 'tree' },
-  { x: 24, z: 4, w: 0.7, d: 0.7, h: 6, kind: 'tree' }, { x: 10, z: -11, w: 0.7, d: 0.7, h: 6, kind: 'tree' },
-  { x: -24, z: -10, w: 0.7, d: 0.7, h: 6, kind: 'tree' }, { x: -18, z: -36, w: 0.7, d: 0.7, h: 6, kind: 'tree' },
-  { x: 21, z: -30, w: 0.7, d: 0.7, h: 6, kind: 'tree' }, { x: -24, z: -42, w: 0.7, d: 0.7, h: 6, kind: 'tree' },
-  { x: 23, z: -43, w: 0.7, d: 0.7, h: 6, kind: 'tree' },
+  { x: -20, z: 33, w: 0.5, d: 0.5, h: 6, kind: 'tree' }, { x: 19, z: 34, w: 0.5, d: 0.5, h: 6, kind: 'tree' },
+  { x: -23, z: 16, w: 0.5, d: 0.5, h: 6, kind: 'tree' }, { x: 22, z: 22, w: 0.5, d: 0.5, h: 6, kind: 'tree' },
+  { x: 4, z: 21, w: 0.5, d: 0.5, h: 6, kind: 'tree' }, { x: -18, z: -1, w: 0.5, d: 0.5, h: 6, kind: 'tree' },
+  { x: 24, z: 4, w: 0.5, d: 0.5, h: 6, kind: 'tree' }, { x: 10, z: -11, w: 0.5, d: 0.5, h: 6, kind: 'tree' },
+  { x: -24, z: -10, w: 0.5, d: 0.5, h: 6, kind: 'tree' }, { x: -18, z: -36, w: 0.5, d: 0.5, h: 6, kind: 'tree' },
+  { x: 21, z: -30, w: 0.5, d: 0.5, h: 6, kind: 'tree' }, { x: -24, z: -42, w: 0.5, d: 0.5, h: 6, kind: 'tree' },
+  { x: 23, z: -43, w: 0.5, d: 0.5, h: 6, kind: 'tree' },
   // fallen logs: crouch cover
   { x: -12, z: 24, w: 3.6, d: 0.7, h: 0.65, kind: 'log' }, { x: 16, z: -12, w: 0.7, d: 3.4, h: 0.6, kind: 'log' },
   { x: -6, z: -36, w: 3.2, d: 0.7, h: 0.6, kind: 'log' },
   // the road: abandoned cars, a truck across one lane, a concrete barrier
-  { x: -22, z: -18.3, w: 4.4, d: 1.9, h: 1.45, kind: 'car' }, { x: -8, z: -21.6, w: 4.4, d: 1.9, h: 1.45, kind: 'car' },
-  { x: 5, z: -18.6, w: 6.2, d: 2.4, h: 2.6, kind: 'truck' }, { x: 18, z: -21.4, w: 4.4, d: 1.9, h: 1.45, kind: 'car' },
-  { x: -15, z: -26.2, w: 4.4, d: 1.9, h: 1.45, kind: 'car' }, { x: 0.5, z: -22.8, w: 2.6, d: 0.6, h: 0.9, kind: 'barrier' },
+  ...car(-22, -18.3), ...car(-8, -21.6), ...truck(5, -18.6), ...car(18, -21.4), ...car(-15, -26.2),
+  { x: 0.5, z: -22.8, w: 2.6, d: 0.6, h: 0.9, kind: 'barrier' },
 ];
 const F_ENEMIES: EnemySpec[] = [
   // room 1 · the rock outcrop, each one tucked behind a rock (north side: away from you)

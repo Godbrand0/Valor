@@ -1046,6 +1046,8 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
       // An open field is far bigger than the origin box the enemies' safety clamp
       // defaults to; without its own bounds they'd be yanked into the middle.
       bounds: mission.bounds,
+      // Out in the open a squad that can see you doesn't wait for the objective.
+      alertBySight: mission.terrain === 'field',
       supplies: kitEnabled ? suppliesAtStart.current : undefined,
     });
     s.setAllActive(false); // rooms start dormant; breaching each one wakes it
