@@ -5343,20 +5343,53 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
     }
   };
   // The weapon dock on touch: a look drag unless it's a quick still tap on a card.
+  // Its own identifier and position tracking, NOT shared with the background look
+  // surface (lookId/lookStartPos/lookMoved/lookLast) — a finger dragging the
+  // background to look and a second finger tapping the dock can happen at once,
+  // and sharing refs meant the dock's touchstart stole tracking from whichever
+  // finger was already looking, silently freezing the camera until that finger lifted.
   const dockAction = useRef<string | null>(null);
+  const dockTouchId = useRef<number | null>(null);
+  const dockStartPos = useRef({ x: 0, y: 0, t: 0 });
+  const dockMoved = useRef(false);
+  const dockLast = useRef({ x: 0, y: 0 });
+  const dockLastAt = useRef(0);
+  const dockSpeed = useRef(0);
   const dockTouchStart = (e: React.TouchEvent) => {
     e.stopPropagation();
+    audio.unlock();
     const el = (e.target as HTMLElement).closest('[data-dock]') as HTMLElement | null;
     dockAction.current = el?.dataset.dock ?? null;
-    lookStart(e);
+    const t = e.changedTouches[0];
+    dockTouchId.current = t.identifier;
+    dockLast.current = { x: t.clientX, y: t.clientY };
+    dockLastAt.current = performance.now(); dockSpeed.current = 0;
+    dockStartPos.current = { x: t.clientX, y: t.clientY, t: performance.now() };
+    dockMoved.current = false;
+  };
+  const dockTouchMove = (e: React.TouchEvent) => {
+    for (const t of Array.from(e.changedTouches)) if (t.identifier === dockTouchId.current) {
+      const ddx = t.clientX - dockLast.current.x, ddy = t.clientY - dockLast.current.y;
+      const nowMs = performance.now();
+      const dtMs = Math.max(4, nowMs - dockLastAt.current);
+      dockLastAt.current = nowMs;
+      dockSpeed.current += (Math.hypot(ddx, ddy) / (dtMs / 1000) - dockSpeed.current) * 0.5;
+      const g = touchFlickGain(dockSpeed.current);
+      controls.current.lookX += ddx * g;
+      controls.current.lookY += ddy * (1 + (g - 1) * 0.35);
+      dockLast.current = { x: t.clientX, y: t.clientY };
+      if (Math.hypot(t.clientX - dockStartPos.current.x, t.clientY - dockStartPos.current.y) > 10) {
+        dockMoved.current = true;
+      }
+    }
   };
   const dockTouchEnd = (e: React.TouchEvent) => {
     e.stopPropagation();
-    for (const t of Array.from(e.changedTouches)) if (t.identifier === lookId.current) {
-      lookId.current = null;
+    for (const t of Array.from(e.changedTouches)) if (t.identifier === dockTouchId.current) {
+      dockTouchId.current = null;
       const a = dockAction.current;
       dockAction.current = null;
-      if (lookMoved.current || !a || performance.now() - lookStartPos.current.t > 350) continue;
+      if (dockMoved.current || !a || performance.now() - dockStartPos.current.t > 350) continue;
       if (a === 'plate') controls.current.plate = true;
       else if (a === 'nade') controls.current.grenade = true;
       else if (a.startsWith('slot:')) controls.current.slotTap = Number(a.slice(5));
@@ -5566,7 +5599,7 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
           // turns the camera like anywhere else, and only a quick, still tap does the
           // card's action. (It used to swallow every touch, leaving a dead patch in the
           // lower middle of the screen where swiping did nothing.)
-          <div onTouchStart={dockTouchStart} onTouchMove={lookMove} onTouchEnd={dockTouchEnd} onTouchCancel={dockTouchEnd}
+          <div onTouchStart={dockTouchStart} onTouchMove={dockTouchMove} onTouchEnd={dockTouchEnd} onTouchCancel={dockTouchEnd}
             style={{ position: 'absolute', bottom: isTouch ? 10 : 16, left: isTouch ? 'calc(50% - 46px)' : '50%', transform: 'translateX(-50%)', display: 'flex', flexDirection: 'column', alignItems: 'stretch', gap: 5, pointerEvents: 'auto', zIndex: 4, touchAction: 'none' }}>
             {/* row 1: the weapons, then the plate */}
             <div style={{ display: 'flex', alignItems: 'stretch', gap: isTouch ? 5 : 6 }}>
