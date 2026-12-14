@@ -6,6 +6,36 @@ import { useSignOut } from '@/hooks/useSignOut'
 import { useGoodDollarIdentity } from '@/hooks/useGoodDollarIdentity'
 import { recordVerificationThroughValor } from '@/lib/gooddollar'
 import { usePlayerStore } from '@/stores/usePlayerStore'
+import { useAuthedFetch } from '@/hooks/useAuthedFetch'
+
+/**
+ * GoodDollar appends `verified` and `reason` (base64) to the callback URL when it
+ * sends someone back from the face check.
+ */
+function readFaceCheckResult(): { verified: string | null; reason: string | null } {
+  const params = new URLSearchParams(window.location.search)
+  const decode = (value: string | null) => {
+    if (value === null || value === 'true' || value === 'false') return value
+    try { return atob(decodeURIComponent(value)) } catch { return value }
+  }
+  return { verified: decode(params.get('verified')), reason: decode(params.get('reason')) }
+}
+
+/** Keeps a record of who got stuck here, so it can be looked into without waiting to be told. */
+function reportVerificationProblem(walletAddress: string, detail: string): void {
+  const api = process.env.NEXT_PUBLIC_API_URL
+  if (!api) return
+  void fetch(`${api}/client-errors`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    keepalive: true,
+    body: JSON.stringify({
+      message: `VERIFY: ${detail}`,
+      url: window.location.href,
+      wallet_address: walletAddress,
+    }),
+  }).catch(() => {})
+}
 
 interface Props {
   walletAddress: `0x${string}`
@@ -13,6 +43,7 @@ interface Props {
 }
 
 export default function IdentityVerification({ walletAddress, onVerified }: Props) {
+  const { send: authed } = useAuthedFetch()
   const setVerified    = usePlayerStore((s) => s.setVerified)
   const signOut = useSignOut()
   const { status, faceVerifyUrl, error, check, getFaceVerifyUrl, reset } = useGoodDollarIdentity()
@@ -21,6 +52,29 @@ export default function IdentityVerification({ walletAddress, onVerified }: Prop
   // "Verification Required" button for a frame first.
   const [signing, setSigning] = useState(true)
   const autoChecked = useRef(false)
+  // True once a re-check has come back "no", so the button never looks dead.
+  const [stillUnverified, setStillUnverified] = useState(false)
+  const reportedRecheck = useRef(false)
+  // What GoodDollar said on the way back, if this visit is a return from it.
+  const [faceCheckPassed, setFaceCheckPassed] = useState<boolean | null>(null)
+  const [copyState, setCopyState] = useState<'idle' | 'copied' | 'failed'>('idle')
+
+  useEffect(() => {
+    const { verified, reason } = readFaceCheckResult()
+    if (verified === null && reason === null) return
+    if (verified === 'true' || verified === 'false') setFaceCheckPassed(verified === 'true')
+    reportVerificationProblem(walletAddress, `returned from GoodDollar, verified=${verified}, reason=${reason ?? 'none'}`)
+  }, [walletAddress])
+
+  async function copyAddress() {
+    try {
+      await navigator.clipboard.writeText(walletAddress)
+      setCopyState('copied')
+      setTimeout(() => setCopyState('idle'), 1800)
+    } catch {
+      setCopyState('failed')
+    }
+  }
 
   // Detection only: read-only whitelist check keyed to the wallet address.
   // Needs no Magic wallet / signature, so it works on every device and lets
@@ -33,7 +87,7 @@ export default function IdentityVerification({ walletAddress, onVerified }: Prop
       if (verified) {
         console.log('[IdentityVerification] handleVerify: verified, proceeding')
         setVerified(true)
-        recordVerificationThroughValor(walletAddress)
+        recordVerificationThroughValor(walletAddress, authed)
         setTimeout(onVerified, 900)
       } else {
         console.log('[IdentityVerification] handleVerify: not whitelisted')
@@ -99,10 +153,15 @@ export default function IdentityVerification({ walletAddress, onVerified }: Prop
       if (verified) {
         console.log('[IdentityVerification] handleRecheckAfterFV: verified, proceeding')
         setVerified(true)
-        recordVerificationThroughValor(walletAddress)
+        recordVerificationThroughValor(walletAddress, authed)
         setTimeout(onVerified, 900)
       } else {
         console.log('[IdentityVerification] handleRecheckAfterFV: still not whitelisted')
+        setStillUnverified(true)
+        if (!reportedRecheck.current) {
+          reportedRecheck.current = true
+          reportVerificationProblem(walletAddress, 're-check found no approval on chain')
+        }
       }
     } catch (err) {
       console.error('[IdentityVerification] handleRecheckAfterFV encountered unexpected error:', err)
@@ -117,12 +176,12 @@ export default function IdentityVerification({ walletAddress, onVerified }: Prop
   useEffect(() => {
     let timer: ReturnType<typeof setTimeout>
     if (isChecking) {
-      console.log('[IdentityVerification] Spinner/checking state active. Setting 20s safety timeout.')
+      console.log('[IdentityVerification] Spinner/checking state active. Setting safety timeout.')
       timer = setTimeout(() => {
         console.warn('[IdentityVerification] Safety timeout reached! Resetting verification status and state.')
         reset()
         setSigning(false)
-      }, 20000)
+      }, 45000) // longer than the Celo read and the approval check together
     }
     return () => {
       if (timer) {
@@ -134,8 +193,8 @@ export default function IdentityVerification({ walletAddress, onVerified }: Prop
   const showButton = status === 'idle' && !signing
 
   return (
-    <div className="fixed inset-0 z-50 flex flex-col items-center justify-center px-6" style={{ background: '#04030c' }}>
-      <div className="absolute inset-0 pointer-events-none" style={{
+    <div className="fixed inset-0 z-50 flex flex-col items-center overflow-y-auto px-6 py-14" style={{ background: '#04030c' }}>
+      <div className="fixed inset-0 pointer-events-none" style={{
         background: 'radial-gradient(ellipse 60% 40% at 50% 55%, rgba(59,130,246,0.06), transparent)',
       }} />
 
@@ -151,6 +210,8 @@ export default function IdentityVerification({ walletAddress, onVerified }: Prop
         </button>
       )}
 
+      {/* my-auto centres the content, and still lets a short screen scroll to all of it. */}
+      <div className="my-auto flex w-full shrink-0 flex-col items-center">
       <AnimatePresence mode="wait">
 
         {/* ── IDLE: verify prompt ──────────────────────────────────── */}
@@ -251,6 +312,18 @@ export default function IdentityVerification({ walletAddress, onVerified }: Prop
             >
               Already verified — continue
             </button>
+
+            {(stillUnverified || faceCheckPassed !== null) && (
+              <div role="status" className="px-4 py-3 rounded-xl w-full"
+                style={{ background: 'rgba(234,179,8,0.08)', border: '1px solid rgba(234,179,8,0.3)' }}>
+                <p className="text-amber-300 text-sm leading-relaxed">
+                  {faceCheckPassed === false
+                    ? 'GoodDollar sent you back without approving this wallet.'
+                    : 'GoodDollar hasn\u2019t approved this wallet yet.'}
+                  {' '}Try again in a while. If it keeps happening, copy your wallet address below and send it to us.
+                </p>
+              </div>
+            )}
           </motion.div>
         )}
 
@@ -292,6 +365,22 @@ export default function IdentityVerification({ walletAddress, onVerified }: Prop
         )}
 
       </AnimatePresence>
+
+      {status !== 'whitelisted' && (
+        <div className="relative z-10 mt-6 max-w-sm w-full rounded-xl px-4 py-3 text-center"
+          style={{ background: 'rgba(26,26,40,0.8)', border: '1px solid rgba(42,42,58,0.8)' }}>
+          <p className="text-slate-500 text-xs uppercase tracking-widest">Your wallet address</p>
+          <p className="font-mono text-slate-300 text-[11px] break-all select-all mt-1.5">{walletAddress}</p>
+          <button onClick={copyAddress} className="mt-2 py-1.5 px-4 rounded-lg text-xs font-bold text-slate-200 hover:text-white transition-colors"
+            style={{ border: '1px solid rgba(59,130,246,0.35)' }}>
+            {copyState === 'copied' ? 'Copied' : 'Copy address'}
+          </button>
+          {copyState === 'failed' && (
+            <p className="text-slate-500 text-xs mt-2">Couldn&apos;t copy. Press and hold the address to select it.</p>
+          )}
+        </div>
+      )}
+      </div>
     </div>
   )
 }

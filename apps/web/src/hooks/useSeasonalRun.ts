@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { useAuthedFetch } from '@/hooks/useAuthedFetch'
 
 const API = process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:8080'
 
@@ -70,6 +71,7 @@ export interface Season {
  * starts at wave 1, and the only money is the end-of-season prize.
  */
 export function useSeasonalRun(walletAddress: string | undefined) {
+  const { send: authed } = useAuthedFetch()
   const [season, setSeason] = useState<Season | null>(null)
   const [board, setBoard] = useState<SeasonBoardEntry[]>([])
   const [loading, setLoading] = useState(true)
@@ -100,11 +102,11 @@ export function useSeasonalRun(walletAddress: string | undefined) {
     seedRef.current = null
     if (!walletAddress) return null
     try {
-      const res = await fetch(`${API}/gauntlet/start`, {
+      const res = await authed(`/gauntlet/start`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ wallet: walletAddress, seasonal: true }),
-      })
+      }, walletAddress)
       if (!res.ok) return null
       const data = await res.json()
       tokenRef.current = data.run_token ?? null

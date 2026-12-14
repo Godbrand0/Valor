@@ -26,63 +26,6 @@ pub async fn list_items(state: web::Data<AppState>) -> HttpResponse {
     HttpResponse::Ok().json(items)
 }
 
-// ── POST /items/:id/purchase ──────────────────────────────────────────────────
-// Internal/admin endpoint — records inventory without a G$ check.
-// The relay endpoint below is the user-facing purchase path.
-#[derive(Deserialize)]
-pub struct PurchaseRequest {
-    pub wallet_address: String,
-}
-
-pub async fn purchase_item(
-    state: web::Data<AppState>,
-    path: web::Path<Uuid>,
-    body: web::Json<PurchaseRequest>,
-) -> HttpResponse {
-    let item_id = path.into_inner();
-    let wallet  = normalize_wallet(&body.wallet_address);
-
-    let item = sqlx::query_as::<_, Item>("SELECT * FROM items WHERE id = $1")
-        .bind(item_id)
-        .fetch_optional(&state.db)
-        .await;
-
-    let item = match item {
-        Ok(Some(i)) => i,
-        Ok(None) => return HttpResponse::NotFound().json(json!({"error": "Item not found"})),
-        Err(_) => return HttpResponse::InternalServerError().json(json!({"error": "Database error"})),
-    };
-
-    if let Some(remaining) = item.remaining_supply {
-        if remaining <= 0 {
-            return HttpResponse::Conflict().json(json!({"error": "Item sold out"}));
-        }
-    }
-
-    let inv_result = sqlx::query(
-        "INSERT INTO inventory (wallet_address, item_id, equipped, acquired_at)
-         VALUES ($1, $2, false, now())
-         ON CONFLICT (wallet_address, item_id) DO NOTHING",
-    )
-    .bind(&wallet)
-    .bind(item_id)
-    .execute(&state.db)
-    .await;
-
-    if inv_result.is_err() {
-        return HttpResponse::InternalServerError().json(json!({"error": "Failed to record purchase"}));
-    }
-
-    let _ = sqlx::query(
-        "UPDATE items SET remaining_supply = GREATEST(0, remaining_supply - 1) WHERE id = $1 AND remaining_supply IS NOT NULL",
-    )
-    .bind(item_id)
-    .execute(&state.db)
-    .await;
-
-    HttpResponse::Ok().json(json!({ "success": true, "item_id": item_id }))
-}
-
 // ── POST /items/:id/purchase-relay ────────────────────────────────────────────
 // User-facing on-chain purchase via EIP-2612 permit relay.
 // Frontend signs a permit (no CELO gas), backend submits purchaseWithPermit on-chain.

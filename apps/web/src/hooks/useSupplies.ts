@@ -23,7 +23,7 @@ const BALANCE_ABI = [
 export interface SupplyPack { id: string; name: string; plates: number; grenades: number; price_g: number }
 export interface Supplies { plates: number; grenades: number; packs: SupplyPack[]; max_stock: number }
 
-const EMPTY: Supplies = { plates: 0, grenades: 0, packs: [], max_stock: 99 }
+const EMPTY: Supplies = { plates: 0, grenades: 0, packs: [], max_stock: 10 }
 
 /**
  * Armor plates and grenades the player has bought (apps/api/src/handlers/supplies.rs),

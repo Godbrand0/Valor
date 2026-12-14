@@ -1,10 +1,8 @@
 //! WS transport for co-op Endless parties — `GET /ws/coop`.
 //!
-//! Boilerplate mirrors `arena_ws.rs` almost exactly, minus the one thing
-//! that made that file more than plumbing: there is no DB gate here. A
-//! co-op party has no `duels` row — no row at all, see
-//! `coop_server.rs`'s module doc — so the only check on a wallet is that
-//! it's well-formed. Nothing is staked, so there's nothing worth spoofing.
+//! Boilerplate mirrors `arena_ws.rs` almost exactly, minus its DB gate: a
+//! co-op party has no `duels` row (see `coop_server.rs`'s module doc).
+//! Creating or joining still takes a session, and verification for newcomers.
 
 use actix_web::{web, HttpRequest, HttpResponse};
 use actix_ws::Message;
@@ -18,8 +16,8 @@ use crate::services::coop_server::ServerMsg;
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum ClientMsg {
-    CreateParty { wallet: String, #[serde(default)] name: String, #[serde(default)] public: bool },
-    JoinParty { code: String, wallet: String, #[serde(default)] name: String },
+    CreateParty { wallet: String, #[serde(default)] token: String, #[serde(default)] name: String, #[serde(default)] public: bool },
+    JoinParty { code: String, wallet: String, #[serde(default)] token: String, #[serde(default)] name: String },
     StartRun,
     /// The host's `sim.snapshot()` — an opaque blob to this server, see
     /// `coop_server.rs`'s module doc. Only meaningful from the host's own
@@ -41,6 +39,7 @@ pub async fn coop_ws(
     let (response, mut session, mut msg_stream) = actix_ws::handle(&req, stream)?;
 
     let server_tx = state.coop_server.tx.clone();
+    let db = state.db.clone();
 
     let (client_tx, mut client_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
 
@@ -64,22 +63,30 @@ pub async fn coop_ws(
                         Err(_) => continue,
                     };
                     match parsed {
-                        ClientMsg::CreateParty { wallet: w, name, public } => {
+                        ClientMsg::CreateParty { wallet: w, token, name, public } => {
                             if !is_valid_wallet(&w) {
                                 send_err(&client_tx, "Invalid wallet address");
                                 continue;
                             }
                             let w = normalize_wallet(&w);
+                            if let Err(why) = crate::handlers::identity::refuse_socket(&db, &token, &w).await {
+                                send_err(&client_tx, why);
+                                continue;
+                            }
                             tracing::info!("coop_ws: {} creating a party", w);
                             wallet = Some(w.clone());
                             let _ = server_tx.send(ServerMsg::CreateParty { wallet: w, name, tx: client_tx.clone(), public });
                         }
-                        ClientMsg::JoinParty { code, wallet: w, name } => {
+                        ClientMsg::JoinParty { code, wallet: w, token, name } => {
                             if !is_valid_wallet(&w) {
                                 send_err(&client_tx, "Invalid wallet address");
                                 continue;
                             }
                             let w = normalize_wallet(&w);
+                            if let Err(why) = crate::handlers::identity::refuse_socket(&db, &token, &w).await {
+                                send_err(&client_tx, why);
+                                continue;
+                            }
                             let code = code.trim().to_uppercase();
                             tracing::info!("coop_ws: {} joining party {}", w, code);
                             wallet = Some(w.clone());

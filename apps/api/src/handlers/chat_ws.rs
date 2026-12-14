@@ -17,6 +17,9 @@ use crate::AppState;
 #[derive(Deserialize)]
 struct HelloMsg {
     wallet: String,
+    /// The player's session token. Without it anyone could receive anyone's messages.
+    #[serde(default)]
+    token: String,
 }
 
 #[derive(Deserialize)]
@@ -62,6 +65,9 @@ pub async fn chat_ws(
                                 continue;
                             }
                             let wallet = normalize_wallet(&h.wallet);
+                            if crate::auth::verify_player_token_str(&h.token, &wallet).is_err() {
+                                continue;
+                            }
                             // A reconnect (or a stray double hello) shouldn't leak the
                             // previous registration for this connection.
                             if let Some((old_wallet, old_id)) = registered.take() {

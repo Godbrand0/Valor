@@ -184,10 +184,12 @@ struct UnreadRow {
 }
 
 pub async fn unread_counts(
+    req: HttpRequest,
     state: web::Data<AppState>,
     path:  web::Path<String>,
 ) -> HttpResponse {
     let wallet = normalize_wallet(&path.into_inner());
+    if let Err(resp) = crate::auth::verify_player_token(&req, &wallet) { return resp; }
 
     let rows: Vec<UnreadRow> = sqlx::query_as(
         "SELECT sender_wallet, COUNT(*) AS count FROM chat_messages

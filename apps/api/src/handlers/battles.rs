@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 use crate::AppState;
 use crate::models::player::Player;
-use crate::services::battle::{BotFightSession, LiveFightSession, RoundData, fight_xp, simulate_async_fight};
+use crate::services::battle::{LiveFightSession, fight_xp};
 use crate::utils::{is_valid_wallet, normalize_wallet};
 
 pub(crate) fn uuid_to_bytes32(id: Uuid) -> [u8; 32] {
@@ -87,7 +87,7 @@ pub(crate) async fn equipped_xp_multiplier(db: &sqlx::PgPool, wallet: &str) -> i
     if has_booster { 2 } else { 1 }
 }
 
-async fn apply_item_boosts(db: &sqlx::PgPool, mut player: Player) -> Player {
+pub(crate) async fn apply_item_boosts(db: &sqlx::PgPool, mut player: Player) -> Player {
     let boosts: Vec<EquippedBoost> = sqlx::query_as(
         "SELECT items.stat_boost, items.category
          FROM inventory
@@ -163,7 +163,6 @@ const MAX_REWARD_G: u64 = 10_000; // ValorRewardPool.MAX_REWARD — a bigger pay
 fn rank_up_reward_g(_reward_ordinal: i32) -> u64 {
     RANK_UP_REWARD_G.min(MAX_REWARD_G)
 }
-const VALID_MOVES: &[&str] = &["attack", "defend", "special"];
 
 /// THE LADDER, lowest to highest. This is the single source of truth for rank ORDER:
 /// `next_rank`, `rank_ordinal` and the leaderboard's SQL sort all derive from it, so
@@ -650,190 +649,6 @@ async fn finalize_fight(
     })
 }
 
-/// Sessions are abandoned (no /round call) after this long are dropped.
-const SESSION_TTL_SECS: u64 = 600;
-
-#[derive(Deserialize)]
-pub struct StartBotFightRequest {
-    pub wallet: String,
-}
-
-#[derive(Deserialize)]
-pub struct BotFightRoundRequest {
-    pub session_id:   Uuid,
-    pub player_move:  String,
-}
-
-#[derive(Deserialize)]
-pub struct ChallengeRequest {
-    pub challenger_wallet: String,
-    pub opponent_wallet: String,
-}
-
-/// Starts a new bot fight session: validates the player, snapshots their
-/// item-boosted stats, picks the bot's class, and stores in-progress fight
-/// state server-side. The client then plays it out via `/battles/bot/round`.
-pub async fn start_bot_fight(
-    state: web::Data<AppState>,
-    req: HttpRequest,
-    body: web::Json<StartBotFightRequest>,
-) -> HttpResponse {
-    // Rate limit: 10 bot fights per 60 seconds per IP
-    let ip = req.connection_info().realip_remote_addr()
-        .unwrap_or("unknown")
-        .to_string();
-    if !state.battle_limiter.check(&ip) {
-        return HttpResponse::TooManyRequests()
-            .json(json!({"error": "Too many battles. Slow down, warrior."}));
-    }
-
-    // Validate wallet
-    if !is_valid_wallet(&body.wallet) {
-        return HttpResponse::BadRequest().json(json!({"error": "Invalid wallet address"}));
-    }
-
-    let wallet = normalize_wallet(&body.wallet);
-
-    let player = sqlx::query_as::<_, crate::models::player::Player>(
-        "SELECT * FROM players WHERE wallet_address = $1",
-    )
-    .bind(&wallet)
-    .fetch_optional(&state.db)
-    .await
-    .ok()
-    .flatten();
-
-    let Some(player) = player else {
-        return HttpResponse::NotFound().json(json!({"error": "Player not found"}));
-    };
-
-    let player = apply_item_boosts(&state.db, player).await;
-    let xp_multiplier = equipped_xp_multiplier(&state.db, &wallet).await;
-
-    // Sweep expired sessions opportunistically — no background task needed.
-    state.bot_fight_sessions.retain(|_, s| s.created_at.elapsed() < Duration::from_secs(SESSION_TTL_SECS));
-
-    let session = BotFightSession::new(wallet, &player, xp_multiplier);
-    let player_class = session.player_class;
-    let bot_class = session.bot_class;
-
-    let session_id = Uuid::new_v4();
-    state.bot_fight_sessions.insert(session_id, session);
-
-    HttpResponse::Ok().json(json!({
-        "session_id":   session_id,
-        "player_class": player_class,
-        "bot_class":    bot_class,
-    }))
-}
-
-/// Resolves one round of an in-progress bot fight. On the final round, persists
-/// the battle, awards XP/rank, and includes those results in the response.
-pub async fn bot_fight_round(
-    state: web::Data<AppState>,
-    body: web::Json<BotFightRoundRequest>,
-) -> HttpResponse {
-    if !VALID_MOVES.contains(&body.player_move.as_str()) {
-        return HttpResponse::BadRequest()
-            .json(json!({"error": format!("Invalid move: {}", body.player_move)}));
-    }
-
-    struct FinalizeData {
-        wallet:         String,
-        xp_multiplier:  i32,
-        challenger_won: bool,
-        xp_awarded:     i32,
-        rounds:         Vec<RoundData>,
-    }
-
-    let (round_response, finalize) = {
-        let mut session = match state.bot_fight_sessions.get_mut(&body.session_id) {
-            Some(s) => s,
-            None => return HttpResponse::NotFound()
-                .json(json!({"error": "Battle session not found or expired"})),
-        };
-
-        if session.created_at.elapsed() >= Duration::from_secs(SESSION_TTL_SECS) {
-            drop(session);
-            state.bot_fight_sessions.remove(&body.session_id);
-            return HttpResponse::NotFound()
-                .json(json!({"error": "Battle session not found or expired"}));
-        }
-
-        if body.player_move == "special" && session.player_special_used {
-            return HttpResponse::BadRequest().json(json!({"error": "Special already used"}));
-        }
-
-        let round_response = session.play_round(&body.player_move);
-        let finalize = if session.is_final() {
-            Some(FinalizeData {
-                wallet:         session.wallet.clone(),
-                xp_multiplier:  session.xp_multiplier,
-                challenger_won: session.challenger_won(),
-                xp_awarded:     session.xp_awarded(),
-                rounds:         session.rounds.clone(),
-            })
-        } else {
-            None
-        };
-        (round_response, finalize)
-    };
-
-    let Some(finalize) = finalize else {
-        return HttpResponse::Ok().json(json!({
-            "round":       round_response.round,
-            "player_move": round_response.player_move,
-            "bot_move":    round_response.bot_move,
-            "player_dmg":  round_response.player_dmg,
-            "bot_dmg":     round_response.bot_dmg,
-            "player_hp":   round_response.player_hp,
-            "bot_hp":      round_response.bot_hp,
-            "is_final":    false,
-        }));
-    };
-
-    state.bot_fight_sessions.remove(&body.session_id);
-
-    let rounds_json = serde_json::to_value(&finalize.rounds).unwrap_or_default();
-    let outcome = match finalize_fight(
-        &state,
-        &finalize.wallet,
-        finalize.challenger_won,
-        finalize.xp_awarded,
-        finalize.xp_multiplier,
-        rounds_json,
-        true, // bot fights record on-chain as before
-        true, // bot fights are fully server-simulated — refereed, so bonus-eligible
-        "bot",
-    )
-    .await
-    {
-        Ok(o) => o,
-        Err(resp) => return resp,
-    };
-
-    HttpResponse::Ok().json(json!({
-        "round":        round_response.round,
-        "player_move":  round_response.player_move,
-        "bot_move":     round_response.bot_move,
-        "player_dmg":   round_response.player_dmg,
-        "bot_dmg":      round_response.bot_dmg,
-        "player_hp":    round_response.player_hp,
-        "bot_hp":       round_response.bot_hp,
-        "is_final":     true,
-        "won":          outcome.won,
-        "xp_awarded":   outcome.xp_earned,
-        "xp_multiplier": finalize.xp_multiplier,
-        "new_xp":       outcome.new_xp,
-        "ranked_up":    outcome.ranked_up,
-        "new_rank":     outcome.new_rank,
-        "prestiged":    outcome.prestiged,
-        "prestige_level": outcome.prestige_level,
-        "g_awarded":    outcome.g_awarded,
-        "battle_id":    outcome.battle_id,
-    }))
-}
-
 /// How long an issued live-fight token stays valid. Generous so pre-fight story /
 /// dialogue reading never expires a legit run; a genuine fight is far shorter.
 const LIVE_FIGHT_TTL_SECS: u64 = 1800;
@@ -865,6 +680,7 @@ pub async fn start_live_fight(
         return HttpResponse::BadRequest().json(json!({"error": "Invalid wallet address"}));
     }
     let wallet = normalize_wallet(&body.wallet);
+    if let Err(resp) = crate::auth::verify_player_token(&req, &wallet) { return resp; }
 
     // Sequential Campaign gate — the core of closing the "skip to op 15" exploit.
     if let Some(level) = body.level {
@@ -883,8 +699,11 @@ pub async fn start_live_fight(
         }
     }
 
-    // Sweep expired tokens opportunistically — no background task needed.
-    state.live_fight_sessions.retain(|_, s| s.created_at.elapsed() < Duration::from_secs(LIVE_FIGHT_TTL_SECS));
+    // Sweep expired tokens opportunistically — no background task needed. One open
+    // fight per wallet, so tokens can't be stockpiled and cashed in together.
+    state.live_fight_sessions.retain(|_, s| {
+        s.wallet != wallet && s.created_at.elapsed() < Duration::from_secs(LIVE_FIGHT_TTL_SECS)
+    });
 
     let session_id = Uuid::new_v4();
     state.live_fight_sessions.insert(session_id, LiveFightSession {
@@ -996,6 +815,10 @@ pub async fn complete_live_fight(
             (session.wallet, session.level)
         }
         None => {
+            // A win only counts with the session issued at the start of the fight.
+            if body.won {
+                return HttpResponse::BadRequest().json(json!({"error": "No active fight session"}));
+            }
             // Flat path: XP only. Level is forced None so a sessionless request can
             // never reach Campaign money (first-clear bounty) or a pve advance.
             let w = body.wallet.as_deref().unwrap_or("");
@@ -1005,6 +828,8 @@ pub async fn complete_live_fight(
             (normalize_wallet(w), None)
         }
     };
+
+    if let Err(resp) = crate::auth::verify_player_token(&req, &wallet) { return resp; }
 
     let xp_multiplier = equipped_xp_multiplier(&state.db, &wallet).await;
 
@@ -1657,154 +1482,6 @@ pub async fn complete_pvp_match(
     }))
 }
 
-pub async fn challenge_player(
-    state: web::Data<AppState>,
-    req: HttpRequest,
-    body: web::Json<ChallengeRequest>,
-) -> HttpResponse {
-    // Rate limit: 5 challenges per 60 seconds per IP
-    let ip = req.connection_info().realip_remote_addr()
-        .unwrap_or("unknown")
-        .to_string();
-    if !state.battle_limiter.check(&format!("challenge:{}", ip)) {
-        return HttpResponse::TooManyRequests()
-            .json(json!({"error": "Too many challenges. Slow down."}));
-    }
-
-    if !is_valid_wallet(&body.challenger_wallet) || !is_valid_wallet(&body.opponent_wallet) {
-        return HttpResponse::BadRequest().json(json!({"error": "Invalid wallet address"}));
-    }
-    if body.challenger_wallet.to_lowercase() == body.opponent_wallet.to_lowercase() {
-        return HttpResponse::BadRequest().json(json!({"error": "Cannot challenge yourself"}));
-    }
-
-    // Normalize ONCE, then use only these. Wallets are stored lowercase (all 97
-    // rows are), but the client sends the EIP-55 checksummed form — so a raw
-    // comparison found nothing and every challenge died on "One or both players
-    // not found". This was the only handler that skipped normalize_wallet.
-    //
-    // It mattered past the lookup too: the battle row was inserted with the
-    // checksummed address, which would not join against players, the consistency
-    // check, or anything reading the ledger.
-    let challenger_wallet = normalize_wallet(&body.challenger_wallet);
-    let opponent_wallet = normalize_wallet(&body.opponent_wallet);
-
-    // Async multiplayer: resolve fight immediately based on stats + random seed
-    let challenger = sqlx::query_as::<_, crate::models::player::Player>(
-        "SELECT * FROM players WHERE wallet_address = $1",
-    )
-    .bind(&challenger_wallet)
-    .fetch_optional(&state.db)
-    .await
-    .ok()
-    .flatten();
-
-    let opponent = sqlx::query_as::<_, crate::models::player::Player>(
-        "SELECT * FROM players WHERE wallet_address = $1",
-    )
-    .bind(&opponent_wallet)
-    .fetch_optional(&state.db)
-    .await
-    .ok()
-    .flatten();
-
-    let (Some(challenger), Some(opponent)) = (challenger, opponent) else {
-        return HttpResponse::NotFound().json(json!({"error": "One or both players not found"}));
-    };
-
-    let challenger = apply_item_boosts(&state.db, challenger).await;
-    let opponent   = apply_item_boosts(&state.db, opponent).await;
-    let ch_multiplier = equipped_xp_multiplier(&state.db, &challenger_wallet).await;
-    let op_multiplier = equipped_xp_multiplier(&state.db, &opponent_wallet).await;
-
-    let result = simulate_async_fight(&challenger, &opponent);
-    let now = Utc::now();
-    let battle_id = Uuid::new_v4();
-    let winner = if result.challenger_won { &challenger_wallet } else { &opponent_wallet };
-
-    // Award both players through the SAME path every other mode uses. This was a
-    // hand-rolled UPDATE that clamped with `.min(999)` — the exact ceiling that froze
-    // rank progress elsewhere, hardcoded a second time — so a challenge could silently
-    // destroy thousands of XP off anyone past 999. It also never ranked anyone up at
-    // all, and discarded its own write error. Routing through award_player means the
-    // progressive curve, the multi-rank climb, the rank-up payout, the Way-2 gate and
-    // the loud save-failure log all apply here too. The outcome is server-simulated,
-    // so it is refereed (reward_eligible) like the other server-authoritative modes.
-    let aw_ch = award_player(&state, &challenger_wallet, result.challenger_won,
-                             result.xp_challenger, ch_multiplier, true, true).await;
-    let aw_op = award_player(&state, &opponent_wallet, !result.challenger_won,
-                             result.xp_opponent, op_multiplier, true, true).await;
-
-    // Record what was actually credited, not what we hoped to credit.
-    let xp_challenger = aw_ch.as_ref().map(|a| a.xp_earned)
-        .unwrap_or(result.xp_challenger * ch_multiplier);
-    let xp_opponent = aw_op.as_ref().map(|a| a.xp_earned)
-        .unwrap_or(result.xp_opponent * op_multiplier);
-
-    let inserted = sqlx::query(
-        "INSERT INTO battles (id, challenger_wallet, opponent_wallet, winner_wallet, rounds_data, xp_awarded_challenger, xp_awarded_opponent, is_bot, created_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, false, $8)",
-    )
-    .bind(battle_id)
-    .bind(&challenger_wallet)
-    .bind(&opponent_wallet)
-    .bind(winner)
-    .bind(serde_json::to_value(&result.rounds).unwrap_or_default())
-    .bind(xp_challenger)
-    .bind(xp_opponent)
-    .bind(now)
-    .execute(&state.db)
-    .await;
-    if let Err(e) = &inserted {
-        tracing::error!(
-            "BATTLE INSERT FAILED for challenge {} vs {}: history will be missing this \
-             fight (XP was still awarded): {}",
-            challenger_wallet, opponent_wallet, e
-        );
-    }
-
-    // Background chain write — non-blocking
-    if let Some(chain) = state.chain.as_ref().cloned() {
-        let battle_bytes = uuid_to_bytes32(battle_id);
-        let ch_addr: Option<Address> = challenger_wallet.parse().ok();
-        let op_addr: Option<Address> = opponent_wallet.parse().ok();
-        let ch_won = result.challenger_won;
-        let xp_ch = xp_challenger.min(255) as u8;
-        let xp_op = xp_opponent.min(255) as u8;
-        let db = state.db.clone();
-        let battle_uuid = battle_id;
-        // Player-sent path: the winner's own wallet sends the signed record.
-        if chain.signed_records_live() {
-            if let (Some(ch), Some(op)) = (ch_addr, op_addr) {
-                let (winner_addr, loser_addr) = if ch_won { (ch, op) } else { (op, ch) };
-                let tx = chain.sign_battle(battle_bytes, winner_addr, loser_addr, xp_ch, xp_op, false);
-                crate::services::outbox::issue(&db, &tx, &format!("{:?}", winner_addr),
-                    json!({"battle_id": battle_uuid.to_string()})).await;
-            }
-        } else {
-        tokio::spawn(async move {
-            if let (Some(ch), Some(op)) = (ch_addr, op_addr) {
-                let (winner_addr, loser_addr) = if ch_won { (ch, op) } else { (op, ch) };
-                if let Some(hash) = chain.record_battle(battle_bytes, winner_addr, loser_addr, xp_ch, xp_op, false).await {
-                    let hash_str = format!("{:?}", hash);
-                    record_battle_chain_tx(
-                        &db, battle_uuid, crate::services::chain_id::ChainId::Celo, &hash_str,
-                    ).await;
-                }
-            }
-        });
-        }
-    }
-
-    HttpResponse::Ok().json(json!({
-        "winner":        winner,
-        "battle_id":     battle_id,
-        "xp_challenger": xp_challenger,
-        "xp_opponent":   xp_opponent,
-        "rounds":        result.rounds,
-    }))
-}
-
 #[cfg(test)]
 mod reward_amount_tests {
     use super::*;
@@ -1818,7 +1495,6 @@ mod reward_amount_tests {
             assert_eq!(op_bounty_rate_g(level), 10, "op {level} should pay the flat rate");
         }
     }
-
 
     #[test]
     fn rewards_stay_under_the_contract_cap() {

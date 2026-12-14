@@ -84,6 +84,7 @@ pub async fn start_run(state: web::Data<AppState>, req: HttpRequest, body: web::
         return HttpResponse::BadRequest().json(json!({"error": "Invalid wallet address"}));
     }
     let wallet = normalize_wallet(&body.wallet);
+    if let Err(resp) = crate::auth::verify_player_token(&req, &wallet) { return resp; }
     if let Some(resp) = crate::handlers::identity::refuse_if_unverified(&wallet).await { return resp; }
 
     // Seasonal is open to everyone, so it skips the campaign gate — but it only runs

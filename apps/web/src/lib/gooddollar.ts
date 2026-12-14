@@ -272,19 +272,46 @@ export async function checkWhitelistStatusReadOnly(
   )
 }
 
+/**
+ * For a wallet Celo does not show as approved. GoodDollar can approve on Fuse
+ * without the approval reaching Celo, and either one counts. The API checks, and
+ * has GoodDollar copy a Fuse approval to Celo. `null` when it could not be asked.
+ */
+export async function syncApproval(address: Address): Promise<boolean | null> {
+  const api = process.env.NEXT_PUBLIC_API_URL
+  if (!api) return null
+  try {
+    const res = await withTimeout(
+      fetch(`${api}/identity/sync`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ wallet_address: address }),
+      }),
+      20000,
+      'GoodDollar approval check timed out',
+    )
+    return res.ok ? (await res.json()).approved === true : null
+  } catch (err) {
+    console.warn('[GoodDollar] syncApproval failed:', err)
+    return null
+  }
+}
+
 // Records that this wallet passed GoodDollar verification through Valor,
 // independent of whether it goes on to claim a character. Fire-and-forget:
 // this is an analytics/on-chain trace, not something the onboarding flow
 // should ever wait on or fail over. Safe to call on every positive whitelist
 // result, including repeat visits from an already-verified wallet — the
 // backend is the one that dedupes (see POST /identity/verified).
-export function recordVerificationThroughValor(address: Address): void {
-  const api = process.env.NEXT_PUBLIC_API_URL ?? ''
-  fetch(`${api}/identity/verified`, {
+export function recordVerificationThroughValor(
+  address: Address,
+  send: (path: string, opts: RequestInit, address: string, authOpts?: { background?: boolean }) => Promise<Response>,
+): void {
+  send('/identity/verified', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ wallet_address: address }),
-  }).catch((err) => console.warn('[GoodDollar] recordVerificationThroughValor failed:', err))
+  }, address, { background: true }).catch((err) => console.warn('[GoodDollar] recordVerificationThroughValor failed:', err))
 }
 
 export async function getIdentityExpiryReadOnly(address: Address): Promise<IdentityExpiry> {

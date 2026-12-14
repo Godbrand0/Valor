@@ -3,6 +3,7 @@
 import { useEffect, useRef } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { notificationsKey } from '@/hooks/useNotifications'
+import { useAuthedFetch } from '@/hooks/useAuthedFetch'
 
 const RECONNECT_DELAY_MS = 3000
 
@@ -21,6 +22,7 @@ interface NewMessageEvent {
  * registration frame; actual sends go through useSendMessage (REST).
  */
 export function useChatSocket(walletAddress: string | undefined) {
+  const { session } = useAuthedFetch()
   const queryClient = useQueryClient()
   const wsRef = useRef<WebSocket | null>(null)
   const closedByUsRef = useRef(false)
@@ -37,8 +39,13 @@ export function useChatSocket(walletAddress: string | undefined) {
       const socket = new WebSocket(`${wsUrl}/ws/chat`)
       wsRef.current = socket
 
-      socket.onopen = () => {
-        socket.send(JSON.stringify({ type: 'hello', wallet: walletAddress }))
+      socket.onopen = async () => {
+        const token = (await session(walletAddress, { background: true }))?.token
+        if (socket.readyState !== WebSocket.OPEN) return
+        // No session yet (a wallet waiting on its sign-in tap): close and let the
+        // reconnect timer try again.
+        if (!token) { socket.close(); return }
+        socket.send(JSON.stringify({ type: 'hello', wallet: walletAddress, token }))
       }
 
       socket.onmessage = (e) => {

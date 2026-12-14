@@ -9,6 +9,7 @@ import type { CharacterClass } from '@/lib/classes'
 import type { PlayStyle } from '@/types'
 import CharacterPortrait from '@/components/warrior/CharacterPortrait'
 import AvatarGenerator, { type ArmorStyle } from '@/components/onboarding/AvatarGenerator'
+import { useAuthedFetch } from '@/hooks/useAuthedFetch'
 
 const SKIN_TONES = ['#fde8d5','#f5c9a0','#d4935a','#a0612a','#7b4012','#3d1f0a']
 const HAIR_COLORS = ['#0a0805','#3d2210','#6b2a12','#c8901a','#c8c0a8','#e8e4f0']
@@ -163,6 +164,7 @@ function SmokeWisps({ color }: { color: string }) {
 // ─── Main component ───────────────────────────────────────────────────────────
 
 export default function CharacterCreation({ walletAddress, initialClass = 'Berserker', initialGender = 'male', onCreated }: Props) {
+  const { send: authed } = useAuthedFetch()
   const setPlayer = usePlayerStore(s => s.setPlayer)
   const characterName = useMemo(() => deterministicName(walletAddress),[walletAddress])
   const variance = useMemo(() => statVarianceFromWallet(walletAddress),[walletAddress])
@@ -210,11 +212,11 @@ export default function CharacterCreation({ walletAddress, initialClass = 'Berse
       wins: 0,
       losses: 0,
     }
-    const res = await fetch(`${process.env.NEXT_PUBLIC_API_URL}/players`, {
+    const res = await authed(`/players`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(newPlayer),
-    })
+    }, newPlayer.wallet_address)
     if (!res.ok) {
       setError('Failed to save character. Please try again.'); setPending(false); return
     }
