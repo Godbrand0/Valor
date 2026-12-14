@@ -55,10 +55,14 @@ pub fn gate_for(method: &Method, path: &str) -> Gate {
 
         // The wallet's own money, proved by its permit signature or its own
         // transaction. Never refused for verification: that could trap or strand funds.
+        // A gift is the same proof for its on-chain branch (permit + EIP-712 Gift
+        // signature, or the sender's own mined tx) — the handler itself falls back
+        // to a session check only for its off-chain branch (gift_item in gifts.rs).
         ["players", _, "transfer"]
         | ["players", _, "settle-debt"]
         | ["players", _, "supplies", "buy"]
         | ["items", _, "purchase-relay"]
+        | ["items", _, "gift"]
         | ["survival", "arm"] => Gate::Open,
 
         // Their own credentials: admin token, cron secret, trusted-server secret.
@@ -82,7 +86,6 @@ pub fn gate_for(method: &Method, path: &str) -> Gate {
         | ["players", _, "decay-check"]
         | ["players", _, "onchain", _, "sent"]
         | ["players", _, "onchain", _, "relay"]
-        | ["items", _, "gift"]
         | ["duels", _, "resume"]
         | ["duels", _, "cancel"] => Gate::Session,
         ["players", _, "friends", _] | ["players", _, "group"] if *method == Method::DELETE => {
@@ -160,7 +163,7 @@ mod tests {
 
     #[test]
     fn money_and_in_progress_reports_are_never_refused_at_the_door() {
-        for path in ["/players/0xabc/transfer", "/duels", "/duels/1/accept", "/endless/wave", "/items/1/purchase-relay"] {
+        for path in ["/players/0xabc/transfer", "/duels", "/duels/1/accept", "/endless/wave", "/items/1/purchase-relay", "/items/1/gift"] {
             assert_eq!(gate_for(&Method::POST, path), Gate::Open, "{path}");
         }
     }
