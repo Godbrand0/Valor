@@ -41,7 +41,7 @@ export default function SuppliesShop({ walletAddress }: { walletAddress: string 
       <div className="rounded-xl border border-valor-border bg-valor-surface p-4 text-xs text-slate-400 leading-relaxed">
         <p><span className="text-sky-300 font-bold">Armor plates</span> sit on top of your health and take damage first. One plate fills half the armor bar; two fill it. Press <b className="text-white">H</b> (or PLATE on mobile) to fit one.</p>
         <p className="mt-2"><span className="text-amber-300 font-bold">Frag grenades</span> arc, bounce and go off after a moment — walls block the blast. Press <b className="text-white">G</b> (or NADE on mobile) to throw.</p>
-        <p className="mt-2">You carry up to 3 of each into a fight and can hold 10 in stock. Enemies rarely drop one — those are free.</p>
+        <p className="mt-2">You carry up to 3 of each into a fight and can hold 10 in stock. Enemies rarely drop one, and those are free.</p>
       </div>
 
       {/* One of each: every tap buys exactly one */}

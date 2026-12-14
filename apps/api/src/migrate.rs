@@ -131,6 +131,8 @@ const MIGRATIONS: &[(&str, &str)] = &[
     // Must come after add_class_guns.sql, whose rows it updates.
     ("add_class_guns_onchain.sql", include_str!("../migrations/add_class_guns_onchain.sql")),
     ("add_player_grandfathered.sql", include_str!("../migrations/add_player_grandfathered.sql")),
+    // Must come after add_supplies.sql, whose rows it clamps.
+    ("fix_supply_stock_cap.sql",  include_str!("../migrations/fix_supply_stock_cap.sql")),
 ];
 
 /// Apply every migration not yet recorded, in order, each in its own transaction. Called

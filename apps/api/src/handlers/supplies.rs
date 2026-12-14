@@ -113,9 +113,12 @@ pub async fn buy_pack(
         return HttpResponse::NotFound().json(json!({"error": "Player not found"}));
     }
 
-    // Don't take money for supplies we'd then refuse to store.
+    // Don't take money for supplies we'd then refuse to store. Only check the
+    // resource this pack actually grants — a player already at cap on plates
+    // (e.g. grandfathered from before MAX_STOCK dropped) must still be able to
+    // buy grenades.
     let (have_plates, have_grenades) = counts(&state.db, &wallet).await;
-    if have_plates + p.plates > MAX_STOCK || have_grenades + p.grenades > MAX_STOCK {
+    if (p.plates > 0 && have_plates + p.plates > MAX_STOCK) || (p.grenades > 0 && have_grenades + p.grenades > MAX_STOCK) {
         return HttpResponse::Conflict().json(json!({"error": format!("You can hold at most {} of each", MAX_STOCK)}));
     }
 
@@ -192,8 +195,8 @@ pub async fn buy_pack(
     // the pre-check above) can land here short of what was paid for. Payment
     // already moved, so this can't be refused after the fact; log it the same way
     // a failed credit is, so it gets the same manual follow-up.
-    let expected_plates = (have_plates + p.plates).min(MAX_STOCK);
-    let expected_grenades = (have_grenades + p.grenades).min(MAX_STOCK);
+    let expected_plates = have_plates.min(MAX_STOCK) + p.plates;
+    let expected_grenades = have_grenades.min(MAX_STOCK) + p.grenades;
     if plates < expected_plates || grenades < expected_grenades {
         tracing::error!(
             "supply purchase PAID but capped below expected: {} {} tx={} got=({},{}) expected=({},{})",
