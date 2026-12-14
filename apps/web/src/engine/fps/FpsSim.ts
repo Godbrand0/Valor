@@ -35,6 +35,8 @@ export type EnemyAI = 'hidden' | 'seek' | 'aim' | 'fire' | 'recover';
 
 /** A humanoid combatant. Head is a sphere, body an axis-aligned box. */
 export interface FpsEnemy {
+  /** Sim time until which it's "under fire" (it was just hit): it breaks for cover. */
+  underFire?: number;
   id: number;
   x: number;
   z: number;
@@ -108,6 +110,8 @@ export interface CoverBox {
   w: number; // full extent on X
   d: number; // full extent on Z
   h: number; // height (from y=0)
+  /** What it LOOKS like (scenery only — the sim treats every box the same). */
+  kind?: 'crate' | 'rock' | 'tree' | 'log' | 'car' | 'truck' | 'barrier' | 'cabin';
 }
 
 export interface FpsInput {
@@ -257,6 +261,13 @@ export interface FpsSimOptions {
   rng?: () => number;
   /** Sandbox respawns cleared enemies; a mission does not (default true). */
   respawnEnabled?: boolean;
+  /** The enemies' safety box for a map bigger than the default origin box (an
+   *  open-country op). Same as calling setBounds right after construction. */
+  bounds?: { minX: number; maxX: number; minZ: number; maxZ: number };
+  /** A dormant squad that SEES you (within SIGHT_R) wakes. Open-country ops only:
+   *  a compound's next room is paced by the breach, and you can often see its
+   *  defenders through a doorway long before you're meant to fight them. */
+  alertBySight?: boolean;
   /** Bought supplies the player brings into this fight (capped to what they can
    *  carry). Using one of these — not a free pickup — emits `fromStock: true` so
    *  the scene can deduct it from their account. */
@@ -395,6 +406,28 @@ export const FPS_TUNING = {
     FLANK_CHANCE: 0.35,
     // Pressing into an obstacle for this long without progress → new goal.
     STUCK_SECS: 0.6,
+    // ── Senses (a squad that hasn't been woken yet) ──
+    // Your gunfire is heard and placed by anyone within HEAR_R who can see you, and
+    // by anyone within HEAR_WALL_R even through a wall. A dormant enemy who simply
+    // SEES you within SIGHT_R raises the alarm. Being shot always wakes the squad.
+    HEAR_R: 24,
+    HEAR_WALL_R: 6,
+    SIGHT_R: 16,
+    // ── Using cover ──
+    // A spot is PROTECTED when something tall enough to duck behind sits between it
+    // and where it believes you are, within this distance. Protected spots win
+    // goal picks by PROTECT_BONUS; merely being next to a box is worth far less.
+    PROTECT_R: 2.6,
+    PROTECT_BONUS: 2.6,
+    // Just hit: for this long it breaks for the nearest protected spot within
+    // BREAK_R instead of holding its combat distance.
+    UNDER_FIRE_SECS: 1.6,
+    BREAK_R: 7,
+    // Crossing open ground in view it moves this much faster (a bound, not a stroll).
+    BOUND_MULT: 1.35,
+    // Behind good cover with you in view, how often it stays put when it would
+    // otherwise reposition (the rest of the time it still flanks / shifts).
+    HOLD_COVER_CHANCE: 0.65,
     // The round leaves the rifle they're actually holding, not their sternum.
     MUZZLE_Y: 1.42,
     MUZZLE_FWD: 0.42,
@@ -469,6 +502,7 @@ export class FpsSim {
   };
   private rng: () => number;
   private respawnEnabled: boolean;
+  private alertBySight = false;
   /** The rescue objective's hostage, or null on ordinary ops. */
   hostage: Hostage | null = null;
   /** The player's ground position, cached each step (hostage-follow, defend proximity). */
@@ -573,6 +607,8 @@ export class FpsSim {
     this.cover = opts.cover ?? [];
     this.rng = opts.rng ?? Math.random;
     this.respawnEnabled = opts.respawnEnabled ?? true;
+    if (opts.bounds) this.bounds = { ...opts.bounds };
+    this.alertBySight = !!opts.alertBySight;
     if (opts.hostage) this.hostage = { x: opts.hostage[0], z: opts.hostage[1], spawn: [opts.hostage[0], opts.hostage[1]], rescued: false };
     for (const e of opts.enemies) this.addEnemy(e);
     this.dropsEnabled = opts.drops ?? true;
@@ -724,8 +760,11 @@ export class FpsSim {
       if (dmg <= 0 || shielded(chest)) continue;
       this.damageDealt += Math.min(dmg, e.hp);
       e.hp -= dmg;
-      // A blast is impossible to ignore: whoever survives it knows where you are.
-      if (e.active) this.markContact(e);
+      // A blast is impossible to ignore: whoever survives it knows where you are,
+      // its squad wakes, and it scatters for cover.
+      this.wakeSquad(e);
+      e.underFire = this.time + FPS_TUNING.ENEMY.UNDER_FIRE_SECS;
+      e.nextGoalAt = this.time;
       const killed = e.hp <= 0;
       if (killed) { e.hp = 0; e.alive = false; e.deadAt = this.time; kills++; this.creditKill('grenade'); }
       this.push(out, { kind: 'hit', enemyId: e.id, part: 'torso', damage: dmg, point: chest, killed, crit: false });
@@ -977,7 +1016,29 @@ export class FpsSim {
       const e = this.enemies[i];
       if (!e.alive || e.active) continue;
       const dx = px - this.spawns[i][0], dz = pz - this.spawns[i][1];
-      if (dx * dx + dz * dz <= reach2) this.setRoomActive(e.room, true);
+      if (dx * dx + dz * dz <= reach2) { this.setRoomActive(e.room, true); continue; }
+      // It can SEE you: a squad watching an open field doesn't wait for you to walk
+      // up to it. (Walls block sight, so a compound's next room still waits.)
+      if (!this.alertBySight) continue;
+      const sx = px - e.x, sz = pz - e.z;
+      if (sx * sx + sz * sz <= FPS_TUNING.ENEMY.SIGHT_R ** 2 && this.hasLOS(e, input.origin)) this.wakeSquad(e);
+    }
+  }
+
+  /** Wake `e`'s whole room, every one of them knowing where you are right now. */
+  private wakeSquad(e: FpsEnemy): void {
+    if (!e.active) this.setRoomActive(e.room, true);
+    for (const o of this.enemies) if (o.alive && o.room === e.room) this.markContact(o);
+  }
+
+  /** A shot from the local player: heard (and placed) by any dormant enemy close
+   *  enough — anywhere in HEAR_WALL_R, or in line of sight within HEAR_R. */
+  private hearGunfire(origin: Vec3): void {
+    const E = FPS_TUNING.ENEMY;
+    for (const e of this.enemies) {
+      if (!e.alive || e.active) continue;
+      const d = Math.hypot(origin[0] - e.x, origin[2] - e.z);
+      if (d <= E.HEAR_WALL_R || (d <= E.HEAR_R && this.hasLOS(e, origin))) this.wakeSquad(e);
     }
   }
   /** The attack breaks: the living attackers from a room fall back and clear off the
@@ -1146,6 +1207,7 @@ export class FpsSim {
       } else {
         this.ammo--;
         this.shotsFired++;
+        this.hearGunfire(input.origin);
         if (this.burstLeft > 0) this.burstLeft--;
         const spread = this.spreadFor(input.adsFactor, input.moving, input.crouched);
         this.push(produced, { kind: 'fire', ammo: this.ammo, spread });
@@ -1289,6 +1351,10 @@ export class FpsSim {
       const dmg = this.damageFor(hitPart, bestT) * (crit ? this.gun.critMult : 1);
       if (!shooterId) this.damageDealt += Math.min(dmg, hitEnemy.hp);
       hitEnemy.hp -= dmg;
+      // Shot: it knows. Its squad wakes, and it breaks for cover.
+      this.wakeSquad(hitEnemy);
+      hitEnemy.underFire = this.time + FPS_TUNING.ENEMY.UNDER_FIRE_SECS;
+      hitEnemy.nextGoalAt = this.time;
       const killed = hitEnemy.hp <= 0;
       if (killed) {
         hitEnemy.alive = false;
@@ -1442,6 +1508,13 @@ export class FpsSim {
       const duckTarget = e.ai === 'aim' || e.ai === 'fire' ? 0 : 1;
       e.ducking += (duckTarget - e.ducking) * Math.min(1, dt * 6);
 
+      // Just hit while standing in the open with cover in reach: forget the shot,
+      // get behind something. (Holding the token kept it planted for a full aim and
+      // recovery, by which time the urge to move had passed.)
+      if (e.token && !e.boss && (e.underFire ?? 0) > this.time && e.ai !== 'fire'
+        && !this.protectedFrom(e.x, e.z, e.seenX, e.seenZ) && this.coverWithin(e.x, e.z, E.BREAK_R)) {
+        e.token = false; tokens--; e.ai = 'hidden'; e.aiUntil = this.time + E.HIDE_MS;
+      }
       if (e.token) {
         if (!los) {
           e.token = false; if (!e.boss) tokens--; e.ai = 'hidden'; e.aiUntil = this.time + E.HIDE_MS;
@@ -1462,8 +1535,24 @@ export class FpsSim {
       if (e.blocked > E.STUCK_SECS) { e.blocked = 0; e.nextGoalAt = this.time; }
 
       // No token: MANEUVER. Three different jobs depending on what it knows.
+      // In the open with you watching (or just hit): don't sit there, move now.
+      // (Only when there IS somewhere to go: with no cover in reach, shuffling about
+      // just means shooting less, so it holds its ground and fights as before.)
+      const exposed = los && !this.protectedFrom(e.x, e.z, e.seenX, e.seenZ) && this.coverWithin(e.x, e.z, E.BREAK_R);
+      if (exposed && e.ai === 'hidden' && e.nextGoalAt > this.time + 0.35) e.nextGoalAt = this.time + 0.35;
       if (this.time >= e.nextGoalAt) {
-        if (los) {
+        if ((e.underFire ?? 0) > this.time) {
+          // UNDER FIRE — break for the nearest spot with something between it and you:
+          // first the far side of each piece of cover in reach, then random spots.
+          const behind = this.spotsBehindCover(e, E.BREAK_R);
+          let k = 0;
+          this.chooseGoal(e, () => {
+            if (k < behind.length) return behind[k++];
+            const a = this.rng() * Math.PI * 2, r = 1.5 + this.rng() * (E.BREAK_R - 1.5);
+            return [e.x + Math.sin(a) * r, e.z + Math.cos(a) * r];
+          }, true);
+          e.nextGoalAt = this.time + 1.2 + this.rng() * 0.8;
+        } else if (los) {
           // EYES ON — the fight. Hold a preferred combat distance, mostly shifting
           // along its current side but often swinging well round to a flank, so the
           // fight moves around you instead of a line of enemies bobbing in place.
@@ -1471,13 +1560,22 @@ export class FpsSim {
           // win (see chooseGoal).
           const preferred = e.boss ? B.PREFERRED_DIST[ph] : E.PREFERRED_DIST;
           const side = Math.atan2(e.x - tx, e.z - tz);
-          this.chooseGoal(e, () => {
-            const off = this.rng() < E.FLANK_CHANCE
-              ? (this.rng() < 0.5 ? -1 : 1) * (0.8 + this.rng() * 0.9) // flank
-              : (this.rng() - 0.5) * 1.4;                               // strafe
-            const d = preferred + (this.rng() - 0.5) * 5;
-            return [tx + Math.sin(side + off) * d, tz + Math.cos(side + off) * d];
-          }, true);
+          // Already behind good cover? Usually keep it and fight from there (peek,
+          // shoot, duck) instead of giving it up for open ground.
+          const holdCover = !e.boss && this.protectedFrom(e.x, e.z, e.seenX, e.seenZ) && this.rng() < E.HOLD_COVER_CHANCE;
+          if (!holdCover) {
+            // The far side of nearby cover is always on the shortlist.
+            const behind = this.spotsBehindCover(e, E.BREAK_R + 2);
+            let k = 0;
+            this.chooseGoal(e, () => {
+              if (k < Math.min(2, behind.length)) return behind[k++];
+              const off = this.rng() < E.FLANK_CHANCE
+                ? (this.rng() < 0.5 ? -1 : 1) * (0.8 + this.rng() * 0.9) // flank
+                : (this.rng() - 0.5) * 1.4;                               // strafe
+              const d = preferred + (this.rng() - 0.5) * 5;
+              return [tx + Math.sin(side + off) * d, tz + Math.cos(side + off) * d];
+            }, true);
+          }
           e.nextGoalAt = this.time + 1.4 + this.rng() * 2;
         } else if (hunting) {
           // LOST HIM — go and look. Straight at the last known position rather than
@@ -1502,7 +1600,7 @@ export class FpsSim {
         }
       }
       if (Math.hypot(e.goalX - e.x, e.goalZ - e.z) > 0.6) {
-        this.moveToward(e, e.goalX, e.goalZ, dt, e.boss ? B.MOVE_MULT[ph] : 1, targets);
+        this.moveToward(e, e.goalX, e.goalZ, dt, (e.boss ? B.MOVE_MULT[ph] : 1) * (exposed ? E.BOUND_MULT : 1), targets);
         // Re-aim from where it now stands, so facing never lags a step behind
         // (close to the spot it's watching, one step swings the bearing a lot).
         e.facing = Math.atan2(e.seenX - e.x, e.seenZ - e.z);
@@ -1556,7 +1654,10 @@ export class FpsSim {
         if (d < E.CLAIM_R) score -= (E.CLAIM_R - d) * 3;
       }
       if (this.pathBlocked(e.x, e.z, x, z)) score -= 4;
-      if (wantCover && this.nearCover(x, z)) score += 1.5;
+      if (wantCover) {
+        if (this.protectedFrom(x, z, e.seenX, e.seenZ)) score += E.PROTECT_BONUS;
+        else if (this.nearCover(x, z)) score += 0.5;
+      }
       if (score > best) { best = score; bx = x; bz = z; }
     }
     e.goalX = bx;
@@ -1568,6 +1669,51 @@ export class FpsSim {
     const R = FPS_TUNING.ENEMY.BODY_R * 0.9;
     const dx = x1 - x0, dz = z1 - z0;
     for (const c of this.cover) if (sweepBox(x0, z0, dx, dz, c, R)) return true;
+    return false;
+  }
+
+  /** True if something tall enough to duck behind stands between (x,z) and a threat
+   *  at (tx,tz), close enough to actually shield a body crouched at (x,z). */
+  private protectedFrom(x: number, z: number, tx: number, tz: number): boolean {
+    const dx = tx - x, dz = tz - z, len = Math.hypot(dx, dz);
+    if (len < 0.5) return false;
+    const reach = Math.min(FPS_TUNING.ENEMY.PROTECT_R, len - 0.3);
+    const dir: Vec3 = [dx / len, 0, dz / len];
+    const o: Vec3 = [x, 0.7, z];
+    for (const c of this.cover) {
+      if (c.h < 0.9) continue;
+      const t = rayAABB(o, dir, aabbOfCover(c));
+      if (t !== null && t < reach) return true;
+    }
+    return false;
+  }
+
+  /** The spot just behind each tall box within r of `e`, on the side away from where
+   *  it believes you are — the places a body actually goes to get out of sight. */
+  private spotsBehindCover(e: FpsEnemy, r: number): [number, number][] {
+    const out: [number, number][] = [];
+    const pad = FPS_TUNING.ENEMY.BODY_R + 0.25;
+    for (const c of this.cover) {
+      if (c.h < 0.9) continue;
+      const dx = Math.max(Math.abs(e.x - c.x) - c.w / 2, 0), dz = Math.max(Math.abs(e.z - c.z) - c.d / 2, 0);
+      if (dx * dx + dz * dz > r * r) continue;
+      const ax = c.x - e.seenX, az = c.z - e.seenZ, al = Math.hypot(ax, az) || 1;
+      const ux = ax / al, uz = az / al;
+      // Out along the away-direction until clear of the box.
+      const reach = Math.abs(ux) * (c.w / 2) + Math.abs(uz) * (c.d / 2) + pad;
+      out.push([c.x + ux * reach, c.z + uz * reach]);
+      if (out.length >= 4) break;
+    }
+    return out;
+  }
+
+  /** Is there anything tall enough to hide behind within r of (x,z)? */
+  private coverWithin(x: number, z: number, r: number): boolean {
+    for (const c of this.cover) {
+      if (c.h < 0.9) continue;
+      const dx = Math.max(Math.abs(x - c.x) - c.w / 2, 0), dz = Math.max(Math.abs(z - c.z) - c.d / 2, 0);
+      if (dx * dx + dz * dz <= r * r) return true;
+    }
     return false;
   }
 

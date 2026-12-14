@@ -5,7 +5,7 @@ import { useRouter } from 'next/navigation'
 import { motion, AnimatePresence } from 'framer-motion'
 import { ChevronLeft, Lock, Skull, Check, ChevronRight, Infinity as InfinityIcon } from 'lucide-react'
 import type { Player } from '@/types'
-import { CAMPAIGN } from '@/engine/fps/campaign'
+import { CAMPAIGN, STORY_OPS } from '@/engine/fps/campaign'
 import { tryFullscreen } from '@/lib/fullscreen'
 import { warmFightScene } from '@/lib/retryImport'
 import LoadoutModal from './LoadoutModal'
@@ -19,6 +19,7 @@ const ZONE_ACCENT: Record<string, string> = {
   ASHFALL: '#ff9d5c',
   'PROVING GROUND': '#8fc8e6',
   'THE RIFT': '#9a6bff',
+  'THE OPEN ROAD': '#7cc46a',
 }
 
 /**
@@ -29,7 +30,8 @@ const ZONE_ACCENT: Record<string, string> = {
 export default function OperationsSelect({ player, onBack }: Props) {
   const router = useRouter()
   const cleared = player.pve_level ?? 0 // number of ops cleared
-  const endlessUnlocked = cleared >= CAMPAIGN.length
+  // Beating Valor opens Endless — new chapters after the story don't move that bar.
+  const endlessUnlocked = cleared >= STORY_OPS
 
   // The player is on the Operations board — a fight is imminent. Warm the heavy
   // scene chunk now (on idle) so Deploy hits a warm cache, while they still have
@@ -155,7 +157,7 @@ export default function OperationsSelect({ player, onBack }: Props) {
                 <p className="text-slate-500 text-xs mt-0.5">
                   {endlessUnlocked
                     ? 'The rooms keep coming · resume anytime · every wave pays G$'
-                    : `Clear all ${CAMPAIGN.length} operations to unlock (${cleared} / ${CAMPAIGN.length})`}
+                    : `Finish the story (${STORY_OPS} operations) to unlock (${Math.min(cleared, STORY_OPS)} / ${STORY_OPS})`}
                 </p>
               </div>
               {endlessUnlocked && (

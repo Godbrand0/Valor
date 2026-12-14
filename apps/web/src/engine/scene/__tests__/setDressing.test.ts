@@ -54,7 +54,8 @@ describe('set dressing (A5)', () => {
     expect(a).toEqual(b);
   });
 
-  for (const m of CAMPAIGN) {
+  // Open-country ops aren't dressed (no compound walls; the land is the clutter).
+  for (const m of CAMPAIGN.filter((x) => x.terrain !== 'field')) {
     describe(`${m.id}`, () => {
       const props = dressingFor(m);
       const avoid: [number, number][] = [m.start, ...m.enemies.map((e) => e.pos), ...m.objectives.map((o) => o.pos)];

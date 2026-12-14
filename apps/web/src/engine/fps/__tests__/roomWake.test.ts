@@ -140,6 +140,7 @@ describe('every authored op has rooms the walk-in rule can tell apart', () => {
         enemies: m.enemies,
         cover: [...m.walls, ...m.cover],
         respawnEnabled: false,
+        bounds: m.bounds,
       });
       s.setAllActive(false);
       return s;

@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { CAMPAIGN, ZONE_THEMES, themeForMission, SURVIVAL_MISSION, GAUNTLET_MISSION, ENDLESS_MISSION, SEASONAL_MISSION, survivalWaveCount, survivalWaveHp, gauntletWaveCount, gauntletWaveHp } from './campaign';
+import { CAMPAIGN, FINALE_ID, ZONE_THEMES, themeForMission, SURVIVAL_MISSION, GAUNTLET_MISSION, ENDLESS_MISSION, SEASONAL_MISSION, survivalWaveCount, survivalWaveHp, gauntletWaveCount, gauntletWaveHp } from './campaign';
 import type { CoverBox } from './index';
 
 // A spawned enemy / a standing objective marker must not overlap a wall or a
@@ -12,13 +12,31 @@ function inside(px: number, pz: number, b: CoverBox, margin: number): boolean {
 }
 
 describe('campaign geometry', () => {
-  it('has 15 missions, 5 per zone, across 3 themed zones', () => {
-    expect(CAMPAIGN).toHaveLength(15);
+  it('the story is 15 ops, 5 per zone across 3 zones; the open-road chapter follows the finale', () => {
+    const story = CAMPAIGN.slice(0, 15);
     const order = ['ASHFALL', 'PROVING GROUND', 'THE RIFT'];
-    expect(Array.from(new Set(CAMPAIGN.map((m) => m.zone)))).toEqual(order);
+    expect(Array.from(new Set(story.map((m) => m.zone)))).toEqual(order);
     for (const z of order) {
-      expect(CAMPAIGN.filter((m) => m.zone === z)).toHaveLength(5);
+      expect(story.filter((m) => m.zone === z)).toHaveLength(5);
       expect(ZONE_THEMES[z]).toBeDefined();
+    }
+    // The finale stays op 15 (server: boss bonus on 15, the Gauntlet unlocks at 15).
+    expect(CAMPAIGN[14].id).toBe(FINALE_ID);
+    for (const m of CAMPAIGN.slice(15)) {
+      expect(m.zone).toBe('THE OPEN ROAD');
+      expect(ZONE_THEMES[m.zone]).toBeDefined();
+    }
+  });
+
+  it('open-country ops carry their own bounds, and everything sits inside them', () => {
+    for (const m of CAMPAIGN.filter((x) => x.terrain === 'field')) {
+      const b = m.bounds!;
+      expect(b, `${m.id} needs bounds`).toBeDefined();
+      const inB = ([x, z]: [number, number]) => x >= b.minX && x <= b.maxX && z >= b.minZ && z <= b.maxZ;
+      expect(inB(m.start)).toBe(true);
+      for (const e of m.enemies) expect(inB(e.pos), `${m.id} enemy [${e.pos}]`).toBe(true);
+      for (const o of m.objectives) expect(inB(o.pos), `${m.id} ${o.text}`).toBe(true);
+      for (const c of m.cover) expect(c.kind, `${m.id} cover @[${c.x},${c.z}] needs a look`).toBeDefined();
     }
   });
 

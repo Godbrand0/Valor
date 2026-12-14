@@ -32,12 +32,28 @@ export const GRASS_HALF_W = 10.6;
 /** Sits the flat valley just under the real floor plane so the two never z-fight. */
 export const VALLEY_Y = -0.04;
 
-export type OutskirtsStyle = 'ashfall' | 'proving' | 'rift' | 'survival';
+export type OutskirtsStyle = 'ashfall' | 'proving' | 'rift' | 'survival' | 'field';
 
 export interface OutskirtsOpts {
   /** Closed authored compound (rises at the ends) vs the endless corridor. */
   ends: boolean;
+  /** Half-width of the flat playable ground (default INNER: the compound). An open
+   *  field is far wider, so its hills start further out. */
+  inner?: number;
+  /** Half-depth of the flat ground before the end hills rise (default COMPOUND_HALF_D). */
+  halfD?: number;
+  /** Houses on the hillsides (default true; open country has none). */
+  houses?: boolean;
+  /** Where the flat ground is centred along Z (default 0). An open map isn't
+   *  centred on the origin: the hills ring IT, not the origin. */
+  centerZ?: number;
+  /** Terrain half-width (default HALF_W): a wide open map needs its hills further out. */
+  halfW?: number;
 }
+const innerOf = (o: OutskirtsOpts) => o.inner ?? INNER;
+const halfDOf = (o: OutskirtsOpts) => o.halfD ?? COMPOUND_HALF_D;
+const cZ = (o: OutskirtsOpts) => o.centerZ ?? 0;
+export const halfWOf = (o: OutskirtsOpts) => o.halfW ?? HALF_W;
 
 const smooth = (t: number) => { const c = Math.max(0, Math.min(1, t)); return c * c * (3 - 2 * c); };
 const K = (2 * Math.PI) / TILE; // z frequency that repeats exactly once per tile
@@ -48,8 +64,8 @@ const K = (2 * Math.PI) / TILE; // z frequency that repeats exactly once per til
  * `ends`, the same rise also happens past the compound's ends.
  */
 export function hillHeight(x: number, z: number, opts: OutskirtsOpts): number {
-  const side = smooth((Math.abs(x) - INNER) / 24);
-  const end = opts.ends ? smooth((Math.abs(z) - COMPOUND_HALF_D) / 22) : 0;
+  const side = smooth((Math.abs(x) - innerOf(opts)) / 24);
+  const end = opts.ends ? smooth((Math.abs(z - cZ(opts)) - halfDOf(opts)) / 22) : 0;
   const g = Math.max(side, end);
   if (g <= 0) return VALLEY_Y;
   // Integer multiples of K in z keep every term periodic over one TILE.
@@ -81,6 +97,7 @@ const TREE_MIX: Record<OutskirtsStyle, Array<[TreeKind, number]>> = {
   proving: [['pine', 0.7], ['round', 0.3]],
   rift: [['pine', 0.85], ['dead', 0.15]],
   survival: [['dead', 1]],
+  field: [['round', 0.6], ['pine', 0.32], ['dead', 0.08]],
 };
 
 function pickKind(style: OutskirtsStyle, r: number): TreeKind {
@@ -91,7 +108,7 @@ function pickKind(style: OutskirtsStyle, r: number): TreeKind {
 
 /** Is (x,z) on the compound / corridor, where nothing tall may stand? */
 function onPlayfield(x: number, z: number, opts: OutskirtsOpts): boolean {
-  if (Math.abs(x) < INNER + 2.5) return opts.ends ? Math.abs(z) < COMPOUND_HALF_D + 3 : true;
+  if (Math.abs(x) < innerOf(opts) + 2.5) return opts.ends ? Math.abs(z - cZ(opts)) < halfDOf(opts) + 3 : true;
   return false;
 }
 
@@ -107,7 +124,8 @@ export function treesForTile(z0: number, style: OutskirtsStyle, opts: OutskirtsO
   for (let tries = 0; tries < count * 6 && out.length < count; tries++) {
     const side = r() < 0.5 ? -1 : 1;
     // Denser near the compound (where you can see them), thinning toward the fog.
-    const x = side * (INNER + 4 + Math.pow(r(), 1.6) * (HALF_W - INNER - 10));
+    const inner = innerOf(opts);
+    const x = side * (inner + 4 + Math.pow(r(), 1.6) * (halfWOf(opts) - inner - 10));
     const z = z0 + r() * TILE;
     if (onPlayfield(x, z, opts)) continue;
     // Keep clear of each other a little, so the canopy reads as trees, not a hedge.
@@ -128,6 +146,7 @@ export function treesForTile(z0: number, style: OutskirtsStyle, opts: OutskirtsO
  * ground under their footprint so no corner hangs in the air.
  */
 export function housesForTile(z0: number, opts: OutskirtsOpts): HouseSpec[] {
+  if (opts.houses === false) return [];
   const spots: Array<[number, number]> = [[-1, 0.22], [1, 0.68]];
   if (opts.ends && Math.round(z0 / TILE) === 0) spots.push([1, 0.12], [-1, 0.82]);
   return spots.map(([side, f], i) => {

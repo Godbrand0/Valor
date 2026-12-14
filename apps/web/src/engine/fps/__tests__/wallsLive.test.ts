@@ -83,7 +83,7 @@ describe('enemies never pass through walls in a live fight', () => {
   for (const m of CAMPAIGN) {
     it(`campaign ${m.id}: every enemy, every frame`, () => {
       const boxes = [...m.walls, ...m.cover];
-      const sim = new FpsSim({ gunId: 'sidearm', enemies: m.enemies, cover: boxes, rng: mulberry(3), respawnEnabled: false });
+      const sim = new FpsSim({ gunId: 'sidearm', enemies: m.enemies, cover: boxes, rng: mulberry(3), respawnEnabled: false, bounds: m.bounds });
       sim.setAllActive(true);
       const { violations, travelled } = runFight(sim, boxes, m.start, 7);
       expect(violations, violations.join('\n')).toEqual([]);

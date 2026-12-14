@@ -16,7 +16,7 @@ import { useFrame } from '@react-three/fiber';
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import {
-  TILE, HALF_W, hillHeight, treesForTile, housesForTile, grassForTile, tilesAround,
+  TILE, halfWOf, hillHeight, treesForTile, housesForTile, grassForTile, tilesAround,
   COMPOUND_HALF_D, type OutskirtsStyle, type OutskirtsOpts, type TreeSpec,
 } from './outskirtsLayout';
 
@@ -53,6 +53,15 @@ const PALETTES: Record<OutskirtsStyle, Palette> = {
     window: '#ffc070', windowGlow: 1.6,
     grass: '#2e4a3e', grassTip: '#4f7a62',
   },
+  // Open country on a clear morning: the valley matches the field's grass so the
+  // ground runs on past the fence into the hills without a seam.
+  field: {
+    low: '#6f8a3e', mid: '#5f7c36', high: '#48652d',
+    leaf: '#4f7a2e', pine: '#2f5230', bark: '#4a3826', dead: '#4a3c30',
+    wall: '#c9b99a', roof: '#8c3f2c', trim: '#5a4634',
+    window: '#2a3440', windowGlow: 0,
+    grass: '#6f8a3a', grassTip: '#b8c46a',
+  },
   // The red kill-house: scorched, dead country.
   survival: {
     low: '#4a3036', mid: '#3c262c', high: '#2c1c22',
@@ -65,7 +74,7 @@ const PALETTES: Record<OutskirtsStyle, Palette> = {
 
 /** One terrain tile: a segmented plane with heights and vertex colours baked in. */
 function terrainGeometry(z0: number, opts: OutskirtsOpts, pal: Palette): THREE.BufferGeometry {
-  const g = new THREE.PlaneGeometry(HALF_W * 2, TILE, 56, 16);
+  const g = new THREE.PlaneGeometry(halfWOf(opts) * 2, TILE, 56, 16);
   g.rotateX(-Math.PI / 2);
   const pos = g.attributes.position as THREE.BufferAttribute;
   const colors = new Float32Array(pos.count * 3);
@@ -141,15 +150,21 @@ function tuftGeometry(pal: Palette): THREE.BufferGeometry {
   return g;
 }
 
-export function Outskirts({ style, endless, minimal, viewZ }: {
+export function Outskirts({ style, endless, minimal, viewZ, field }: {
   style: OutskirtsStyle;
+  /** Open-country op: hills start past the field's edge, no houses, no floor grass
+   *  (FieldScenery grows its own). */
+  field?: { inner: number; halfD: number; centerZ: number; halfW: number };
   endless: boolean;
   /** Lowest quality tier: no grass, half the trees. */
   minimal: boolean;
   /** Where the viewer is along Z (endless only; authored ops are fixed). */
   viewZ: () => number;
 }) {
-  const opts = useMemo<OutskirtsOpts>(() => ({ ends: !endless }), [endless]);
+  const opts = useMemo<OutskirtsOpts>(
+    () => (field ? { ends: true, inner: field.inner, halfD: field.halfD, centerZ: field.centerZ, halfW: field.halfW, houses: false } : { ends: !endless }),
+    [endless, field?.inner, field?.halfD, field?.centerZ, field?.halfW], // eslint-disable-line react-hooks/exhaustive-deps
+  );
   const pal = PALETTES[style];
   const treesPerTile = minimal ? 22 : 46;
 
@@ -179,7 +194,12 @@ export function Outskirts({ style, endless, minimal, viewZ }: {
   }, [mats, geos]);
 
   // Authored ops: four fixed tiles centred on the compound. Endless: four that move.
-  const fixedTiles = useMemo(() => [-2, -1, 0, 1].map((k) => k * TILE), []);
+  // (An open map spans more: enough tiles to reach past its end hills both ways.)
+  const fixedTiles = useMemo(() => {
+    if (!field) return [-2, -1, 0, 1].map((k) => k * TILE);
+    const lo = Math.floor((field.centerZ - field.halfD - 40) / TILE), hi = Math.ceil((field.centerZ + field.halfD + 40) / TILE);
+    return Array.from({ length: hi - lo }, (_, i) => (lo + i) * TILE);
+  }, [field?.centerZ, field?.halfD]); // eslint-disable-line react-hooks/exhaustive-deps
   const tileRefs = useRef<Array<THREE.Mesh | null>>([]);
   const terrainGeos = useRef<Map<number, THREE.BufferGeometry>>(new Map());
   const geoFor = (z0: number) => {
@@ -191,7 +211,7 @@ export function Outskirts({ style, endless, minimal, viewZ }: {
   };
   useEffect(() => () => { terrainGeos.current.forEach((g) => g.dispose()); terrainGeos.current.clear(); }, [opts, pal]);
 
-  const MAX_TILES = 4;
+  const MAX_TILES = Math.max(4, fixedTiles.length);
   const trunkRef = useRef<THREE.InstancedMesh>(null);
   const deadRef = useRef<THREE.InstancedMesh>(null);
   const roundRef = useRef<THREE.InstancedMesh>(null);
@@ -199,7 +219,7 @@ export function Outskirts({ style, endless, minimal, viewZ }: {
   const houseRef = useRef<THREE.InstancedMesh>(null);
   const windowRef = useRef<THREE.InstancedMesh>(null);
   const grassRef = useRef<THREE.InstancedMesh>(null);
-  const grassPerTile = minimal ? 0 : 560;
+  const grassPerTile = minimal || field ? 0 : 560;
   const shownBase = useRef<number | null>(null);
 
   /** Rewrite every instance for the tiles starting at `tiles`. */
