@@ -42,6 +42,11 @@ pub async fn report(
     state: web::Data<AppState>,
     body: web::Json<ClientErrorReport>,
 ) -> HttpResponse {
+    let ip = req.connection_info().realip_remote_addr().unwrap_or("unknown").to_string();
+    if !state.run_ip_limiter.check(&format!("client_errors:{}", ip)) {
+        return HttpResponse::TooManyRequests().json(json!({"error": "Too many reports"}));
+    }
+
     let wallet = body
         .wallet_address
         .as_deref()

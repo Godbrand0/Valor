@@ -312,48 +312,50 @@ export default function SeasonalPage() {
             )}
           </>
         )}
+      </div>
 
-        {/* The ladder. When the season pays one group only, that group's board IS the
-            board: everyone else could not win anyway, so a second general ladder
-            would only show players who are not in the race. Otherwise the open
-            ladder, same component and ranking as Campaign Endless. */}
-        <div className="mt-10">
-          {battle && season ? (
-            <div className="flex flex-col gap-10">
-              {battleBoards.map((g) => (
-                <WaveBoard key={g.slug} seasonId={season.id} groupSlug={g.slug} highlightWallet={address} title={`${g.name} · Waves Completed`} />
-              ))}
-            </div>
-          ) : season?.payout_group ? (
-            <>
-              <WaveBoard
-                seasonId={season.id}
-                groupSlug={season.payout_group.slug}
-                highlightWallet={address}
-                podium
-                title={`${season.payout_group.name} · Waves Completed`}
-              />
-              {myGroup.group?.slug !== season.payout_group.slug && (
-                <button
-                  onClick={() => router.push(`/join/${season.payout_group!.slug}`)}
-                  className="mt-4 w-full px-4 py-3 rounded-xl text-sm font-bold text-amber-400 border border-amber-500/30"
-                >
-                  Join {season.payout_group.name} to get on this board
-                </button>
-              )}
-            </>
-          ) : (
-            <>
-              <WaveBoard seasonId={season?.id} highlightWallet={address} podium title="Season · Waves Completed" />
-              {myGroup.group && (
-                <div className="mt-10">
-                  <WaveBoard seasonId={season?.id} groupSlug={myGroup.group.slug} highlightWallet={address} title={`${myGroup.group.name} · Waves Completed`} />
-                </div>
-              )}
-            </>
-          )}
-        </div>
-
+      {/* The ladder. When the season pays one group only, that group's board IS the
+          board: everyone else could not win anyway, so a second general ladder
+          would only show players who are not in the race. Otherwise the open
+          ladder, same component and ranking as Campaign Endless.
+          A school battle gets a wider row so both schools sit side by side on desktop
+          instead of stacking one under the other — that stacking was the whole
+          complaint: scrolling past one school to find the other. */}
+      <div className={battle ? 'w-full max-w-5xl mt-10' : 'w-full max-w-2xl mt-10'}>
+        {battle && season ? (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-8">
+            {battleBoards.map((g) => (
+              <WaveBoard key={g.slug} seasonId={season.id} groupSlug={g.slug} highlightWallet={address} podium title={`${g.name} · Waves Completed`} />
+            ))}
+          </div>
+        ) : season?.payout_group ? (
+          <>
+            <WaveBoard
+              seasonId={season.id}
+              groupSlug={season.payout_group.slug}
+              highlightWallet={address}
+              podium
+              title={`${season.payout_group.name} · Waves Completed`}
+            />
+            {myGroup.group?.slug !== season.payout_group.slug && (
+              <button
+                onClick={() => router.push(`/join/${season.payout_group!.slug}`)}
+                className="mt-4 w-full px-4 py-3 rounded-xl text-sm font-bold text-amber-400 border border-amber-500/30"
+              >
+                Join {season.payout_group.name} to get on this board
+              </button>
+            )}
+          </>
+        ) : (
+          <>
+            <WaveBoard seasonId={season?.id} highlightWallet={address} podium title="Season · Waves Completed" />
+            {myGroup.group && (
+              <div className="mt-10">
+                <WaveBoard seasonId={season?.id} groupSlug={myGroup.group.slug} highlightWallet={address} title={`${myGroup.group.name} · Waves Completed`} />
+              </div>
+            )}
+          </>
+        )}
       </div>
     </div>
   );

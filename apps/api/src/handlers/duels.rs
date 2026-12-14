@@ -608,6 +608,12 @@ async fn create_duel_inner(
     if is_free(body.stake_g) {
         if let Err(resp) = crate::auth::verify_player_token(&req, &wallet) { return resp; }
     }
+    // Newcomers must be verified. Checked here rather than at the door so that a stake
+    // the player already sent is refunded by the wrapper above.
+    if crate::services::fraud_blocklist::is_blocked_str(&wallet) {
+        return HttpResponse::Forbidden().json(json!({"error": "This wallet is blocked"}));
+    }
+    if let Some(resp) = crate::handlers::identity::refuse_unverified_newcomer(&state.db, &wallet).await { return resp; }
 
     let invited_wallet = match &body.invited_wallet {
         Some(w) if !is_valid_wallet(w) =>
@@ -741,6 +747,12 @@ async fn accept_duel_inner(
         return HttpResponse::BadRequest().json(json!({"error": "Invalid wallet address"}));
     }
     let wallet = normalize_wallet(&body.wallet);
+    // Newcomers must be verified. Checked here rather than at the door so that a stake
+    // the player already sent is refunded by the wrapper above.
+    if crate::services::fraud_blocklist::is_blocked_str(&wallet) {
+        return HttpResponse::Forbidden().json(json!({"error": "This wallet is blocked"}));
+    }
+    if let Some(resp) = crate::handlers::identity::refuse_unverified_newcomer(&state.db, &wallet).await { return resp; }
 
     let duel: Option<DuelRow> = sqlx::query_as("SELECT * FROM duels WHERE id = $1")
         .bind(id).fetch_optional(&state.db).await.unwrap_or(None);

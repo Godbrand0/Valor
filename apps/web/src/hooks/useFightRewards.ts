@@ -2,8 +2,8 @@ import { useCallback, useRef, useState } from 'react'
 import { usePlayerStore } from '@/stores/usePlayerStore'
 import { useAchievements } from '@/hooks/useAchievements'
 import type { Player } from '@/types'
+import { useAuthedFetch } from '@/hooks/useAuthedFetch'
 
-const API = process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:8080'
 
 export interface FightReward {
   won:           boolean
@@ -33,6 +33,7 @@ export interface FightTelemetry {
  * earn loop onto the live fighter so the turn-based "Classic" mode can retire.
  */
 export function useFightRewards() {
+  const { send: authed } = useAuthedFetch()
   const player       = usePlayerStore((s) => s.player)
   const updatePlayer = usePlayerStore((s) => s.updatePlayer)
   const { checkAchievements, checkDecayRecovery } = useAchievements()
@@ -56,7 +57,7 @@ export function useFightRewards() {
   // reached. The readiness gate uses this: a FALSE keeps the player out of a run that
   // would silently not count (the old code played on regardless and dropped the reward).
   const startFight = useCallback(
-    async (level?: number): Promise<boolean> => {
+    async (level?: number): Promise<boolean | 'verify'> => {
       // Signed out: no session to open, nothing to wait on — let the fight play (it just
       // earns nothing). Only a signed-in player is gated on a real token.
       if (!player) { sessionIdRef.current = null; return true }
@@ -66,16 +67,19 @@ export function useFightRewards() {
         // for that; past the window we fail and the gate offers Retry instead of hanging.
         const ctrl = new AbortController()
         const timer = setTimeout(() => ctrl.abort(), 60_000)
-        const res = await fetch(`${API}/battles/fight/start`, {
+        const res = await authed(`/battles/fight/start`, {
           method:  'POST',
           headers: { 'Content-Type': 'application/json' },
           body:    JSON.stringify({ wallet: player.wallet_address, level }),
           signal:  ctrl.signal,
-        })
+        }, player.wallet_address)
         clearTimeout(timer)
         if (res.ok) {
           const data = await res.json()
           sessionIdRef.current = data.session_id ?? null
+        } else if (res.status === 403) {
+          const e = await res.json().catch(() => ({})) as { needs_verification?: boolean }
+          if (e.needs_verification) return 'verify'
         }
         return sessionIdRef.current != null
       } catch {
@@ -103,11 +107,11 @@ export function useFightRewards() {
       setPending(true)
       setError(null)
       try {
-        const res = await fetch(`${API}/battles/fight/complete`, {
+        const res = await authed(`/battles/fight/complete`, {
           method:  'POST',
           headers: { 'Content-Type': 'application/json' },
           body:    JSON.stringify(sessionId ? { session_id: sessionId, won, kills, headshots } : { won, wallet, kills, headshots }),
-        })
+        }, wallet)
 
         if (!res.ok) {
           const e = await res.json().catch(() => ({}))
@@ -184,12 +188,12 @@ export function useFightRewards() {
       const kills     = Math.max(0, Math.round(telemetry?.kills ?? 0))
       const headshots = Math.max(0, Math.round(telemetry?.headshots ?? 0))
       try {
-        const res = await fetch(`${API}/battles/fight/complete`, {
+        const res = await authed(`/battles/fight/complete`, {
           method:  'POST',
           headers: { 'Content-Type': 'application/json' },
           // No session_id → flat path → level forced None → records the loss, pays nothing.
           body:    JSON.stringify({ won: false, wallet, kills, headshots }),
-        })
+        }, wallet)
         if (!res.ok) return
         const data = await res.json()
         // Mirror the server: bump the loss tally (and any XP it awarded).

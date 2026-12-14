@@ -11,6 +11,7 @@ import { useEnsureActiveChain } from '@/hooks/useEnsureActiveChain'
 import { ensurePlayerSession } from '@/lib/playerAuth'
 import { usePlayerStore } from '@/stores/usePlayerStore'
 import OnchainOutbox from '@/components/layout/OnchainOutbox'
+import FinishSignIn from '@/components/layout/FinishSignIn'
 
 // NOTE: the heavy first-person scene chunk is NOT warmed here. Doing it for every
 // visitor cost mobile data + a parse hitch for people who never fight. It's now
@@ -54,5 +55,13 @@ export default function AppInit() {
   // Sends the player's game records from their own wallet. Mounted here, at the
   // root, so it keeps running inside the game screens (/endless, /seasonal, /fight),
   // which sit outside the main layout: that is exactly where the records are made.
-  return player && address ? <OnchainOutbox wallet={address} /> : null
+  // The sign-in banner lives here for the same reason: signup and the game screens
+  // need a session too.
+  if (!address) return null
+  return (
+    <>
+      <FinishSignIn wallet={address} />
+      {player && <OnchainOutbox wallet={address} />}
+    </>
+  )
 }

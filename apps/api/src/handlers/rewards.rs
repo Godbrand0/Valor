@@ -1,4 +1,4 @@
-use actix_web::{web, HttpResponse};
+use actix_web::{web, HttpRequest, HttpResponse};
 use ethers::types::{Address, U256};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -21,8 +21,11 @@ pub struct SignClaimResponse {
 
 pub async fn sign_engagement_claim(
     state: web::Data<AppState>,
+    req: HttpRequest,
     body: web::Json<SignClaimRequest>,
 ) -> HttpResponse {
+    // Only ever sign a claim for the wallet that asked.
+    if let Err(resp) = crate::auth::verify_player_token(&req, &body.user) { return resp; }
     let rewards = match &state.rewards {
         Some(r) => r,
         None => {

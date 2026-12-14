@@ -1,4 +1,5 @@
 import { useCallback } from 'react'
+import { useAuthedFetch } from '@/hooks/useAuthedFetch'
 
 const API = process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:8080'
 
@@ -18,12 +19,13 @@ export interface SeasonInfo {
  * elapsed time before recording onto the seasonal ladder.
  */
 export function useGauntlet(walletAddress: string | undefined) {
+  const { send: authed } = useAuthedFetch()
   const start = useCallback(async (): Promise<StartResult> => {
     if (!walletAddress) throw new Error('Not signed in')
-    const res = await fetch(`${API}/gauntlet/start`, {
+    const res = await authed(`/gauntlet/start`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ wallet: walletAddress }),
-    })
+    }, walletAddress)
     const body = await res.json().catch(() => ({}))
     if (res.status === 403 && body?.locked) return { locked: true, needLevel: body.need_level ?? 15, haveLevel: body.have_level ?? 0 }
     if (!res.ok) throw new Error((body?.error as string) ?? 'Could not start run')

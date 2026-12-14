@@ -141,6 +141,8 @@ pub async fn rearm(state: web::Data<AppState>, req: HttpRequest, body: web::Json
     };
 
     let wallet = normalize_wallet(&body.wallet);
+    // A re-arm spends the armed allowance with no signature, so only its owner may ask.
+    if let Err(resp) = crate::auth::verify_player_token(&req, &wallet) { return resp; }
     let chain = match state.chain.as_ref() {
         Some(c) => c,
         None => return HttpResponse::ServiceUnavailable().json(json!({"error": "Chain relay not available"})),

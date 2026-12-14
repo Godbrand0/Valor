@@ -26,8 +26,12 @@ export function formatTimeAgo(timestamp: string): string {
 export function formatCountdown(ms: number): string {
   if (ms <= 0) return '00:00:00'
   const s = Math.floor(ms / 1000)
-  const h = Math.floor(s / 3600)
+  const d = Math.floor(s / 86400)
+  const h = Math.floor((s % 86400) / 3600)
   const m = Math.floor((s % 3600) / 60)
   const sec = s % 60
+  if (d > 0) {
+    return `${d}d ${String(h).padStart(2, '0')}h ${String(m).padStart(2, '0')}m ${String(sec).padStart(2, '0')}s`
+  }
   return [h, m, sec].map((v) => String(v).padStart(2, '0')).join(':')
 }
