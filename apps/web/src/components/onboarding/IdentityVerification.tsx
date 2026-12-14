@@ -176,12 +176,12 @@ export default function IdentityVerification({ walletAddress, onVerified }: Prop
   useEffect(() => {
     let timer: ReturnType<typeof setTimeout>
     if (isChecking) {
-      console.log('[IdentityVerification] Spinner/checking state active. Setting 20s safety timeout.')
+      console.log('[IdentityVerification] Spinner/checking state active. Setting safety timeout.')
       timer = setTimeout(() => {
         console.warn('[IdentityVerification] Safety timeout reached! Resetting verification status and state.')
         reset()
         setSigning(false)
-      }, 20000)
+      }, 100000) // longer than an approval sync can take
     }
     return () => {
       if (timer) {

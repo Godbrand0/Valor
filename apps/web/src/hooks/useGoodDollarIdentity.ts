@@ -5,6 +5,7 @@ import {
   checkWhitelistStatusReadOnly,
   generateFaceVerifyLink,
   getIdentityExpiryReadOnly,
+  syncApproval,
   type IdentityExpiry,
   withTimeout,
 } from '@/lib/gooddollar'
@@ -75,7 +76,7 @@ export function useGoodDollarIdentity(): UseGoodDollarIdentityReturn {
         try {
           const { isWhitelisted } = await checkWhitelistStatusReadOnly(address)
           console.log('[Identity] whitelist result for', address, '=', isWhitelisted, `(try ${attempt + 1})`)
-          if (isWhitelisted) {
+          if (isWhitelisted || await syncApproval(address)) {
             try { localStorage.setItem(key, String(Date.now())) } catch { /* ignore */ }
             setStatus('whitelisted')
             getIdentityExpiryReadOnly(address).then(setIdentityExpiry).catch(() => {})

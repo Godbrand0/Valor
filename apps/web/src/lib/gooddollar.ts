@@ -272,6 +272,31 @@ export async function checkWhitelistStatusReadOnly(
   )
 }
 
+/**
+ * GoodDollar can approve a wallet on Fuse without the approval reaching Celo,
+ * which is where Valor looks. The API has their server copy it across.
+ * True when the wallet is approved on Celo afterwards.
+ */
+export async function syncApproval(address: Address): Promise<boolean> {
+  const api = process.env.NEXT_PUBLIC_API_URL
+  if (!api) return false
+  try {
+    const res = await withTimeout(
+      fetch(`${api}/identity/sync`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ wallet_address: address }),
+      }),
+      70000,
+      'GoodDollar approval sync timed out',
+    )
+    return res.ok && (await res.json()).approved === true
+  } catch (err) {
+    console.warn('[GoodDollar] syncApproval failed:', err)
+    return false
+  }
+}
+
 // Records that this wallet passed GoodDollar verification through Valor,
 // independent of whether it goes on to claim a character. Fire-and-forget:
 // this is an analytics/on-chain trace, not something the onboarding flow

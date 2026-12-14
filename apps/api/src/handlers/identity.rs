@@ -7,6 +7,7 @@ use ethers::{
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::utils::normalize_wallet;
 use crate::AppState;
@@ -69,6 +70,99 @@ pub async fn check_gooddollar_whitelisted(wallet: &str) -> Option<bool> {
             None
         }
     }
+}
+
+// GoodDollar's identity contract on Fuse, their home chain. Approvals can land here
+// without reaching Celo.
+const FUSE_IDENTITY_CONTRACT: &str = "0x2F9C28de9e6d44b71B91b8BA337A5D82e308E7BE";
+
+async fn whitelisted_on_fuse(account: Address) -> Option<bool> {
+    let rpc_url = std::env::var("FUSE_RPC_URL").unwrap_or_else(|_| "https://rpc.fuse.io".into());
+    let provider = Provider::<Http>::try_from(rpc_url.as_str()).ok()?;
+    let contract_addr: Address = FUSE_IDENTITY_CONTRACT.parse().expect("valid const address");
+    GoodDollarIdentity::new(contract_addr, Arc::new(provider))
+        .get_whitelisted_root(account)
+        .call()
+        .await
+        .map(|root| root != Address::zero())
+        .map_err(|e| tracing::warn!("GoodDollar Fuse whitelist check failed for {:?}: {}", account, e))
+        .ok()
+}
+
+/// Asks GoodDollar's server to copy an approval to the chains that lack it. It is the
+/// call their own wallet app makes, and it can only copy an approval that exists.
+async fn request_gooddollar_sync(account: Address) -> Result<(), String> {
+    let base = std::env::var("GOODSERVER_URL").unwrap_or_else(|_| "https://goodserver.gooddollar.org".into());
+    let url = format!("{}/syncWhitelist/{}", base, ethers::utils::to_checksum(&account, None));
+    let body: serde_json::Value = reqwest::Client::new()
+        .get(url)
+        .timeout(Duration::from_secs(45))
+        .send()
+        .await
+        .map_err(|e| e.to_string())?
+        .json()
+        .await
+        .map_err(|e| e.to_string())?;
+    if body["ok"] == 1 {
+        Ok(())
+    } else {
+        Err(body["error"].as_str().map(str::to_string).unwrap_or_else(|| body.to_string()))
+    }
+}
+
+// ── POST /identity/sync ──────────────────────────────────────────────────────
+// For someone GoodDollar has told they are verified while Celo, which Valor reads,
+// does not show it yet. No session: a newcomer has none, and the only thing this
+// can do is finish an approval GoodDollar already made.
+pub async fn sync_identity(
+    req: HttpRequest,
+    state: web::Data<AppState>,
+    body: web::Json<RecordVerificationRequest>,
+) -> HttpResponse {
+    let ip = req.connection_info().realip_remote_addr().unwrap_or("unknown").to_string();
+    if !state.run_ip_limiter.check(&format!("identity_sync:{}", ip)) {
+        return HttpResponse::TooManyRequests().json(json!({"error": "Too many requests. Slow down."}));
+    }
+    let wallet = normalize_wallet(&body.wallet_address);
+    let Ok(account) = wallet.parse::<Address>() else {
+        return HttpResponse::BadRequest().json(json!({"error": "Invalid wallet address"}));
+    };
+
+    match check_gooddollar_whitelisted(&wallet).await {
+        Some(true) => return HttpResponse::Ok().json(json!({"approved": true})),
+        Some(false) => {}
+        None => return HttpResponse::Ok().json(json!({"approved": false})),
+    }
+    if whitelisted_on_fuse(account).await != Some(true) {
+        return HttpResponse::Ok().json(json!({"approved": false}));
+    }
+
+    let asked = request_gooddollar_sync(account).await;
+    let mut approved = false;
+    for attempt in 0..3 {
+        if attempt > 0 {
+            actix_web::rt::time::sleep(Duration::from_secs(3)).await;
+        }
+        if check_gooddollar_whitelisted(&wallet).await == Some(true) {
+            approved = true;
+            break;
+        }
+    }
+
+    // Kept beside the other verification reports, so a failing sync is visible.
+    let outcome = format!(
+        "VERIFY: approved on Fuse only, sync {}, {}",
+        match &asked { Ok(()) => "accepted".to_string(), Err(e) => format!("failed ({e})") },
+        if approved { "now on Celo" } else { "still not on Celo" },
+    );
+    tracing::info!("{} [{}]", outcome, wallet);
+    let _ = sqlx::query("INSERT INTO client_errors (wallet_address, message) VALUES ($1, $2)")
+        .bind(&wallet)
+        .bind(outcome.chars().take(500).collect::<String>())
+        .execute(&state.db)
+        .await;
+
+    HttpResponse::Ok().json(json!({"approved": approved}))
 }
 
 /// Gate for starting any run: `Some(response)` means refuse with it, `None` means go on.
