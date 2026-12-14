@@ -60,7 +60,7 @@ export function ControlLayoutEditor({ initial, onSave, onCancel, fontFamily }: {
   const begin = (target: EventTarget | null, pointer: number, cx: number, cy: number): boolean => {
     const el = target instanceof Element ? target : null;
     if (!el || el.closest('[data-editor-toolbar]')) return false;
-    const hit = el.closest('[data-ctl]')?.getAttribute('data-ctl') as ControlId | null;
+    const hit = (el.closest('[data-ctl]')?.getAttribute('data-ctl') as ControlId | null) ?? null;
     const id = hit ?? selectedRef.current;
     const { left, top, w, h } = viewport();
     if (hit) {
@@ -95,7 +95,7 @@ export function ControlLayoutEditor({ initial, onSave, onCancel, fontFamily }: {
     const tStart = (e: TouchEvent) => {
       if (drag.current) return;
       const t = e.changedTouches[0];
-      if (t && begin(e.target, t.identifier, t.clientX, t.clientY) && e.cancelable) e.preventDefault();
+      if (t && begin(t.target, t.identifier, t.clientX, t.clientY) && e.cancelable) e.preventDefault();
     };
     const tMove = (e: TouchEvent) => {
       if (!drag.current) return;
