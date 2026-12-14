@@ -4631,6 +4631,7 @@ function MissionDebrief({ mode, cleared, next, reward, card, onDeploy, onRetry, 
             <div>
               <div style={{ fontSize: 12, letterSpacing: 8, color: '#9fb4c8' }}>THE FIRE IS OUT</div>
               <div className="vrs-dtitle" style={{ fontSize: 40, fontWeight: 800, letterSpacing: 5, marginTop: 4, color: '#ff5a47' }}>VALOR IS DEAD</div>
+              <div style={{ fontSize: 14, color: '#c6b4ae', letterSpacing: 1, lineHeight: 1.6, marginTop: 8 }}>You walked all the way into the dark and out the other side. The radio is quiet now. Ashfall can begin again.</div>
             </div>
             {rewards}
             {card && <RunStatsCard card={card} hideXp />}
@@ -5113,7 +5114,7 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
     setRunNonce((n) => n + 1); // remount the same op fresh
   };
   const exitHome = () => {
-    clearComplete(); setCampaignDone(false); setDebrief(null);
+    clearComplete(); setCampaignDone(false); setDebrief(null); setEndCard(null);
     setSelect(true); // straight to the Operations board (stays paused)
   };
   useEffect(() => {
