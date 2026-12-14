@@ -1,6 +1,6 @@
 'use client';
 
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   CONTROL_DEFS, CONTROL_IDS, DEFAULT_LAYOUT, OPACITY_MIN, SCALE_MAX, SCALE_MIN,
   controlSize, controlStyle, defaultPlacement,
@@ -49,24 +49,88 @@ export function ControlLayoutEditor({ initial, onSave, onCancel, fontFamily }: {
     });
   };
 
-  const onDown = (id: ControlId) => (e: React.PointerEvent<HTMLDivElement>) => {
-    e.preventDefault();
-    e.stopPropagation();
-    setSelected(id);
+  // Latest draft/selection for the native listeners below, which are bound once.
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
+  const selectedRef = useRef(selected);
+  selectedRef.current = selected;
+
+  /** Begin dragging: on a button it keeps the grab offset; on empty space the selected
+   *  button jumps under the finger and follows it, so "tap where you want it" works too. */
+  const begin = (target: EventTarget | null, pointer: number, cx: number, cy: number): boolean => {
+    const el = target instanceof Element ? target : null;
+    if (!el || el.closest('[data-editor-toolbar]')) return false;
+    const hit = el.closest('[data-ctl]')?.getAttribute('data-ctl') as ControlId | null;
+    const id = hit ?? selectedRef.current;
     const { left, top, w, h } = viewport();
-    const p = placementOf(draft, id);
-    drag.current = { id, pointer: e.pointerId, dx: e.clientX - left - p.x * w, dy: e.clientY - top - p.y * h };
-    e.currentTarget.setPointerCapture(e.pointerId);
+    if (hit) {
+      setSelected(hit);
+      selectedRef.current = hit;
+      const p = placementOf(draftRef.current, id);
+      drag.current = { id, pointer, dx: cx - left - p.x * w, dy: cy - top - p.y * h };
+    } else {
+      drag.current = { id, pointer, dx: 0, dy: 0 };
+      setPlacement(id, { x: (cx - left) / w, y: (cy - top) / h });
+    }
+    return true;
   };
-  const onMove = (e: React.PointerEvent<HTMLDivElement>) => {
+  const moveTo = (pointer: number, cx: number, cy: number) => {
     const g = drag.current;
-    if (!g || g.pointer !== e.pointerId) return;
+    if (!g || g.pointer !== pointer) return;
     const { left, top, w, h } = viewport();
-    setPlacement(g.id, { x: (e.clientX - left - g.dx) / w, y: (e.clientY - top - g.dy) / h });
+    setPlacement(g.id, { x: (cx - left - g.dx) / w, y: (cy - top - g.dy) / h });
   };
-  const onUp = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (drag.current?.pointer === e.pointerId) drag.current = null;
+  const end = (pointer: number) => {
+    if (drag.current?.pointer === pointer) drag.current = null;
   };
+
+  // Touch goes through raw TouchEvents, the same path the in-game controls use. Pointer
+  // Events + setPointerCapture is unreliable on many Android browsers and in-app WebViews
+  // (the press highlights, then the browser cancels the pointer and the drag never moves).
+  // Listeners are native and non-passive so preventDefault can stop the page from panning.
+  // Mouse/pen keep Pointer Events, with window-level move/up so no capture is needed.
+  useEffect(() => {
+    const root = rootRef.current;
+    if (!root) return;
+    const tStart = (e: TouchEvent) => {
+      if (drag.current) return;
+      const t = e.changedTouches[0];
+      if (t && begin(e.target, t.identifier, t.clientX, t.clientY) && e.cancelable) e.preventDefault();
+    };
+    const tMove = (e: TouchEvent) => {
+      if (!drag.current) return;
+      for (const t of Array.from(e.changedTouches)) moveTo(t.identifier, t.clientX, t.clientY);
+      if (e.cancelable) e.preventDefault();
+    };
+    const tEnd = (e: TouchEvent) => {
+      for (const t of Array.from(e.changedTouches)) end(t.identifier);
+    };
+    const pDown = (e: PointerEvent) => {
+      if (e.pointerType === 'touch' || drag.current) return;
+      if (begin(e.target, -1 - e.pointerId, e.clientX, e.clientY)) e.preventDefault();
+    };
+    const pMove = (e: PointerEvent) => { if (e.pointerType !== 'touch') moveTo(-1 - e.pointerId, e.clientX, e.clientY); };
+    const pUp = (e: PointerEvent) => { if (e.pointerType !== 'touch') end(-1 - e.pointerId); };
+    root.addEventListener('touchstart', tStart, { passive: false });
+    window.addEventListener('touchmove', tMove, { passive: false });
+    window.addEventListener('touchend', tEnd);
+    window.addEventListener('touchcancel', tEnd);
+    root.addEventListener('pointerdown', pDown);
+    window.addEventListener('pointermove', pMove);
+    window.addEventListener('pointerup', pUp);
+    window.addEventListener('pointercancel', pUp);
+    return () => {
+      root.removeEventListener('touchstart', tStart);
+      window.removeEventListener('touchmove', tMove);
+      window.removeEventListener('touchend', tEnd);
+      window.removeEventListener('touchcancel', tEnd);
+      root.removeEventListener('pointerdown', pDown);
+      window.removeEventListener('pointermove', pMove);
+      window.removeEventListener('pointerup', pUp);
+      window.removeEventListener('pointercancel', pUp);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const selScale = draft.placements[selected]?.scale ?? 1;
 
@@ -82,8 +146,8 @@ export function ControlLayoutEditor({ initial, onSave, onCancel, fontFamily }: {
       <div style={{ position: 'absolute', top: '50%', left: 0, right: 0, height: 1, background: 'rgba(255,255,255,.06)' }} />
 
       {/* Toolbar, top-centre: the area every default layout leaves empty. */}
-      <div style={{ position: 'absolute', left: '50%', top: 8, transform: 'translateX(-50%)', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 6, padding: '8px 12px', borderRadius: 10, background: 'rgba(6,10,16,.92)', border: '1px solid rgba(255,255,255,.12)', width: 'min(94vw, 520px)', zIndex: 2 }}>
-        <div style={{ fontSize: 11, letterSpacing: 3, color: ACCENT }}>CUSTOMIZE BUTTONS · drag to move</div>
+      <div data-editor-toolbar style={{ position: 'absolute', left: '50%', top: 8, transform: 'translateX(-50%)', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 6, padding: '8px 12px', borderRadius: 10, background: 'rgba(6,10,16,.92)', border: '1px solid rgba(255,255,255,.12)', width: 'min(94vw, 520px)', zIndex: 2 }}>
+        <div style={{ fontSize: 11, letterSpacing: 3, color: ACCENT }}>CUSTOMIZE BUTTONS · drag a button, or tap where it should go</div>
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, width: '100%' }}>
           <span style={{ fontSize: 10, letterSpacing: 1.5, color: '#9fb4c8', width: 92, whiteSpace: 'nowrap' }}>{CONTROL_DEFS[selected].label} SIZE</span>
           <input type="range" min={SCALE_MIN} max={SCALE_MAX} step={0.05} value={selScale}
@@ -113,8 +177,7 @@ export function ControlLayoutEditor({ initial, onSave, onCancel, fontFamily }: {
         // Preview at the chosen opacity, but never so faint it can't be grabbed.
         const style = controlStyle(id, draft);
         return (
-          <div key={id}
-            onPointerDown={onDown(id)} onPointerMove={onMove} onPointerUp={onUp} onPointerCancel={onUp}
+          <div key={id} data-ctl={id}
             style={{
               ...style,
               position: 'absolute', borderRadius: '50%', display: 'flex', alignItems: 'center', justifyContent: 'center',
