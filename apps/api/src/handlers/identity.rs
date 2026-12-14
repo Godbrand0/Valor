@@ -33,6 +33,25 @@ abigen!(
 // via @goodsdks/citizen-sdk's chainConfigs[CELO].contracts.production.identityContract).
 const CELO_IDENTITY_CONTRACT: &str = "0xC361A6E67822a0EDc17D899227dd9FC50BD62F42";
 
+/// Whether GoodDollar has approved this wallet, on Celo or on Fuse. Either one is
+/// the same face check; approvals can land on Fuse without reaching Celo, and
+/// holding someone to Celo alone then locks out a person GoodDollar has passed.
+///
+/// `None` only when Celo could not be read and Fuse does not show an approval.
+pub async fn check_gooddollar_whitelisted(wallet: &str) -> Option<bool> {
+    let account: Address = wallet.parse().ok()?;
+    match whitelisted_on_celo(account).await {
+        Some(true) => Some(true),
+        celo => {
+            if whitelisted_on_fuse(account).await == Some(true) {
+                Some(true)
+            } else {
+                celo
+            }
+        }
+    }
+}
+
 /// Ground truth for "has GoodDollar ever verified this wallet is a unique
 /// human" — read directly from their IdentityV2 contract on Celo, exactly the
 /// way the frontend's own pre-check does it (checkWhitelistStatusReadOnly in
@@ -49,9 +68,7 @@ const CELO_IDENTITY_CONTRACT: &str = "0xC361A6E67822a0EDc17D899227dd9FC50BD62F42
 /// `players` rows in the 48+ hours since. Reading on-chain instead removes
 /// the dependency on that dead host entirely and matches the one check that
 /// was actually working (the frontend's).
-pub async fn check_gooddollar_whitelisted(wallet: &str) -> Option<bool> {
-    let account: Address = wallet.parse().ok()?;
-
+async fn whitelisted_on_celo(account: Address) -> Option<bool> {
     let rpc_url = std::env::var("CELO_RPC_URL").unwrap_or_else(|_| "https://forno.celo.org".into());
     let provider = Provider::<Http>::try_from(rpc_url.as_str())
         .map_err(|e| tracing::warn!("GoodDollar identity check: bad RPC URL {}: {}", rpc_url, e))
@@ -66,7 +83,7 @@ pub async fn check_gooddollar_whitelisted(wallet: &str) -> Option<bool> {
     match contract.get_whitelisted_root(account).call().await {
         Ok(root) => Some(root != Address::zero()),
         Err(e) => {
-            tracing::warn!("GoodDollar on-chain whitelist check failed for {}: {}", wallet, e);
+            tracing::warn!("GoodDollar on-chain whitelist check failed for {:?}: {}", account, e);
             None
         }
     }
@@ -111,9 +128,9 @@ async fn request_gooddollar_sync(account: Address) -> Result<(), String> {
 }
 
 // ── POST /identity/sync ──────────────────────────────────────────────────────
-// For someone GoodDollar has told they are verified while Celo, which Valor reads,
-// does not show it yet. No session: a newcomer has none, and the only thing this
-// can do is finish an approval GoodDollar already made.
+// Answers whether a wallet is approved, and when the approval is on Fuse only,
+// has GoodDollar copy it to Celo, which their daily claim needs. No session: a
+// newcomer has none, and this can only finish an approval GoodDollar already made.
 pub async fn sync_identity(
     req: HttpRequest,
     state: web::Data<AppState>,
@@ -128,41 +145,53 @@ pub async fn sync_identity(
         return HttpResponse::BadRequest().json(json!({"error": "Invalid wallet address"}));
     };
 
-    match check_gooddollar_whitelisted(&wallet).await {
-        Some(true) => return HttpResponse::Ok().json(json!({"approved": true})),
-        Some(false) => {}
-        None => return HttpResponse::Ok().json(json!({"approved": false})),
+    let celo = whitelisted_on_celo(account).await;
+    if celo == Some(true) {
+        return HttpResponse::Ok().json(json!({"approved": true}));
     }
     if whitelisted_on_fuse(account).await != Some(true) {
         return HttpResponse::Ok().json(json!({"approved": false}));
     }
 
+    // Not made to wait: they are approved already. Asked at most once in ten minutes.
+    static ASKED: std::sync::OnceLock<dashmap::DashMap<String, std::time::Instant>> = std::sync::OnceLock::new();
+    let asked = ASKED.get_or_init(dashmap::DashMap::new);
+    let recently = asked.get(&wallet).is_some_and(|t| t.elapsed().as_secs() < 600);
+    if celo == Some(false) && !recently {
+        asked.insert(wallet.clone(), std::time::Instant::now());
+        tokio::spawn(copy_approval_to_celo(state.db.clone(), wallet, account));
+    }
+
+    HttpResponse::Ok().json(json!({"approved": true}))
+}
+
+async fn copy_approval_to_celo(db: sqlx::PgPool, wallet: String, account: Address) {
+    let started = std::time::Instant::now();
     let asked = request_gooddollar_sync(account).await;
-    let mut approved = false;
-    for attempt in 0..3 {
+    let mut on_celo = false;
+    for attempt in 0..5 {
         if attempt > 0 {
-            actix_web::rt::time::sleep(Duration::from_secs(3)).await;
+            tokio::time::sleep(Duration::from_secs(3)).await;
         }
-        if check_gooddollar_whitelisted(&wallet).await == Some(true) {
-            approved = true;
+        if whitelisted_on_celo(account).await == Some(true) {
+            on_celo = true;
             break;
         }
     }
 
     // Kept beside the other verification reports, so a failing sync is visible.
     let outcome = format!(
-        "VERIFY: approved on Fuse only, sync {}, {}",
+        "VERIFY: approved on Fuse only, sync {}, {} after {}s",
         match &asked { Ok(()) => "accepted".to_string(), Err(e) => format!("failed ({e})") },
-        if approved { "now on Celo" } else { "still not on Celo" },
+        if on_celo { "now on Celo" } else { "still not on Celo" },
+        started.elapsed().as_secs(),
     );
     tracing::info!("{} [{}]", outcome, wallet);
     let _ = sqlx::query("INSERT INTO client_errors (wallet_address, message) VALUES ($1, $2)")
         .bind(&wallet)
         .bind(outcome.chars().take(500).collect::<String>())
-        .execute(&state.db)
+        .execute(&db)
         .await;
-
-    HttpResponse::Ok().json(json!({"approved": approved}))
 }
 
 /// Gate for starting any run: `Some(response)` means refuse with it, `None` means go on.

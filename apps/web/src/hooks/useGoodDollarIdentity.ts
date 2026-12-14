@@ -57,9 +57,11 @@ export function useGoodDollarIdentity(): UseGoodDollarIdentityReturn {
         if (cached && Date.now() - cached < 7 * 24 * 3600 * 1000) {
           setStatus('whitelisted')
           void checkWhitelistStatusReadOnly(address)
-            .then(({ isWhitelisted }) => {
-              if (isWhitelisted) localStorage.setItem(key, String(Date.now()))
-              else { localStorage.removeItem(key); setStatus('not_whitelisted') } // GoodDollar says it lapsed
+            .then(async ({ isWhitelisted }) => {
+              const approved = isWhitelisted || await syncApproval(address)
+              if (approved) localStorage.setItem(key, String(Date.now()))
+              // Only a definite no on both networks means it lapsed.
+              else if (approved === false) { localStorage.removeItem(key); setStatus('not_whitelisted') }
             })
             .catch(() => { /* keep trusting the cache on a flaky read */ })
           return true

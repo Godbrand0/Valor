@@ -40,7 +40,7 @@ pub fn gate_for(method: &Method, path: &str) -> Gate {
         ["players", "login"] => Gate::Open,
         // Crash reports, including from pages that died before signing in.
         ["client-errors"] => Gate::Open,
-        // Only finishes an approval GoodDollar already made; newcomers have no session.
+        // Only reports and finishes an approval GoodDollar made; newcomers have no session.
         ["identity", "sync"] => Gate::Open,
 
         // Carry an unguessable id the server only issued to a verified session, so a

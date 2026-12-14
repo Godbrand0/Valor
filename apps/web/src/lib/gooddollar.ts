@@ -273,13 +273,13 @@ export async function checkWhitelistStatusReadOnly(
 }
 
 /**
- * GoodDollar can approve a wallet on Fuse without the approval reaching Celo,
- * which is where Valor looks. The API has their server copy it across.
- * True when the wallet is approved on Celo afterwards.
+ * For a wallet Celo does not show as approved. GoodDollar can approve on Fuse
+ * without the approval reaching Celo, and either one counts. The API checks, and
+ * has GoodDollar copy a Fuse approval to Celo. `null` when it could not be asked.
  */
-export async function syncApproval(address: Address): Promise<boolean> {
+export async function syncApproval(address: Address): Promise<boolean | null> {
   const api = process.env.NEXT_PUBLIC_API_URL
-  if (!api) return false
+  if (!api) return null
   try {
     const res = await withTimeout(
       fetch(`${api}/identity/sync`, {
@@ -287,13 +287,13 @@ export async function syncApproval(address: Address): Promise<boolean> {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ wallet_address: address }),
       }),
-      70000,
-      'GoodDollar approval sync timed out',
+      20000,
+      'GoodDollar approval check timed out',
     )
-    return res.ok && (await res.json()).approved === true
+    return res.ok ? (await res.json()).approved === true : null
   } catch (err) {
     console.warn('[GoodDollar] syncApproval failed:', err)
-    return false
+    return null
   }
 }
 

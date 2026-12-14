@@ -181,7 +181,7 @@ export default function IdentityVerification({ walletAddress, onVerified }: Prop
         console.warn('[IdentityVerification] Safety timeout reached! Resetting verification status and state.')
         reset()
         setSigning(false)
-      }, 100000) // longer than an approval sync can take
+      }, 45000) // longer than the Celo read and the approval check together
     }
     return () => {
       if (timer) {
