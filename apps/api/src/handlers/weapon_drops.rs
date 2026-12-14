@@ -114,9 +114,15 @@ pub async fn current(state: web::Data<AppState>) -> HttpResponse {
 
     let now = Utc::now();
     let ph = phase(drop.starts_at, drop.ends_at, drop.teaser_hours, now);
-    let item_json = match ph {
-        Phase::Upcoming | Phase::Teaser => redact(&item),
-        _ => serde_json::to_value(&item).unwrap_or(serde_json::Value::Null),
+    // Teasing/redaction is an EXCLUSIVE-drop-only concept: a plain spotlight is
+    // already an ordinary, always-purchasable shop item, so there is nothing to
+    // hide before its window opens — it just isn't "current" yet (MarketplaceGrid
+    // only shows this banner once active or teased).
+    let teasing = drop.exclusive && ph == Phase::Teaser;
+    let item_json = if drop.exclusive && matches!(ph, Phase::Upcoming | Phase::Teaser) {
+        redact(&item)
+    } else {
+        serde_json::to_value(&item).unwrap_or(serde_json::Value::Null)
     };
     let teaser_at = drop.starts_at - Duration::hours(drop.teaser_hours as i64);
     HttpResponse::Ok().json(json!({
@@ -127,7 +133,7 @@ pub async fn current(state: web::Data<AppState>) -> HttpResponse {
             "teaser_at": teaser_at.to_rfc3339(),
             "active": ph == Phase::Live,
             "upcoming": matches!(ph, Phase::Upcoming | Phase::Teaser),
-            "teaser": ph == Phase::Teaser,
+            "teaser": teasing,
             "ended": ph == Phase::Ended,
             "last_call": ph == Phase::Live && drop.ends_at - now <= Duration::hours(LAST_CALL_HOURS),
             "exclusive": drop.exclusive,
@@ -238,7 +244,8 @@ pub struct CreateDropRequest {
     pub item_id: Uuid,
     pub starts_at: DateTime<Utc>,
     pub ends_at: DateTime<Utc>,
-    /// Sold ONLY during this window (default true — that's what a drop is now).
+    /// Sold ONLY during this window, vaulted after (default false — a plain
+    /// spotlight on a weapon that's in the shop anyway, same as before this existed).
     #[serde(default)]
     pub exclusive: Option<bool>,
     /// Hours of teaser before the reveal (0-168, default 24).
@@ -266,7 +273,7 @@ pub async fn create(
     if !(0..=168).contains(&teaser_hours) {
         return HttpResponse::BadRequest().json(json!({"error": "teaser_hours must be 0-168"}));
     }
-    let exclusive = body.exclusive.unwrap_or(true);
+    let exclusive = body.exclusive.unwrap_or(false);
 
     let item_exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM items WHERE id = $1)")
         .bind(body.item_id)

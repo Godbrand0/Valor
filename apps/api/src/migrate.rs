@@ -128,7 +128,12 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ("add_vanguard_rifle.sql",    include_str!("../migrations/add_vanguard_rifle.sql")),
     ("add_supplies.sql",          include_str!("../migrations/add_supplies.sql")),
     ("add_class_guns.sql",        include_str!("../migrations/add_class_guns.sql")),
-    // After add_class_guns.sql: schedules the Breacher 12 / Longhorn .44 as exclusive drops.
+    // Must come after add_class_guns.sql, whose rows it updates.
+    ("add_class_guns_onchain.sql", include_str!("../migrations/add_class_guns_onchain.sql")),
+    ("add_player_grandfathered.sql", include_str!("../migrations/add_player_grandfathered.sql")),
+    // Must come after add_supplies.sql, whose rows it clamps.
+    ("fix_supply_stock_cap.sql",  include_str!("../migrations/fix_supply_stock_cap.sql")),
+    // After add_class_guns_onchain.sql: schedules the Breacher 12 / Longhorn .44 as exclusive drops.
     ("add_exclusive_drops.sql",   include_str!("../migrations/add_exclusive_drops.sql")),
 ];
 

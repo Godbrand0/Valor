@@ -1,7 +1,7 @@
-//! Supplies: armor plates and grenades bought in packs and brought into fights.
+//! Supplies: armor plates and grenades, bought one at a time and brought into fights.
 //!
 //! `inventory` is own-it-or-don't; supplies are COUNTS that go down as they're
-//! used, so they live in `player_supplies`. A pack is paid in G$ with one signed
+//! used, so they live in `player_supplies`. Each one is paid in G$ with one signed
 //! EIP-2612 permit: the relay moves player → reward pool (the same path a debt
 //! settlement takes), then the pack is credited. The game reports each bought
 //! plate fitted / grenade thrown through `use`; free pickups from enemies never
@@ -31,16 +31,19 @@ pub struct Pack {
     pub price_g: u64,
 }
 
-pub const PACKS: [Pack; 4] = [
-    Pack { id: "plates_3",    name: "Armor Plates ×3",  plates: 3,  grenades: 0,  price_g: 15 },
-    Pack { id: "plates_10",   name: "Armor Plates ×10", plates: 10, grenades: 0,  price_g: 45 },
-    Pack { id: "grenades_3",  name: "Frag Grenades ×3", plates: 0,  grenades: 3,  price_g: 20 },
-    Pack { id: "grenades_10", name: "Frag Grenades ×10", plates: 0, grenades: 10, price_g: 60 },
+/// One of each, priced per unit: a tap buys exactly one. Plates are something
+/// you use most matches, so they're priced to buy two or three at a time, not
+/// to stockpile; grenades are the cheaper extra. Enemies still drop the
+/// occasional free one (rarely, see FpsSim).
+pub const PACKS: [Pack; 2] = [
+    Pack { id: "plate",   name: "Armor Plate",  plates: 1, grenades: 0, price_g: 50 },
+    Pack { id: "grenade", name: "Frag Grenade", plates: 0, grenades: 1, price_g: 20 },
 ];
 
-/// Most of either a player can stockpile — a cap on a runaway client, not a
-/// gameplay limit (a fight only lets you carry a few at a time).
-pub const MAX_STOCK: i32 = 99;
+/// Most of either a player can hold in stock. Supplies are for the next few
+/// fights, not a hoard: a fight carries at most 3 of each, so 10 is a few
+/// matches' worth. The buy handler refuses a purchase past this.
+pub const MAX_STOCK: i32 = 10;
 
 pub fn pack(id: &str) -> Option<Pack> {
     PACKS.iter().copied().find(|p| p.id == id)
@@ -110,9 +113,12 @@ pub async fn buy_pack(
         return HttpResponse::NotFound().json(json!({"error": "Player not found"}));
     }
 
-    // Don't take money for supplies we'd then refuse to store.
+    // Don't take money for supplies we'd then refuse to store. Only check the
+    // resource this pack actually grants — a player already at cap on plates
+    // (e.g. grandfathered from before MAX_STOCK dropped) must still be able to
+    // buy grenades.
     let (have_plates, have_grenades) = counts(&state.db, &wallet).await;
-    if have_plates + p.plates > MAX_STOCK || have_grenades + p.grenades > MAX_STOCK {
+    if (p.plates > 0 && have_plates + p.plates > MAX_STOCK) || (p.grenades > 0 && have_grenades + p.grenades > MAX_STOCK) {
         return HttpResponse::Conflict().json(json!({"error": format!("You can hold at most {} of each", MAX_STOCK)}));
     }
 
@@ -189,8 +195,8 @@ pub async fn buy_pack(
     // the pre-check above) can land here short of what was paid for. Payment
     // already moved, so this can't be refused after the fact; log it the same way
     // a failed credit is, so it gets the same manual follow-up.
-    let expected_plates = (have_plates + p.plates).min(MAX_STOCK);
-    let expected_grenades = (have_grenades + p.grenades).min(MAX_STOCK);
+    let expected_plates = have_plates.min(MAX_STOCK) + p.plates;
+    let expected_grenades = have_grenades.min(MAX_STOCK) + p.grenades;
     if plates < expected_plates || grenades < expected_grenades {
         tracing::error!(
             "supply purchase PAID but capped below expected: {} {} tx={} got=({},{}) expected=({},{})",
@@ -264,14 +270,17 @@ mod tests {
     }
 
     #[test]
-    fn bigger_packs_are_cheaper_per_item() {
-        let per = |id: &str| { let p = pack(id).unwrap(); p.price_g as f64 / (p.plates + p.grenades) as f64 };
-        assert!(per("plates_10") < per("plates_3"));
-        assert!(per("grenades_10") < per("grenades_3"));
+    fn each_buy_is_exactly_one_at_its_unit_price() {
+        let plate = pack("plate").unwrap();
+        assert_eq!((plate.plates, plate.grenades, plate.price_g), (1, 0, 50));
+        let nade = pack("grenade").unwrap();
+        assert_eq!((nade.plates, nade.grenades, nade.price_g), (0, 1, 20));
+        // The old bulk packs are gone: a stale client can't buy at the old rates.
+        assert_eq!(pack("plates_10"), None);
     }
 
     #[test]
     fn price_is_whole_g_in_wei() {
-        assert_eq!(price_wei(&pack("plates_3").unwrap()), U256::from(15u64) * U256::exp10(18));
+        assert_eq!(price_wei(&pack("plate").unwrap()), U256::from(50u64) * U256::exp10(18));
     }
 }

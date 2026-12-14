@@ -129,6 +129,9 @@ export interface FpsInput {
   wantGrenade?: boolean;
 }
 
+/** Kit that carries from a cleared campaign op into the next (see FpsSim.kitCarry). */
+export interface KitCarry { armor: number; freePlates: number; freeGrenades: number }
+
 /** What the run's stat card shows (death + pause). Counts are for the whole fight;
  *  `timeAlive` is this life. Read on demand via `runStats()`, not per frame. */
 export interface RunStats {
@@ -311,11 +314,17 @@ export const FPS_TUNING = {
     CARRY: 3,
     /** Seconds to fit a plate. */
     APPLY_S: 1.0,
-    /** Chance a killed enemy drops a plate / a grenade (rolled separately). */
-    DROP_PLATE: 0.22,
-    DROP_GRENADE: 0.08,
+    /** Chance a killed enemy drops a plate / a grenade (rolled separately).
+     *  Rare on purpose: at 22%/8% a busy wave left the floor littered with kit,
+     *  which made the drops wallpaper and undercut the bought supplies. Now
+     *  roughly one plate per ~14 kills and one grenade per ~33. */
+    DROP_PLATE: 0.07,
+    DROP_GRENADE: 0.03,
     /** How long a drop lies there before it's gone (s). */
-    DROP_LIFE: 40,
+    DROP_LIFE: 25,
+    /** Most drops lying on the floor at once — a new kill drops nothing while
+     *  the floor is full, so a grenade through a crowd can't scatter kit. */
+    MAX_ON_FLOOR: 2,
     /** Walk within this of a drop to pick it up. */
     PICKUP_R: 1.2,
   },
@@ -570,10 +579,32 @@ export class FpsSim {
     if (opts.supplies) this.setSupplies(opts.supplies.plates, opts.supplies.grenades);
   }
 
-  /** Load bought supplies (capped to what can be carried); all count as paid stock. */
+  /** Load bought supplies (capped to what can be carried) as paid stock. Free
+   *  pickups already in the pouch (carried in from the last op) stay on top. */
   setSupplies(plates: number, grenades: number): void {
-    this.platesSpare = this.platesStock = Math.max(0, Math.min(FPS_TUNING.ARMOR.CARRY, Math.floor(plates)));
-    this.grenades = this.grenadesStock = Math.max(0, Math.min(FPS_TUNING.GRENADE_CARRY, Math.floor(grenades)));
+    const freePlates = Math.max(0, this.platesSpare - this.platesStock);
+    const freeNades = Math.max(0, this.grenades - this.grenadesStock);
+    this.platesStock = Math.max(0, Math.min(FPS_TUNING.ARMOR.CARRY, Math.floor(plates)));
+    this.grenadesStock = Math.max(0, Math.min(FPS_TUNING.GRENADE_CARRY, Math.floor(grenades)));
+    this.platesSpare = Math.min(FPS_TUNING.ARMOR.CARRY, this.platesStock + freePlates);
+    this.grenades = Math.min(FPS_TUNING.GRENADE_CARRY, this.grenadesStock + freeNades);
+  }
+
+  /** What walks out of a cleared op into the next one: the armor you're wearing
+   *  and the free pickups in your pouch. (Bought stock is re-read from the server.) */
+  kitCarry(): KitCarry {
+    return {
+      armor: this.armor,
+      freePlates: Math.max(0, this.platesSpare - this.platesStock),
+      freeGrenades: Math.max(0, this.grenades - this.grenadesStock),
+    };
+  }
+
+  /** Start this op wearing the last one's kit (campaign: clear → deploy next). */
+  applyCarry(c: KitCarry): void {
+    this.armor = Math.max(0, Math.min(FPS_TUNING.ARMOR.MAX, c.armor));
+    this.platesSpare = Math.min(FPS_TUNING.ARMOR.CARRY, this.platesSpare + Math.max(0, Math.floor(c.freePlates)));
+    this.grenades = Math.min(FPS_TUNING.GRENADE_CARRY, this.grenades + Math.max(0, Math.floor(c.freeGrenades)));
   }
 
   /**
@@ -762,6 +793,7 @@ export class FpsSim {
     if (!this.dropsEnabled) return;
     const A = FPS_TUNING.ARMOR;
     const spawn = (kind: Drop['kind'], ox: number) => {
+      if (this.drops.length >= A.MAX_ON_FLOOR) return;
       const d: Drop = { id: this.nextItemId++, kind, x: e.x + ox, z: e.z, until: this.time + A.DROP_LIFE };
       this.drops.push(d);
       this.push(out, { kind: 'dropSpawn', drop: d });

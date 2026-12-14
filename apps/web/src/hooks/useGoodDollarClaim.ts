@@ -1,6 +1,6 @@
 import { useState, useCallback, useEffect } from 'react'
 import { useActiveWalletClient } from '@/hooks/useActiveWalletClient'
-import { claimUBI, createReadOnlyClaimSDK, checkWhitelistStatusReadOnly, withTimeout } from '@/lib/gooddollar'
+import { claimUBI, createReadOnlyClaimSDK, checkWhitelistStatusReadOnly, syncApproval, withTimeout } from '@/lib/gooddollar'
 import { authedFetch } from '@/lib/playerAuth'
 
 export type GDClaimStatus =
@@ -81,6 +81,8 @@ export function useGoodDollarClaim(
       try {
         const { isWhitelisted } = await checkWhitelistStatusReadOnly(walletAddress)
         setStatus(isWhitelisted ? 'error' : 'not_whitelisted')
+        // The claim is paid on Celo, so a Fuse-only approval has to be copied over.
+        if (!isWhitelisted) void syncApproval(walletAddress)
       } catch {
         setStatus('error')
       }
@@ -102,6 +104,7 @@ export function useGoodDollarClaim(
       // returns can_claim/already_claimed. Read FAILURES fall to 'error' above,
       // never here. (feedback-identity-reverify)
       setStatus('not_whitelisted')
+      void syncApproval(walletAddress)
       setEntitlement('0')
       setNextClaimTime(null)
     }

@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useCallback, useReducer } from 'react'
 import type { Player } from '@/types'
+import { useAuthedFetch } from '@/hooks/useAuthedFetch'
 
 // ── Public types ──────────────────────────────────────────────────────────────
 
@@ -89,6 +90,7 @@ function reduce(s: GameState, a: Msg): GameState {
 // ── Hook ──────────────────────────────────────────────────────────────────────
 
 export function useGameSocket(player: Player, walletAddress: string) {
+  const { session } = useAuthedFetch()
   const [state, dispatch] = useReducer(reduce, INIT)
   const ws        = useRef<WebSocket | null>(null)
   const timers    = useRef<ReturnType<typeof setTimeout>[]>([])
@@ -108,10 +110,13 @@ export function useGameSocket(player: Player, walletAddress: string) {
     const socket    = new WebSocket(`${wsUrl}/ws/battle`)
     ws.current      = socket
 
-    socket.onopen = () => {
+    socket.onopen = async () => {
+      const token = (await session(walletAddress))?.token ?? ''
+      if (socket.readyState !== WebSocket.OPEN) return
       socket.send(JSON.stringify({
         type:         'queue',
         wallet:       walletAddress,
+        token,
         name:         player.character_name,
         player_class: player.character_class,
         attack:       player.attack_stat,

@@ -33,7 +33,7 @@ export default function FinishSignIn({ wallet }: { wallet: string }) {
   return (
     <div
       role="region" aria-label="Finish signing in"
-      className="fixed inset-x-3 z-[65] rounded-xl p-3 flex flex-col gap-2"
+      className="fixed inset-x-3 z-[1000] rounded-xl p-3 flex flex-col gap-2"
       style={{
         top: 'calc(env(safe-area-inset-top, 0px) + 64px)',
         background: 'rgba(10,9,20,0.97)', border: '1px solid rgba(234,179,8,0.45)', boxShadow: '0 10px 30px rgba(0,0,0,0.6)',

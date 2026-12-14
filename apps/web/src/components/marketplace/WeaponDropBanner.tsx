@@ -89,8 +89,8 @@ export default function WeaponDropBanner({ item, drop, walletAddress }: Props) {
             </span>
             <p className="font-display font-bold text-white text-xl">Something is dropping</p>
             <p className="text-slate-400 text-sm">
-              A limited weapon, on sale for 72 hours only
-              {item.total_supply ? ` · ${item.total_supply} units` : ''} · then vaulted for good.
+              A limited-time weapon{item.total_supply ? `, ${item.total_supply} units` : ''} — only buyable
+              in this window, vaulted until the next one.
             </p>
           </div>
           <div className="text-center shrink-0">

@@ -35,25 +35,31 @@ pub struct DeployRequest { pub wallet_address: String }
 
 pub async fn deploy_mission(
     state: web::Data<AppState>,
+    req: HttpRequest,
     body: web::Json<DeployRequest>,
 ) -> HttpResponse {
     let wallet = &body.wallet_address;
+    if let Err(resp) = crate::auth::verify_player_token(&req, wallet) { return resp; }
     let now    = Utc::now();
     let collect_by = now + chrono::Duration::minutes(30);
 
+    // One open mission at a time, or a script could stack thousands and collect them
+    // all together for XP and items.
     let result = sqlx::query_as::<_, crate::models::mission::Mission>(
         "INSERT INTO missions (wallet_address, deployed_at, collect_by, collected, item_dropped, xp_awarded)
-         VALUES ($1, $2, $3, false, null, 0)
+         SELECT $1, $2, $3, false, null, 0
+         WHERE NOT EXISTS (SELECT 1 FROM missions WHERE LOWER(wallet_address) = LOWER($1) AND collected = false)
          RETURNING *",
     )
     .bind(wallet)
     .bind(now)
     .bind(collect_by)
-    .fetch_one(&state.db)
+    .fetch_optional(&state.db)
     .await;
 
     match result {
-        Ok(m)  => HttpResponse::Ok().json(m),
+        Ok(Some(m)) => HttpResponse::Ok().json(m),
+        Ok(None)    => HttpResponse::Conflict().json(json!({"error": "You already have a mission out"})),
         Err(e) => {
             tracing::error!("Deploy mission failed: {}", e);
             HttpResponse::InternalServerError().json(json!({"error": "Failed to deploy mission"}))
@@ -67,13 +73,13 @@ pub async fn collect_mission(
     req: HttpRequest,
 ) -> HttpResponse {
     let mission_id = path.into_inner();
-    let wallet = match req.headers().get("x-wallet").and_then(|v| v.to_str().ok()) {
-        Some(w) => w.to_string(),
-        None => return HttpResponse::BadRequest().json(json!({"error": "Missing x-wallet header"})),
+    let wallet = match crate::auth::session_wallet(&req) {
+        Ok(w) => w,
+        Err(resp) => return resp,
     };
 
     let mission = sqlx::query_as::<_, crate::models::mission::Mission>(
-        "SELECT * FROM missions WHERE id = $1 AND wallet_address = $2",
+        "SELECT * FROM missions WHERE id = $1 AND LOWER(wallet_address) = $2",
     )
     .bind(mission_id)
     .bind(&wallet)
@@ -99,14 +105,18 @@ pub async fn collect_mission(
     let item_dropped = roll_loot_drop(&state.db).await;
     let xp = crate::models::mission::CollectResult { item_dropped: item_dropped.clone(), xp: 50 };
 
-    // Mark mission as collected
-    let _ = sqlx::query(
-        "UPDATE missions SET collected = true, item_dropped = $1, xp_awarded = 50 WHERE id = $2",
+    // Mark mission as collected. This is the once-only gate: two collects sent
+    // together both pass the check above, and only one may be paid.
+    let marked = sqlx::query(
+        "UPDATE missions SET collected = true, item_dropped = $1, xp_awarded = 50 WHERE id = $2 AND collected = false",
     )
     .bind(item_dropped.as_ref().map(|id| Uuid::parse_str(id).ok()).flatten())
     .bind(mission_id)
     .execute(&state.db)
     .await;
+    if marked.map(|r| r.rows_affected()).unwrap_or(0) != 1 {
+        return HttpResponse::Conflict().json(json!({"error": "Mission already collected"}));
+    }
 
     // Credit the XP through the shared award path. This was a direct
     // `xp = LEAST(xp + 50, 999)` — a third hardcoded copy of the stale 999 ceiling —

@@ -162,11 +162,12 @@ pub async fn list(req: HttpRequest, state: web::Data<AppState>, path: web::Path<
     for (id, name, starts_at, ends_at, teaser_hours, remaining, owned) in xdrops {
         if now < starts_at {
             let hours = (starts_at - now).num_hours().max(1);
+            let window_hours = (ends_at - starts_at).num_hours().max(1);
             items.push(FeedItem {
                 id: format!("xdrop:teaser:{id}"),
                 kind: "drop".into(),
                 title: "Something is dropping".into(),
-                body: format!("A limited weapon drops in {hours}h. Only on sale for 72 hours."),
+                body: format!("A limited weapon drops in {hours}h. Only on sale for {window_hours}h."),
                 url: Some("/marketplace".into()),
                 created_at: starts_at - Duration::hours(teaser_hours as i64),
                 unread: false,

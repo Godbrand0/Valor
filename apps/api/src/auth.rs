@@ -20,10 +20,6 @@ struct PlayerClaims {
     iat: u64,
 }
 
-/// Checks that the request carries a valid player JWT AND that the JWT's
-/// wallet matches `expected_wallet` (normally the `{wallet}` path segment).
-/// Fails closed: any missing/invalid/expired token or wallet mismatch is an
-/// error response, never a silent pass.
 /// Check a raw player session token (no HTTP request to read it from — e.g. a
 /// WebSocket message). Err carries a short, player-facing reason.
 pub fn verify_player_token_str(token: &str, expected_wallet: &str) -> Result<(), &'static str> {
@@ -40,6 +36,14 @@ pub fn verify_player_token_str(token: &str, expected_wallet: &str) -> Result<(),
 }
 
 pub fn verify_player_token(req: &HttpRequest, expected_wallet: &str) -> Result<(), HttpResponse> {
+    if session_wallet(req)? != normalize_wallet(expected_wallet) {
+        return Err(HttpResponse::Forbidden().json(json!({"error": "Session does not match this wallet"})));
+    }
+    Ok(())
+}
+
+/// The wallet the request's session token proves ownership of.
+pub fn session_wallet(req: &HttpRequest) -> Result<String, HttpResponse> {
     let jwt_secret = std::env::var("PLAYER_JWT_SECRET").map_err(|_| {
         HttpResponse::ServiceUnavailable().json(json!({"error": "Player auth not configured"}))
     })?;
@@ -61,12 +65,7 @@ pub fn verify_player_token(req: &HttpRequest, expected_wallet: &str) -> Result<(
     if data.claims.role != "player" {
         return Err(HttpResponse::Unauthorized().json(json!({"error": "Not a player session"})));
     }
-
-    if data.claims.sub != normalize_wallet(expected_wallet) {
-        return Err(HttpResponse::Forbidden().json(json!({"error": "Session does not match this wallet"})));
-    }
-
-    Ok(())
+    Ok(data.claims.sub)
 }
 
 // ── POST /players/login ────────────────────────────────────────────────────────

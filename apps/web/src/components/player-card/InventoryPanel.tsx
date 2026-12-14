@@ -134,8 +134,9 @@ export default function InventoryPanel({ inventory, walletAddress }: Props) {
               <div className="flex items-center justify-between">
                 <span className="text-xs font-bold flex items-center gap-1.5" style={{ color }}>
                   {item.rarity.toUpperCase()}
-                  {/* An exclusive drop: the edition you got it in. Once vaulted it can
-                      never be bought again, so this is what shows it's rare. */}
+                  {/* This item's MOST RECENT exclusive drop, not necessarily the one this
+                      copy was bought in — a rerun as a later edition relabels everyone's
+                      badge who already owned it. Fine while no gun has ever rerun. */}
                   {item.drop_edition != null && (
                     <span className="text-[9px] font-black px-1.5 py-0.5 rounded"
                       style={{ background: 'rgba(234,179,8,0.15)', color: '#facc15', border: '1px solid rgba(234,179,8,0.4)' }}

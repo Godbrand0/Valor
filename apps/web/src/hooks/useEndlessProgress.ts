@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { usePlayerStore } from '@/stores/usePlayerStore'
 import type { Player } from '@/types'
+import { useAuthedFetch } from '@/hooks/useAuthedFetch'
 
 const API = process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:8080'
 
@@ -31,6 +32,7 @@ export interface WaveResult {
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 
 export function useEndlessProgress(walletAddress: string | undefined, seasonId?: string) {
+  const { send: authed } = useAuthedFetch()
   const sessionRef = useRef<string | null>(null)
   // Set when the server refuses to open a run because the wallet is not GoodDollar
   // verified. A ref, not state: the caller reads it on the line after `await start()`,
@@ -57,11 +59,11 @@ export function useEndlessProgress(walletAddress: string | undefined, seasonId?:
     setReady(false)
     if (!walletAddress) { setReady(true); return 1 }
     try {
-      const res = await fetch(`${API}/endless/start`, {
+      const res = await authed(`/endless/start`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: body({}),
-      })
+      }, walletAddress)
       if (res.ok) {
         const data = await res.json()
         sessionRef.current = data.session_id ?? null
@@ -90,11 +92,11 @@ export function useEndlessProgress(walletAddress: string | undefined, seasonId?:
   const reopenSession = useCallback(async (): Promise<string | null> => {
     if (!walletAddress) return null
     try {
-      const res = await fetch(`${API}/endless/start`, {
+      const res = await authed(`/endless/start`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: body({}),
-      })
+      }, walletAddress)
       if (!res.ok) return null
       const data = await res.json()
       sessionRef.current = data.session_id ?? null
@@ -234,11 +236,11 @@ export function useEndlessProgress(walletAddress: string | undefined, seasonId?:
   const reportDeath = useCallback(async (diedOnWave: number) => {
     if (!walletAddress) return
     try {
-      await fetch(`${API}/endless/death`, {
+      await authed(`/endless/death`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: body({ wave: diedOnWave }),
-      })
+      }, walletAddress)
     } catch {
       /* the run is over either way — never block the UI on this */
     }
