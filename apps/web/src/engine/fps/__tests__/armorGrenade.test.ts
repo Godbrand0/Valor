@@ -66,22 +66,30 @@ describe('armor', () => {
     expect(ons.map((e) => e.fromStock)).toEqual([false, true]);
   });
 
-  it('killed enemies sometimes drop plates and grenades — never on a debug kill', () => {
+  it('killed enemies rarely drop plates and grenades — never on a debug kill', () => {
     let plates = 0, grenades = 0;
-    const N = 400;
+    const N = 2000;
     for (let seed = 1; seed <= N; seed++) {
       const sim = new FpsSim({ enemies: [{ pos: [0, -3] }], respawnEnabled: false, rng: mulberry32(seed) });
       // Report a real kill the way a shot / burn / grenade does (through push).
       (sim as unknown as { push: (o: FpsEvent[], e: FpsEvent) => void }).push([], { kind: 'kill', enemyId: sim.getEnemies()[0].id });
       for (const d of sim.drops) d.kind === 'plate' ? plates++ : grenades++;
     }
-    expect(plates / N).toBeGreaterThan(A.DROP_PLATE - 0.07);
-    expect(plates / N).toBeLessThan(A.DROP_PLATE + 0.07);
-    expect(grenades / N).toBeGreaterThan(A.DROP_GRENADE - 0.05);
-    expect(grenades / N).toBeLessThan(A.DROP_GRENADE + 0.05);
+    expect(plates / N).toBeGreaterThan(A.DROP_PLATE - 0.025);
+    expect(plates / N).toBeLessThan(A.DROP_PLATE + 0.025);
+    expect(grenades / N).toBeGreaterThan(A.DROP_GRENADE - 0.015);
+    expect(grenades / N).toBeLessThan(A.DROP_GRENADE + 0.015);
     const dbg = new FpsSim({ enemies: [{ pos: [0, -3] }], respawnEnabled: false, rng: () => 0 });
     dbg.debugKillAll();
     expect(dbg.drops.length).toBe(0);
+  });
+
+  it('never leaves more than MAX_ON_FLOOR drops lying around', () => {
+    // rng 0 → every roll succeeds, so every kill would drop both.
+    const sim = new FpsSim({ enemies: Array.from({ length: 8 }, (_, i) => ({ pos: [i, -3] as [number, number] })), respawnEnabled: false, rng: () => 0 });
+    const push = (sim as unknown as { push: (o: FpsEvent[], e: FpsEvent) => void }).push.bind(sim);
+    for (const e of sim.getEnemies()) push([], { kind: 'kill', enemyId: e.id });
+    expect(sim.drops.length).toBe(A.MAX_ON_FLOOR);
   });
 
   it('walking over a drop picks it up', () => {

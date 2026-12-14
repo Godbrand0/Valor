@@ -289,11 +289,17 @@ export const FPS_TUNING = {
     CARRY: 3,
     /** Seconds to fit a plate. */
     APPLY_S: 1.0,
-    /** Chance a killed enemy drops a plate / a grenade (rolled separately). */
-    DROP_PLATE: 0.22,
-    DROP_GRENADE: 0.08,
+    /** Chance a killed enemy drops a plate / a grenade (rolled separately).
+     *  Rare on purpose: at 22%/8% a busy wave left the floor littered with kit,
+     *  which made the drops wallpaper and undercut the bought supplies. Now
+     *  roughly one plate per ~14 kills and one grenade per ~33. */
+    DROP_PLATE: 0.07,
+    DROP_GRENADE: 0.03,
     /** How long a drop lies there before it's gone (s). */
-    DROP_LIFE: 40,
+    DROP_LIFE: 25,
+    /** Most drops lying on the floor at once — a new kill drops nothing while
+     *  the floor is full, so a grenade through a crowd can't scatter kit. */
+    MAX_ON_FLOOR: 2,
     /** Walk within this of a drop to pick it up. */
     PICKUP_R: 1.2,
   },
@@ -672,6 +678,7 @@ export class FpsSim {
     if (!this.dropsEnabled) return;
     const A = FPS_TUNING.ARMOR;
     const spawn = (kind: Drop['kind'], ox: number) => {
+      if (this.drops.length >= A.MAX_ON_FLOOR) return;
       const d: Drop = { id: this.nextItemId++, kind, x: e.x + ox, z: e.z, until: this.time + A.DROP_LIFE };
       this.drops.push(d);
       this.push(out, { kind: 'dropSpawn', drop: d });
