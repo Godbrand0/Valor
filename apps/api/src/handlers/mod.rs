@@ -92,7 +92,8 @@ pub fn configure_routes(cfg: &mut web::ServiceConfig) {
         .service(
             web::scope("/identity")
                 .route("/verify/{wallet}", web::get().to(identity::verify_identity))
-                .route("/verified", web::post().to(identity::record_verification)),
+                .route("/verified", web::post().to(identity::record_verification))
+                .route("/sync", web::post().to(identity::sync_identity)),
         )
         .service(
             web::scope("/players")
