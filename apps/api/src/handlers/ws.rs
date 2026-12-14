@@ -3,22 +3,17 @@ use actix_ws::Message;
 use futures_util::StreamExt as _;
 use serde::Deserialize;
 use crate::AppState;
+use crate::utils::normalize_wallet;
 use crate::services::game_server::{ClientEntry, ServerMsg};
 
 #[derive(Deserialize)]
 struct QueueMsg {
     wallet:       String,
+    #[serde(default)]
+    token:        String,
     name:         String,
     player_class: String,
-    #[serde(default = "default_stat")]
-    attack:  i32,
-    #[serde(default = "default_stat")]
-    defense: i32,
-    #[serde(default = "default_stat")]
-    speed:   i32,
 }
-
-fn default_stat() -> i32 { 10 }
 
 #[derive(Deserialize)]
 struct ActionMsg {
@@ -41,6 +36,7 @@ pub async fn battle_ws(
     let (response, mut session, mut msg_stream) = actix_ws::handle(&req, stream)?;
 
     let server_tx = state.game_server.tx.clone();
+    let db = state.db.clone();
 
     // Per-connection outbound channel: game server → this WebSocket
     let (client_tx, mut client_rx) =
@@ -70,14 +66,29 @@ pub async fn battle_ws(
                     };
                     match parsed {
                         ClientMsg::Queue(q) => {
-                            wallet = Some(q.wallet.clone());
+                            let w = normalize_wallet(&q.wallet);
+                            let refused = match crate::handlers::identity::refuse_socket(&db, &q.token, &w).await {
+                                Ok(()) => None,
+                                Err(why) => Some(why),
+                            };
+                            let player = sqlx::query_as::<_, crate::models::player::Player>(
+                                "SELECT * FROM players WHERE wallet_address = $1",
+                            )
+                            .bind(&w).fetch_optional(&db).await.ok().flatten();
+                            let (None, Some(player)) = (refused, player) else {
+                                let why = refused.unwrap_or("Player not found");
+                                let _ = client_tx.send(serde_json::json!({ "type": "error", "message": why }).to_string());
+                                continue;
+                            };
+                            let player = crate::handlers::battles::apply_item_boosts(&db, player).await;
+                            wallet = Some(w.clone());
                             let entry = ClientEntry {
-                                wallet:       q.wallet,
+                                wallet:       w,
                                 name:         q.name,
                                 player_class: q.player_class,
-                                attack:       q.attack,
-                                defense:      q.defense,
-                                speed:        q.speed,
+                                attack:       player.attack_stat,
+                                defense:      player.defense_stat,
+                                speed:        player.speed_stat,
                                 tx:           client_tx.clone(),
                             };
                             let _ = server_tx.send(ServerMsg::Join(entry));

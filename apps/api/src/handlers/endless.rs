@@ -4,7 +4,6 @@ use ethers::types::Address;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sqlx::FromRow;
-use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 use crate::AppState;
@@ -64,53 +63,6 @@ fn wave_reward_g(_wave: i32) -> u64 {
     }
     const MAX_REWARD_G: u64 = 10_000; // mirrors ValorRewardPool.MAX_REWARD (on-chain cap)
     WAVE_REWARD_G.min(MAX_REWARD_G)
-}
-
-#[derive(Deserialize)]
-pub struct SubmitScoreRequest {
-    pub wallet: String,
-    pub score: i32,
-}
-
-/// Record a finished Endless run (waves survived). Rate-limited; the score is the
-/// client's reported wave count — low-stakes (it only affects the leaderboard, not
-/// G$), so it follows the same "client reports, server guards" model as PvE fights.
-pub async fn submit_score(
-    state: web::Data<AppState>,
-    req: HttpRequest,
-    body: web::Json<SubmitScoreRequest>,
-) -> HttpResponse {
-    let ip = req.connection_info().realip_remote_addr().unwrap_or("unknown").to_string();
-    if !state.battle_limiter.check(&ip) {
-        return HttpResponse::TooManyRequests().json(json!({"error": "Too many submissions. Slow down."}));
-    }
-    if !is_valid_wallet(&body.wallet) {
-        return HttpResponse::BadRequest().json(json!({"error": "Invalid wallet address"}));
-    }
-    if body.score < 0 || body.score > 10_000 {
-        return HttpResponse::BadRequest().json(json!({"error": "Invalid score"}));
-    }
-
-    let wallet = body.wallet.to_lowercase();
-    let week = current_week_key();
-
-    let res = sqlx::query(
-        "INSERT INTO endless_scores (wallet_address, score, week_key, created_at)
-         VALUES ($1, $2, $3, now())",
-    )
-    .bind(&wallet)
-    .bind(body.score)
-    .bind(&week)
-    .execute(&state.db)
-    .await;
-
-    match res {
-        Ok(_) => HttpResponse::Ok().json(json!({"ok": true, "week": week})),
-        Err(e) => {
-            tracing::error!("endless score insert failed: {}", e);
-            HttpResponse::InternalServerError().json(json!({"error": "Failed to record score"}))
-        }
-    }
 }
 
 #[derive(Serialize, FromRow)]
@@ -202,7 +154,7 @@ pub async fn start_endless(
         return HttpResponse::BadRequest().json(json!({"error": "Invalid wallet address"}));
     }
     let wallet = normalize_wallet(&body.wallet);
-
+    if let Err(resp) = crate::auth::verify_player_token(&req, &wallet) { return resp; }
     if let Some(resp) = crate::handlers::identity::refuse_if_unverified(&wallet).await { return resp; }
 
     // Sweep abandoned sessions opportunistically — no background task needed.
@@ -356,6 +308,33 @@ pub async fn endless_wave(
         }));
     }
 
+    // Advance the player's PERSISTENT progress before anything is paid. `wave` is the
+    // wave just cleared, so they move on to the next one. The WHERE keeps it monotonic
+    // and makes this the once-only gate: a second run open on the same wallet reporting
+    // the same wave changes no row, so it earns no G$, XP or on-chain record.
+    let advanced = sqlx::query(
+        "INSERT INTO endless_progress (wallet_address, season_id, wave, reached_at, updated_at)
+         VALUES ($1, $2, $3, now(), now())
+         ON CONFLICT (wallet_address, season_id) DO UPDATE
+           SET wave = EXCLUDED.wave, reached_at = now(), updated_at = now()
+           WHERE endless_progress.wave < EXCLUDED.wave",
+    )
+    .bind(&wallet).bind(season).bind(wave + 1)
+    .execute(&state.db).await;
+    match advanced {
+        Ok(r) if r.rows_affected() == 1 => {}
+        Ok(_) => {
+            return HttpResponse::Ok().json(json!({
+                "wave": wave, "g_awarded": 0, "xp_awarded": 0, "new_xp": 0, "ranked_up": false,
+                "new_rank": null, "prestiged": false, "prestige_level": 0, "already_counted": true,
+            }));
+        }
+        Err(e) => {
+            tracing::error!("endless progress write failed for {}: {}", wallet, e);
+            return HttpResponse::InternalServerError().json(json!({"error": "Could not save the wave"}));
+        }
+    }
+
     // SEASONAL pays NOTHING per wave. Its whole prize is the end-of-season top 10, so
     // paying per wave as well would double the cost of a season and drain the endless
     // pool over a 24-hour event. Campaign Endless is the mode that pays as you go.
@@ -404,22 +383,6 @@ pub async fn endless_wave(
         }
     }
 
-    // Advance the player's PERSISTENT progress. `wave` here is the wave just cleared,
-    // so they move on to the next one — and because dying never takes a cleared wave
-    // back, this number only ever goes up. GREATEST() keeps it monotonic even if a
-    // stale session reports an older wave.
-    let _ = sqlx::query(
-        "INSERT INTO endless_progress (wallet_address, season_id, wave, reached_at, updated_at)
-         VALUES ($1, $2, $3, now(), now())
-         ON CONFLICT (wallet_address, season_id) DO UPDATE
-           SET wave       = GREATEST(endless_progress.wave, EXCLUDED.wave),
-               reached_at = CASE WHEN EXCLUDED.wave > endless_progress.wave
-                                 THEN now() ELSE endless_progress.reached_at END,
-               updated_at = now()",
-    )
-    .bind(&wallet).bind(season).bind(wave + 1)
-    .execute(&state.db).await;
-
     // Record the cleared wave as a WIN on-chain, through the same recordBattle path
     // the campaign uses. One write per wave: this is the biggest single source of
     // on-chain volume in the game, which is the point.
@@ -456,11 +419,6 @@ pub async fn endless_wave(
         "prestiged":      prestiged,
         "prestige_level": prestige_level,
     }))
-}
-
-#[derive(Deserialize)]
-pub struct EndEndlessRequest {
-    pub session_id: Uuid,
 }
 
 /// End a run: write the leaderboard score from the SERVER's wave count (never the
@@ -614,11 +572,20 @@ pub struct DeathRequest {
 /// so an endless death shows up in a player's record exactly like a PvE death. The
 /// stored wave is deliberately UNCHANGED: dying costs you the rooms you had cleared
 /// inside the current wave, nothing more.
-pub async fn record_death(state: web::Data<AppState>, body: web::Json<DeathRequest>) -> HttpResponse {
+pub async fn record_death(
+    state: web::Data<AppState>,
+    req: HttpRequest,
+    body: web::Json<DeathRequest>,
+) -> HttpResponse {
     if !is_valid_wallet(&body.wallet) {
         return HttpResponse::BadRequest().json(json!({"error": "Invalid wallet address"}));
     }
     let wallet = normalize_wallet(&body.wallet);
+    if let Err(resp) = crate::auth::verify_player_token(&req, &wallet) { return resp; }
+    // Each death is an on-chain write, so one wallet can't be looped into draining gas.
+    if !state.battle_limiter.check(&format!("endless_death:{}", wallet)) {
+        return HttpResponse::TooManyRequests().json(json!({"error": "Too many requests. Slow down."}));
+    }
     let season = body.season_id.unwrap_or(CAMPAIGN_ENDLESS);
 
     let deaths: Option<i32> = sqlx::query_scalar(
@@ -700,26 +667,6 @@ pub async fn exit_endless(state: web::Data<AppState>, body: web::Bytes) -> HttpR
             &format!("run_finish:session:{}", b.session_id), "run_finish").await;
     }
     HttpResponse::Ok().json(json!({"ok": true}))
-}
-
-pub async fn end_endless(
-    state: web::Data<AppState>,
-    body: web::Json<EndEndlessRequest>,
-) -> HttpResponse {
-    let _ = sqlx::query("DELETE FROM endless_sessions WHERE session_id = $1")
-        .bind(body.session_id).execute(&state.db).await;
-    let Some((_, session)) = state.endless_sessions.remove(&body.session_id) else {
-        return HttpResponse::Ok().json(json!({"ok": true, "score": 0, "note": "no session"}));
-    };
-    let week = current_week_key();
-    let _ = sqlx::query(
-        "INSERT INTO endless_scores (wallet_address, score, week_key, created_at)
-         VALUES ($1, $2, $3, now())",
-    )
-    .bind(&session.wallet).bind(session.wave).bind(&week)
-    .execute(&state.db).await;
-
-    HttpResponse::Ok().json(json!({ "ok": true, "score": session.wave, "week": week }))
 }
 
 /// Settle one Endless wave payout on-chain and reconcile the DB row + ledger + lifetime.

@@ -19,6 +19,7 @@ import type { CharacterClass } from '@/lib/classes'
 import CharacterViewer from '@/components/warrior/CharacterViewer'
 import { ConnectButton } from '@/components/ui/ConnectButton'
 import { getPendingGroup } from '@/hooks/useGroups'
+import { useAuthedFetch } from '@/hooks/useAuthedFetch'
 
 /** A player who arrived through a group join link lands on Profile, where the join prompt is; everyone else goes home. */
 function afterSignupPath(): string {
@@ -37,6 +38,7 @@ function deterministicName(wallet: string) {
 }
 
 export default function OnboardingPage() {
+  const { send: authed } = useAuthedFetch()
   const { status, address, source, magicEmail, magicIssuer } = useResolvedAuth()
   const walletClient    = useActiveWalletClient()
   const router          = useRouter()
@@ -179,7 +181,6 @@ export default function OnboardingPage() {
     async function handleCreate() {
       if (!address) return
       setPending(true); setError(null)
-      const API = process.env.NEXT_PUBLIC_API_URL
       const uname = username.trim() ? username.trim() : null
 
       // ── Reconstructed player confirming: PATCH class/name/username + mark done ──
@@ -231,14 +232,15 @@ export default function OnboardingPage() {
         // field) still counts: the server resolves ambassador codes itself.
         referred_by:             referrer || inviterInput.trim().toLowerCase() || null,
       }
-      const res = await fetch(`${API}/players`, {
+      const res = await authed(`/players`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(newPlayer),
-      })
+      }, address)
       if (res.status === 409) { setError('That username is already taken.'); setPending(false); return }
       if (!res.ok) {
-        setError('Failed to create player. Please try again.'); setPending(false); return
+        const e = await res.json().catch(() => ({})) as { error?: string }
+        setError(e.error ?? 'Failed to create player. Please try again.'); setPending(false); return
       }
       // Attribution is spent — a second character on this device must not credit
       // the same referrer again.

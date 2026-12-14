@@ -9,6 +9,7 @@ import { formatCountdown } from '@/utils/format'
 import { usePlayerStore } from '@/stores/usePlayerStore'
 import { useAchievements } from '@/hooks/useAchievements'
 import { ITEM_RARITY_COLORS } from '@/lib/constants'
+import { useAuthedFetch } from '@/hooks/useAuthedFetch'
 
 interface Props {
   walletAddress: string
@@ -22,6 +23,7 @@ interface CollectResult {
 }
 
 export default function IdlePanel({ walletAddress, player }: Props) {
+  const { send: authed } = useAuthedFetch()
   const queryClient = useQueryClient()
   const updatePlayer = usePlayerStore((s) => s.updatePlayer)
   const addInventoryItem = usePlayerStore((s) => s.addInventoryItem)
@@ -53,11 +55,11 @@ export default function IdlePanel({ walletAddress, player }: Props) {
 
   const { mutate: deploy, isPending: isDeploying } = useMutation({
     mutationFn: async () => {
-      const res = await fetch(`${API}/missions/deploy`, {
+      const res = await authed(`/missions/deploy`, {
         method:  'POST',
         headers: { 'Content-Type': 'application/json' },
         body:    JSON.stringify({ wallet_address: walletAddress }),
-      })
+      }, walletAddress)
       if (!res.ok) throw new Error('Failed to deploy mission')
       return res.json()
     },
@@ -69,10 +71,7 @@ export default function IdlePanel({ walletAddress, player }: Props) {
   const { mutate: collect, isPending: isCollecting } = useMutation({
     mutationFn: async (): Promise<CollectResult> => {
       if (!mission) throw new Error('No active mission')
-      const res = await fetch(
-        `${process.env.NEXT_PUBLIC_API_URL}/missions/${mission.id}/collect`,
-        { method: 'POST', headers: { 'x-wallet': walletAddress } },
-      )
+      const res = await authed(`/missions/${mission.id}/collect`, { method: 'POST' }, walletAddress)
       if (!res.ok) throw new Error('Collection failed')
       return res.json() as Promise<CollectResult>
     },

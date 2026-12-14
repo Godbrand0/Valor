@@ -1,6 +1,7 @@
 'use client'
 
 import { useCallback, useEffect, useRef, useReducer } from 'react'
+import { useAuthedFetch } from '@/hooks/useAuthedFetch'
 
 // ── Public types ──────────────────────────────────────────────────────────────
 //
@@ -113,6 +114,7 @@ const RECONNECT_RETRY_MS = 1_500
  * either way (see `HOST_LEFT`), nothing to reconnect back into.
  */
 export function useCoopSocket(walletAddress: string) {
+  const { session } = useAuthedFetch()
   const [state, dispatch] = useReducer(reduce, INIT)
   const ws = useRef<WebSocket | null>(null)
   const stateRef = useRef(state)
@@ -153,8 +155,10 @@ export function useCoopSocket(walletAddress: string) {
     intentionalRef.current = false
     if (!isReconnectAttempt) dispatch({ t: 'CONNECTING' })
 
-    socket.onopen = () => {
-      socket.send(JSON.stringify(onOpenMsg))
+    socket.onopen = async () => {
+      const token = (await session(walletAddress))?.token ?? ''
+      if (socket.readyState !== WebSocket.OPEN) return
+      socket.send(JSON.stringify({ ...onOpenMsg, token }))
     }
 
     socket.onmessage = (e) => {

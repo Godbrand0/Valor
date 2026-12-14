@@ -612,6 +612,9 @@ pub async fn create_player(
     }
 
     let wallet = normalize_wallet(&body.wallet_address);
+    // This upserts, so without proof of ownership anyone could rewrite an existing
+    // player's name, class or login email.
+    if let Err(resp) = crate::auth::verify_player_token(&req, &wallet) { return resp; }
 
     // Real identity gate, server-side. The frontend already runs this exact
     // check before it ever calls this endpoint (OnboardingPage.tsx's `verify`
@@ -679,9 +682,9 @@ pub async fn create_player(
     .bind(&body.play_style)
     .bind(body.avatar.as_deref().unwrap_or(""))
     .bind(&body.character_name)
-    .bind(body.attack_stat.unwrap_or(10))
-    .bind(body.defense_stat.unwrap_or(10))
-    .bind(body.speed_stat.unwrap_or(10))
+    .bind(body.attack_stat.unwrap_or(10).clamp(4, 19))
+    .bind(body.defense_stat.unwrap_or(10).clamp(4, 19))
+    .bind(body.speed_stat.unwrap_or(10).clamp(4, 19))
     .bind(&body.magic_email)
     .bind(&body.magic_issuer)
     .fetch_one(&state.db)

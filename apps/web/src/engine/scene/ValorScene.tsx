@@ -1273,7 +1273,6 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
    *  always-full one), so a frame-to-frame drop can be detected and turned
    *  into a camera reaction. Null until the first broadcast arrives. */
   const lastCoopHp = useRef<number | null>(null);
-  const downAt = useRef(-99);
   /**
    * Second wind. Going down doesn't end the attempt while you have one of these:
    * you get back up where you fell, at full health, with a moment of grace.
@@ -2660,7 +2659,6 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
         vignetteHit.current = 1;
         showHitDir(ev.fromDir);
       } else if (ev.kind === 'playerDown') {
-        downAt.current = now;
         dropWeapon(cam);            // your hands let go of it
         if (refills.current > 0) {
           // Second wind: this attempt is not over. The endless and campaign
@@ -4892,7 +4890,7 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
    *  session is confirmed (or the player is signed out); FALSE if the server can't be
    *  reached, which puts the scene on a Retry gate instead of into an uncounted run.
    *  Omitted at `/dev/verb`. */
-  onOpStart?: (level: number) => Promise<boolean> | void;
+  onOpStart?: (level: number) => Promise<boolean | 'verify'> | void;
   /** Fires when a campaign op is cleared — `/fight` uses it to record the real,
    *  server-authoritative reward (XP → rank → G$). Omitted at `/dev/verb`, which
    *  stays a self-contained sandbox. */
@@ -4995,7 +4993,7 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
   // fight begins. We freeze the sim and show a "connecting / retry" screen until that
   // token is confirmed, so a cold or asleep server can never let you play a run that
   // silently won't count. 'ok' = clear to fight; 'connecting' / 'error' = frozen.
-  const [gate, setGate] = useState<'ok' | 'connecting' | 'error'>('ok');
+  const [gate, setGate] = useState<'ok' | 'connecting' | 'error' | 'verify'>('ok');
   const gateRef = useRef(false);             // read by the frame loop to freeze the sim
   const gateConnectRef = useRef<(() => void) | null>(null); // Retry re-runs this
   // The PREVIOUS op's completion request. Starting the next op must wait for it: clearing
@@ -5021,7 +5019,8 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
         if (cancelled) return;
         const ok = await Promise.resolve(onOpStartRef.current?.(level));
         if (cancelled) return;
-        if (ok === false) { setGate('error'); gateRef.current = true; }      // frozen, offer Retry
+        if (ok === 'verify') { setGate('verify'); gateRef.current = true; }
+        else if (ok === false) { setGate('error'); gateRef.current = true; } // frozen, offer Retry
         else { setGate('ok'); gateRef.current = false; missionStartWall.current = performance.now(); }
       })();
     };
@@ -5814,8 +5813,8 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
         {walletAddress && <GauntletRunController walletAddress={walletAddress} />}
         {/* C4 · pause menu — deliberate, non-destructive, works in every mode */}
         {paused && !selectOpen && !debrief && !editingLayout && (<>
-          // Scrolls on a short landscape phone; the inner margin:auto keeps it centred
-          // when it fits (justify-content:center would clip the top instead).
+          {/* Scrolls on a short landscape phone; the inner margin:auto keeps it centred
+              when it fits (justify-content:center would clip the top instead). */}
           <div style={{ position: 'absolute', inset: 0, zIndex: 46, background: 'rgba(3,6,10,.9)', display: 'flex', overflowY: 'auto', fontFamily: UI_FONT, color: '#e9edf2', pointerEvents: 'auto', cursor: 'auto', touchAction: 'pan-y' }}>
           <div style={{ margin: 'auto', padding: '18px 16px', display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
           {pauseView === 'settings' ? (
@@ -6034,8 +6033,8 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
           ) : (
             <>
               <div style={{ color: '#f59e0b' }}><Icon name="alert" size={44} /></div>
-              <div style={{ fontSize: 18, fontWeight: 700, letterSpacing: 3, marginTop: 16 }}>CAN&apos;T REACH THE SERVER</div>
-              <div style={{ fontSize: 12, color: '#7f8c99', letterSpacing: 1.5, marginTop: 8, maxWidth: 340, lineHeight: 1.5 }}>Your run won&apos;t count until you&apos;re connected. Tap Retry to wake the server and try again.</div>
+              <div style={{ fontSize: 18, fontWeight: 700, letterSpacing: 3, marginTop: 16 }}>{gate === 'verify' ? 'VERIFY TO PLAY' : <>CAN&apos;T REACH THE SERVER</>}</div>
+              <div style={{ fontSize: 12, color: '#7f8c99', letterSpacing: 1.5, marginTop: 8, maxWidth: 340, lineHeight: 1.5 }}>{gate === 'verify' ? <>GoodDollar doesn&apos;t show this wallet as verified. Verify from your profile, then tap Retry.</> : <>Your run won&apos;t count until you&apos;re connected. Tap Retry to wake the server and try again.</>}</div>
               <button onClick={retryConnect}
                 style={{ marginTop: 22, padding: '11px 30px', borderRadius: 10, border: '1.5px solid rgba(55,208,224,.6)', background: 'rgba(55,208,224,.12)', color: '#8fe6f2', fontWeight: 800, letterSpacing: 3, fontSize: 14, cursor: 'pointer', pointerEvents: 'auto' }}>
                 RETRY

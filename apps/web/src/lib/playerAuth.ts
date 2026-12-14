@@ -55,17 +55,23 @@ let pending: Promise<PlayerSession | null> | null = null
 /**
  * Does signing need the player's TAP to reach their wallet?
  *
- * A wallet in ANOTHER APP — MetaMask etc. on a phone, connected through
- * Web3Auth's WalletConnect bridge — only sees a request once that app is brought
- * to the front, and a phone browser only lets a page open another app in
- * direct response to a tap. A login signature fired from a background sync
- * goes out over the relay, nobody opens MetaMask, and it dies as WalletConnect's
- * "Request expired". So for these wallets the login waits for a tap (the
- * FinishSignIn banner). Magic (signs in-page) and extensions/in-wallet browsers
- * (prompt pops over the page) keep signing automatically.
+ * A wallet in ANOTHER APP — MetaMask etc. on a phone — only sees a request once
+ * that app is brought to the front, and a phone browser only lets a page open
+ * another app in direct response to a tap. A login signature fired from a
+ * background sync (the outbox poll, or its own `window focus` handler — which
+ * fires the instant the player switches back from approving something else in
+ * the wallet) goes out with nobody there to open it: over Web3Auth's bridge it
+ * dies as WalletConnect's "Request expired"; over wagmi's plain `injected`
+ * connector (MetaMask's own in-app browser, or a browser tab bridging back to
+ * the wallet app) it instead lands as a SECOND live request while the wallet is
+ * still closing out the first one, and the wallet drops one of them with a
+ * generic "Request failed". Either way the fix is the same: wait for a tap
+ * (the FinishSignIn banner). Only Magic (signs in-page, never leaves the app)
+ * keeps signing automatically.
  */
 export function needsTapToSign(): boolean {
-  return getBridgedProvider()?.source === 'web3auth' && isMobileBrowser()
+  if (!isMobileBrowser()) return false
+  return getBridgedProvider()?.source !== 'magic'
 }
 
 /** "Sign-in needed" for a tap-to-sign wallet, plus a counter that bumps each

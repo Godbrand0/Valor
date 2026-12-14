@@ -274,10 +274,12 @@ pub async fn remove_friend(
 
 // ── GET /players/:wallet/friends ────────────────────────────────────────────────
 pub async fn list_friends(
+    req: HttpRequest,
     state: web::Data<AppState>,
     path:  web::Path<String>,
 ) -> HttpResponse {
     let wallet = normalize_wallet(&path.into_inner());
+    if let Err(resp) = crate::auth::verify_player_token(&req, &wallet) { return resp; }
 
     let rows: Vec<PersonRow> = sqlx::query_as(
         "SELECT p.wallet_address AS wallet, p.username, p.character_name, p.rank
@@ -311,10 +313,12 @@ struct RequestRow {
 }
 
 pub async fn list_requests(
+    req: HttpRequest,
     state: web::Data<AppState>,
     path:  web::Path<String>,
 ) -> HttpResponse {
     let wallet = normalize_wallet(&path.into_inner());
+    if let Err(resp) = crate::auth::verify_player_token(&req, &wallet) { return resp; }
 
     let incoming: Vec<RequestRow> = sqlx::query_as(
         "SELECT p.wallet_address AS wallet, p.username, p.character_name, p.rank, f.created_at

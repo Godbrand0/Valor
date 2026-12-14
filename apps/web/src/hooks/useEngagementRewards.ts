@@ -5,8 +5,8 @@ import { zeroAddress } from 'viem'
 import { ENGAGEMENT_REWARDS_CONTRACT, VALOR_APP_ADDRESS } from '@/lib/gooddollar'
 import { useActiveWalletClient } from '@/hooks/useActiveWalletClient'
 import { CELO_CHAIN_ID } from '@/lib/magic'
+import { useAuthedFetch } from '@/hooks/useAuthedFetch'
 
-const API_URL = process.env.NEXT_PUBLIC_API_URL ?? ''
 
 // Matches the backend's SignClaimResponse shape
 interface SignClaimResponse {
@@ -17,6 +17,7 @@ interface SignClaimResponse {
 }
 
 export function useValorEngagementRewards() {
+  const { send: authed } = useAuthedFetch()
   const publicClient = usePublicClient()
   const walletClient = useActiveWalletClient()
 
@@ -50,11 +51,11 @@ export function useValorEngagementRewards() {
       if (!sdk || !VALOR_APP_ADDRESS) throw new Error('Engagement rewards not configured')
 
       // Step 1: request app signature from Valor backend
-      const res = await fetch(`${API_URL}/rewards/sign-claim`, {
+      const res = await authed(`/rewards/sign-claim`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ user: userAddress }),
-      })
+      }, userAddress)
       if (!res.ok) {
         const { error } = await res.json().catch(() => ({ error: 'Backend error' }))
         throw new Error(error ?? 'Failed to get app signature')

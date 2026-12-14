@@ -92,7 +92,8 @@ pub fn configure_routes(cfg: &mut web::ServiceConfig) {
         .service(
             web::scope("/identity")
                 .route("/verify/{wallet}", web::get().to(identity::verify_identity))
-                .route("/verified", web::post().to(identity::record_verification)),
+                .route("/verified", web::post().to(identity::record_verification))
+                .route("/sync", web::post().to(identity::sync_identity)),
         )
         .service(
             web::scope("/players")
@@ -153,13 +154,10 @@ pub fn configure_routes(cfg: &mut web::ServiceConfig) {
         )
         .service(
             web::scope("/battles")
-                .route("/bot/start", web::post().to(battles::start_bot_fight))
-                .route("/bot/round", web::post().to(battles::bot_fight_round))
                 .route("/fight/start", web::post().to(battles::start_live_fight))
                 .route("/fight/complete", web::post().to(battles::complete_live_fight))
                 .route("/pvp/complete", web::post().to(battles::complete_pvp_match))
-                .route("/bounties/reconcile", web::post().to(battles::reconcile_first_clear_bounties))
-                .route("/challenge", web::post().to(battles::challenge_player)),
+                .route("/bounties/reconcile", web::post().to(battles::reconcile_first_clear_bounties)),
         )
         .service(
             web::scope("/missions")
@@ -170,7 +168,6 @@ pub fn configure_routes(cfg: &mut web::ServiceConfig) {
         .service(
             web::scope("/items")
                 .route("", web::get().to(items::list_items))
-                .route("/{id}/purchase", web::post().to(items::purchase_item))
                 .route("/{id}/purchase-relay", web::post().to(items::purchase_item_relay))
                 .route("/{id}/gift", web::post().to(gifts::gift_item)),
         )
@@ -196,12 +193,10 @@ pub fn configure_routes(cfg: &mut web::ServiceConfig) {
             web::scope("/endless")
                 .route("/start", web::post().to(endless::start_endless))
                 .route("/wave", web::post().to(endless::endless_wave))
-                .route("/end", web::post().to(endless::end_endless))
                 .route("/exit", web::post().to(endless::exit_endless))
                 .route("/progress", web::get().to(endless::get_progress))
                 .route("/board", web::get().to(endless::get_board))
                 .route("/death", web::post().to(endless::record_death))
-                .route("/score", web::post().to(endless::submit_score))
                 .route("/leaderboard", web::get().to(endless::get_leaderboard)),
         )
         .service(

@@ -7,6 +7,7 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 use uuid::Uuid;
 
 mod auth;
+mod gate;
 mod handlers;
 mod migrate;
 mod models;
@@ -29,7 +30,6 @@ pub struct AppState {
     pub game_server:       services::game_server::GameServerHandle,
     pub arena_server:      services::arena_server::ArenaServerHandle,
     pub coop_server:       services::coop_server::CoopServerHandle,
-    pub bot_fight_sessions: std::sync::Arc<DashMap<Uuid, services::battle::BotFightSession>>,
     pub live_fight_sessions: std::sync::Arc<DashMap<Uuid, services::battle::LiveFightSession>>,
     pub endless_sessions: std::sync::Arc<DashMap<Uuid, services::battle::EndlessSession>>,
     pub reconcile_running: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -143,11 +143,6 @@ async fn main() -> anyhow::Result<()> {
     // and cloned in, not constructed inside the HttpServer::new closure.
     let reconcile_running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
 
-    // In-progress bot fights — keyed by session id, shared across all workers
-    // (an Arc, not a per-worker instance, so /round requests reach the
-    // session created by /start regardless of which worker handles them).
-    let bot_fight_sessions: std::sync::Arc<DashMap<Uuid, services::battle::BotFightSession>> =
-        std::sync::Arc::new(DashMap::new());
     // In-progress live fights — server-issued tokens for the real-time earn loop.
     let live_fight_sessions: std::sync::Arc<DashMap<Uuid, services::battle::LiveFightSession>> =
         std::sync::Arc::new(DashMap::new());
@@ -186,7 +181,6 @@ async fn main() -> anyhow::Result<()> {
         game_server:    game_server.clone(),
         arena_server:   arena_server.clone(),
         coop_server:    coop_server.clone(),
-        bot_fight_sessions: bot_fight_sessions.clone(),
         live_fight_sessions: live_fight_sessions.clone(),
         endless_sessions: endless_sessions.clone(),
         reconcile_running: reconcile_running.clone(),
@@ -213,6 +207,8 @@ async fn main() -> anyhow::Result<()> {
 
         App::new()
             .app_data(web::Data::new(app_state.clone()))
+            // Innermost, so CORS headers still wrap its refusals.
+            .wrap(actix_web::middleware::from_fn(gate::enforce))
             .wrap(Logger::default())
             .wrap(cors)
             .wrap(sentry_actix::Sentry::new())

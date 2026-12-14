@@ -6,6 +6,7 @@ import { G_TOKEN_ADDRESS } from '@/lib/constants'
 import { useActiveWalletClient } from '@/hooks/useActiveWalletClient'
 import { useRelayAddress } from '@/hooks/useTransferOut'
 import { requirePermitDomain } from '@/editions/chain'
+import { useAuthedFetch } from '@/hooks/useAuthedFetch'
 
 const API = process.env.NEXT_PUBLIC_API_URL ?? 'http://localhost:8080'
 const G_DECIMALS = 18
@@ -35,6 +36,7 @@ export class NeedArmError extends Error {
  * into the RewardPool. Mirrors the transfer-out permit primitive.
  */
 export function useSurvivalRearm(walletAddress: string | undefined) {
+  const { send: authed } = useAuthedFetch()
   const config = useConfig()
   const walletClient = useActiveWalletClient()
   const { data: relayAddress } = useRelayAddress()
@@ -100,11 +102,11 @@ export function useSurvivalRearm(walletAddress: string | undefined) {
     setPending(true)
     try {
       const ref_id = (globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random()}`)
-      const res = await fetch(`${API}/survival/rearm`, {
+      const res = await authed(`/survival/rearm`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ wallet: walletAddress, action, wave, ref_id }),
-      })
+      }, walletAddress)
       const body = await res.json().catch(() => ({}))
       if (res.status === 402 && body?.need_arm) {
         setArmed(false)
