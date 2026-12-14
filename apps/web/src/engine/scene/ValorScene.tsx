@@ -762,6 +762,8 @@ interface Hud {
   showDeathCard: ((card: RunCard | null, ms?: number) => void) | null;
   /** The player tapped the death card: respawn now. */
   deathSkip: boolean;
+  /** Set by the page: the Survival / Gauntlet run-over screen's card. */
+  showEndCard: ((card: RunCard | null) => void) | null;
   lockReticle: HTMLDivElement | null; // bracket drawn over the locked-on enemy
   adsBtn: HTMLDivElement | null;      // mobile ADS toggle, lit while aiming
   crouchBtn: HTMLDivElement | null;   // mobile crouch toggle, lit while crouched
@@ -1741,6 +1743,7 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
     w.__valorKit = () => { const sn = sim.snapshot(); return { armor: sn.armor, plates: sn.platesSpare, grenades: sn.grenades, drops: sn.drops.length, live: sn.liveGrenades.length, kills: sn.stats.kills }; };
     w.__valorFeet = () => ({ ...jumpState.current, vis: feetVis.current });
     w.__valorSkipBriefing = () => { briefingUntil.current = 0; };
+    w.__valorCompleteOp = () => { completeAt.current = sim.time; completeWallAt.current = performance.now(); }; // probe: clear the op now (debrief)
     w.__valorXp = () => ({ careerXp: careerXp.current, rank: rankForXp(careerXp.current), intoRank: xpIntoRank(careerXp.current) });
     w.__valorStory = () => ({ fired: [...storyFired.current], queued: voQueue.current.length });
     w.__valorRig = (i = 0) => rigApis.current[i]?.debug() ?? null;
@@ -3200,6 +3203,7 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
           if (hud.current.survEndText) hud.current.survEndText.textContent =
             `you held ${Math.max(0, survWave.current - 1)} wave${survWave.current === 2 ? '' : 's'} · ${snap.stats.kills} down`;
         }
+        hud.current.showEndCard?.(buildRunCard());
       }
       if (waypointRef.current) waypointRef.current.visible = false;
       pumpStory(now);
@@ -3535,7 +3539,6 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
         hostageRef.current.visible = false;
       }
     }
-    // DOWN or COMPLETE → restart the operation after a beat
     // DOWN → the stat card for DEATH_CARD_MS (tap skips), then restart the op.
     if (!snap.playerAlive && reviveAt.current === 0) {
       if (deathUntil.current === 0) openDeathCard();
@@ -4599,50 +4602,57 @@ export interface OpReward {
  * op they just finished, or EXIT to the Operations board. On the last op it
  * becomes the campaign's ending instead.
  */
-function MissionDebrief({ mode, cleared, next, reward, onDeploy, onRetry, onExit }: {
-  mode: 'next' | 'finale'; cleared: Mission; next: Mission | null; reward: OpReward | null;
+function MissionDebrief({ mode, cleared, next, reward, card, onDeploy, onRetry, onExit }: {
+  mode: 'next' | 'finale'; cleared: Mission; next: Mission | null; reward: OpReward | null; card: RunCard | null;
   onDeploy: () => void; onRetry: () => void; onExit: () => void;
 }) {
   const btn = (color: string): React.CSSProperties => ({
     pointerEvents: 'auto', cursor: 'pointer', background: 'transparent', border: `1px solid ${color}`,
     color, fontFamily: 'inherit', fontSize: 12, letterSpacing: 3, padding: '11px 22px', borderRadius: 5,
   });
+  // One screen, no scrolling: what you got, how it went, what's next, and go.
+  // The next op's long story lives in its own briefing when it starts; here it's
+  // just the name and a one-line brief.
+  const chip = (text: string, color: string) => (
+    <span style={{ fontSize: 11, letterSpacing: 2, fontWeight: 700, color, padding: '3px 9px', borderRadius: 999, border: `1px solid ${color}55`, background: `${color}14`, whiteSpace: 'nowrap' }}>{text}</span>
+  );
+  const rewards = reward && (
+    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', justifyContent: 'center' }}>
+      {chip(`+${reward.xpAwarded} XP`, '#5fe0a8')}
+      {reward.bountyAwarded > 0 && chip(`${reward.firstClear ? 'FIRST CLEAR' : 'BOUNTY'} +${reward.bountyAwarded} G$`, '#ffcf5f')}
+      {reward.rankedUp && reward.newRank && chip(`RANK UP → ${reward.newRank.toUpperCase()} +${reward.gAwarded} G$`, '#37d0e0')}
+    </div>
+  );
   return (
-    <div style={{ position: 'absolute', inset: 0, zIndex: 40, background: 'rgba(3,6,10,.97)', color: '#e9edf2', fontFamily: UI_FONT, cursor: 'auto', pointerEvents: 'auto', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '30px 24px' }}>
-      <div style={{ maxWidth: 620, textAlign: 'center' }}>
-        {/* The REAL, server-confirmed reward for the op just cleared. A rank-up / G$
-            line only appears when the server actually credited it. */}
-        {reward && (
-          <div style={{ marginBottom: 22 }}>
-            <div style={{ fontSize: 14, letterSpacing: 3, color: '#5fe0a8', fontWeight: 700 }}>+{reward.xpAwarded} XP</div>
-            {reward.bountyAwarded > 0 && (
-              <div style={{ fontSize: 12, letterSpacing: 2, color: '#ffcf5f', marginTop: 7 }}>{reward.firstClear ? 'FIRST CLEAR BONUS' : 'OP BOUNTY'} · +{reward.bountyAwarded} G$</div>
-            )}
-            {reward.rankedUp && reward.newRank && (
-              <div style={{ fontSize: 16, letterSpacing: 3, color: '#37d0e0', fontWeight: 800, marginTop: 7 }}>RANK UP → {reward.newRank.toUpperCase()} · +{reward.gAwarded} G$</div>
-            )}
-          </div>
-        )}
+    <div style={{ position: 'absolute', inset: 0, zIndex: 40, background: 'rgba(3,6,10,.97)', color: '#e9edf2', fontFamily: UI_FONT, cursor: 'auto', pointerEvents: 'auto', display: 'flex', overflowY: 'auto', padding: '14px 16px' }}>
+      <div style={{ maxWidth: 620, textAlign: 'center', margin: 'auto', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 12 }}>
         {mode === 'finale' ? (
           <>
-            <div style={{ fontSize: 13, letterSpacing: 8, color: '#9fb4c8' }}>THE FIRE IS OUT</div>
-            <div style={{ fontSize: 48, fontWeight: 800, letterSpacing: 5, margin: '10px 0', color: '#ff5a47' }}>VALOR IS DEAD</div>
-            <div style={{ fontSize: 14, color: '#c6b4ae', letterSpacing: 1, lineHeight: 1.6 }}>You walked all the way into the dark and out the other side. The radio is quiet now. Ashfall can begin again.</div>
-            <div style={{ display: 'flex', gap: 12, justifyContent: 'center', marginTop: 30 }}>
+            <div>
+              <div style={{ fontSize: 12, letterSpacing: 8, color: '#9fb4c8' }}>THE FIRE IS OUT</div>
+              <div className="vrs-dtitle" style={{ fontSize: 40, fontWeight: 800, letterSpacing: 5, marginTop: 4, color: '#ff5a47' }}>VALOR IS DEAD</div>
+              <div style={{ fontSize: 14, color: '#c6b4ae', letterSpacing: 1, lineHeight: 1.6, marginTop: 8 }}>You walked all the way into the dark and out the other side. The radio is quiet now. Ashfall can begin again.</div>
+            </div>
+            {rewards}
+            {card && <RunStatsCard card={card} hideXp />}
+            <div style={{ display: 'flex', gap: 12, justifyContent: 'center', flexWrap: 'wrap' }}>
               <button onClick={onRetry} style={btn('#ff8a7a')}>{iconRow('refresh', 'REPLAY FINALE', 14)}</button>
               <button onClick={onExit} style={btn('#9fb4c8')}>{iconRow('menu', 'OPERATIONS', 14)}</button>
             </div>
           </>
         ) : (
           <>
-            <div style={{ fontSize: 12, letterSpacing: 6, color: '#5fe0a8' }}>{cleared.name} · CLEARED</div>
-            <div style={{ width: 60, height: 1, background: '#2a3440', margin: '18px auto' }} />
-            <div style={{ fontSize: 12, letterSpacing: 6, color: '#37d0e0' }}>{next?.op}</div>
-            <div style={{ fontSize: 34, fontWeight: 800, letterSpacing: 3, margin: '8px 0 14px' }}>{next?.name}</div>
-            <div style={{ fontSize: 15, color: '#c7d2dc', letterSpacing: 0.3, lineHeight: 1.7 }}>{next?.story ?? next?.brief}</div>
-            <div style={{ fontSize: 12, color: '#7f8c99', letterSpacing: 1, marginTop: 12 }}>{next?.brief}</div>
-            <div style={{ fontSize: 13, letterSpacing: 3, color: '#9fb4c8', marginTop: 26 }}>ready?</div>
-            <div style={{ display: 'flex', gap: 12, justifyContent: 'center', marginTop: 12 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', justifyContent: 'center' }}>
+              <div style={{ fontSize: 12, letterSpacing: 5, color: '#5fe0a8', fontWeight: 700 }}>{cleared.name} · CLEARED</div>
+              {rewards}
+            </div>
+            {card && <RunStatsCard card={card} hideXp />}
+            <div>
+              <div style={{ fontSize: 11, letterSpacing: 5, color: '#37d0e0' }}>NEXT · {next?.op}</div>
+              <div className="vrs-dtitle" style={{ fontSize: 28, fontWeight: 800, letterSpacing: 3, marginTop: 2 }}>{next?.name}</div>
+              {next?.brief && <div style={{ fontSize: 12, color: '#8c99a6', letterSpacing: 1, marginTop: 4 }}>{next.brief}</div>}
+            </div>
+            <div style={{ display: 'flex', gap: 12, justifyContent: 'center', flexWrap: 'wrap' }}>
               <button onClick={onDeploy} style={{ ...btn('#37d0e0'), background: 'rgba(55,208,224,.12)', fontWeight: 700 }}>{iconRow('play', 'DEPLOY', 13)}</button>
               <button onClick={onRetry} style={btn('#9fb4c8')}>{iconRow('refresh', 'RETRY', 14)}</button>
               <button onClick={onExit} style={btn('#6f7d8c')}>{iconRow('menu', 'EXIT', 14)}</button>
@@ -4718,8 +4728,9 @@ function SurvivalRearmControls({ walletAddress }: { walletAddress: string }) {
   // Down → offer REVIVE above the survEnd overlay (z50 > survEnd's z40).
   if (hud.survOver) {
     return (
-      <div style={{ position: 'absolute', inset: 0, zIndex: 50, display: 'flex', alignItems: 'flex-start', justifyContent: 'center', pointerEvents: 'none' }}>
-        <div style={{ marginTop: '58vh', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 8 }}>
+      // At the bottom edge: the overrun screen's stat card fills the middle.
+      <div style={{ position: 'absolute', inset: 0, zIndex: 50, display: 'flex', alignItems: 'flex-end', justifyContent: 'center', pointerEvents: 'none' }}>
+        <div style={{ marginBottom: 16, display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 8 }}>
           {chip(busy ? 'REVIVING…' : `REVIVE — ${rearmCostPreview('revive', hud.wave)} G$`, 'revive', '#5fe0a8')}
           {msg && <div style={{ fontSize: 11, color: '#9fb4c8', letterSpacing: 1 }}>{msg}</div>}
         </div>
@@ -4927,7 +4938,7 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
     slotCard: [], slotAmmo: [], slotMode: [], slotReload: [], dockPlate: null, dockPlateCount: null, dockPlateFill: null, dockNade: null, dockNadeCount: null, nadeBtn: null, armorP1: null, armorP2: null,
     barRoot: [], barTrail: [], barFill: [],
     objText: null, survEnd: null, survEndText: null, waveHud: null, waveLabel: null, waveRooms: null, waveDone: null, waveDoneText: null, waveDoneSub: null, objArrow: null, briefing: null, complete: null, perf: null,
-    runCard: null, showDeathCard: null, deathSkip: false,
+    runCard: null, showDeathCard: null, deathSkip: false, showEndCard: null,
     lockReticle: null,
     adsBtn: null,
     crouchBtn: null,
@@ -5069,6 +5080,7 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
   // ── Between-mission debrief: clear an op → story of the next → deploy/retry/exit ──
   const clearComplete = () => { if (hud.current.complete) hud.current.complete.style.opacity = '0'; };
   const handleComplete = (stats: { kills: number; headshots: number }) => {
+    setEndCard(hud.current.runCard?.() ?? null); // the op you just cleared, on the debrief
     unlock(missionIndex + 1); // the next op is unlocked the moment this one is cleared
     const last = missionIndex >= CAMPAIGN.length - 1;
     if (last) setCampaignDone(true);
@@ -5102,7 +5114,7 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
     setRunNonce((n) => n + 1); // remount the same op fresh
   };
   const exitHome = () => {
-    clearComplete(); setCampaignDone(false); setDebrief(null);
+    clearComplete(); setCampaignDone(false); setDebrief(null); setEndCard(null);
     setSelect(true); // straight to the Operations board (stays paused)
   };
   useEffect(() => {
@@ -5201,12 +5213,15 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
   // the top of the pause menu. FpsWorld builds it; see engine/fps/runCard.
   const [deathCard, setDeathCard] = useState<{ card: RunCard; ms: number; at: number } | null>(null);
   const [pauseCard, setPauseCard] = useState<RunCard | null>(null);
+  /** The run's card on an end screen: the op debrief, or Survival / Gauntlet overrun. */
+  const [endCard, setEndCard] = useState<RunCard | null>(null);
   useEffect(() => {
     hud.current.showDeathCard = (card, ms = DEATH_CARD_MS) => setDeathCard(card ? { card, ms, at: performance.now() } : null);
-    return () => { hud.current.showDeathCard = null; };
+    hud.current.showEndCard = setEndCard;
+    return () => { hud.current.showDeathCard = null; hud.current.showEndCard = null; };
   }, []);
   // A new fight never inherits the last one's card.
-  useEffect(() => { setDeathCard(null); }, [mode, missionIndex, runNonce]);
+  useEffect(() => { setDeathCard(null); setEndCard(null); }, [mode, missionIndex, runNonce]);
   /** Which equipment is on, for the Settings toggles (read from the fight on pause). */
   const [equipOn, setEquipOn] = useState<Attachment[]>([]);
   // Mobile HUD layout (positions / sizes / opacity), editable from SETTINGS.
@@ -5787,7 +5802,8 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
           <div style={{ fontSize: 13, letterSpacing: 8, color: '#c98' }}>THE KILL-HOUSE</div>
           <div style={{ fontSize: 44, fontWeight: 800, letterSpacing: 4, margin: '8px 0', color: '#ff5a47' }}>OVERRUN</div>
           <div ref={(r) => { hud.current.survEndText = r; }} style={{ fontSize: 14, color: '#e6c2bc', letterSpacing: 1 }}>you held 0 waves</div>
-          <div style={{ display: 'flex', gap: 12, marginTop: 26 }}>
+          {endCard && <div className="vrs-pgap" style={{ marginTop: 18 }}><RunStatsCard card={endCard} /></div>}
+          <div className="vrs-pgap" style={{ display: 'flex', gap: 12, marginTop: 26 }}>
             <button onClick={() => { if (hud.current.survEnd) { hud.current.survEnd.style.opacity = '0'; hud.current.survEnd.style.pointerEvents = 'none'; } setRunNonce((n) => n + 1); }} style={{ pointerEvents: 'inherit', cursor: 'pointer', background: 'transparent', border: '1px solid #ff8a7a', color: '#ff8a7a', fontFamily: 'inherit', fontSize: 13, letterSpacing: 3, padding: '10px 20px', borderRadius: 5 }}>{iconRow('refresh', 'AGAIN', 14)}</button>
             <button onClick={() => { if (hud.current.survEnd) { hud.current.survEnd.style.opacity = '0'; hud.current.survEnd.style.pointerEvents = 'none'; } setSelect(true); }} style={{ pointerEvents: 'inherit', cursor: 'pointer', background: 'transparent', border: '1px solid #9fb4c8', color: '#9fb4c8', fontFamily: 'inherit', fontSize: 13, letterSpacing: 3, padding: '10px 20px', borderRadius: 5 }}>{iconRow('menu', 'OPERATIONS', 14)}</button>
           </div>
@@ -5863,6 +5879,7 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
             cleared={CAMPAIGN[Math.min(missionIndex, CAMPAIGN.length - 1)]}
             next={debrief === 'next' ? CAMPAIGN[missionIndex + 1] : null}
             reward={lastReward}
+            card={endCard}
             onDeploy={deployNext}
             onRetry={retryMission}
             onExit={exitHome}
