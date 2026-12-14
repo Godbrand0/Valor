@@ -36,4 +36,5 @@ export type {
   FpsSimOptions,
   Attachment,
   Hostage,
+  KitCarry,
 } from './FpsSim';
