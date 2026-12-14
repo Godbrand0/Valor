@@ -1271,7 +1271,6 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
    *  always-full one), so a frame-to-frame drop can be detected and turned
    *  into a camera reaction. Null until the first broadcast arrives. */
   const lastCoopHp = useRef<number | null>(null);
-  const downAt = useRef(-99);
   /**
    * Second wind. Going down doesn't end the attempt while you have one of these:
    * you get back up where you fell, at full health, with a moment of grace.
@@ -2657,7 +2656,6 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
         vignetteHit.current = 1;
         showHitDir(ev.fromDir);
       } else if (ev.kind === 'playerDown') {
-        downAt.current = now;
         dropWeapon(cam);            // your hands let go of it
         if (refills.current > 0) {
           // Second wind: this attempt is not over. The endless and campaign
@@ -5799,8 +5797,8 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
         {walletAddress && <GauntletRunController walletAddress={walletAddress} />}
         {/* C4 · pause menu — deliberate, non-destructive, works in every mode */}
         {paused && !selectOpen && !debrief && !editingLayout && (<>
-          // Scrolls on a short landscape phone; the inner margin:auto keeps it centred
-          // when it fits (justify-content:center would clip the top instead).
+          {/* Scrolls on a short landscape phone; the inner margin:auto keeps it centred
+              when it fits (justify-content:center would clip the top instead). */}
           <div style={{ position: 'absolute', inset: 0, zIndex: 46, background: 'rgba(3,6,10,.9)', display: 'flex', overflowY: 'auto', fontFamily: UI_FONT, color: '#e9edf2', pointerEvents: 'auto', cursor: 'auto', touchAction: 'pan-y' }}>
           <div style={{ margin: 'auto', padding: '18px 16px', display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
           {pauseView === 'settings' ? (
