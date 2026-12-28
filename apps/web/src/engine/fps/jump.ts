@@ -32,6 +32,9 @@ export const MANTLE_BASE_S = 0.34;
 export const MANTLE_PER_M_S = 0.16;
 /** How far past the lip the climb carries you, so you finish standing ON the top. */
 const MANTLE_INSET = 0.5;
+/** Head clearance: a box whose bottom is at least this far above the feet is
+ *  overhead (a floor slab, a lintel) — you walk under it, and it caps a jump. */
+export const BODY_H = 1.75;
 /** Grace after walking off an edge in which a jump still counts (forgiving on touch). */
 export const COYOTE_S = 0.1;
 /** A tap of JUMP this long before landing still jumps on touchdown. */
@@ -134,9 +137,23 @@ export function groundHeightAt(x: number, z: number, feetY: number, boxes: reado
  */
 export function solidBoxesFor(feetY: number, boxes: readonly CoverBox[]): readonly CoverBox[] {
   const limit = feetY + STEP_UP;
+  const head = feetY + BODY_H;
   let all = true;
-  for (const c of boxes) if (c.h <= limit) { all = false; break; }
-  return all ? boxes : boxes.filter((c) => c.h > limit);
+  for (const c of boxes) if (c.h <= limit || (c.y0 ?? 0) >= head) { all = false; break; }
+  return all ? boxes : boxes.filter((c) => c.h > limit && (c.y0 ?? 0) < head);
+}
+
+/**
+ * The lowest underside above a body with its feet at `feetY` at (x,z): the ceiling a
+ * jump bumps its head on. Infinity in the open.
+ */
+export function ceilingAt(x: number, z: number, feetY: number, boxes: readonly CoverBox[], r = 0.2): number {
+  let top = Infinity;
+  for (const c of boxes) {
+    const b = c.y0 ?? 0;
+    if (b > feetY + 0.5 && b < top && over(c, x, z, -r * 0.5)) top = b;
+  }
+  return top;
 }
 
 /**
@@ -148,6 +165,7 @@ export function mantleTarget(x: number, z: number, feetY: number, boxes: readonl
   for (const c of boxes) {
     const rise = c.h - feetY;
     if (rise <= STEP_UP || rise > MANTLE_REACH) continue;
+    if ((c.y0 ?? 0) > feetY + 0.3) continue; // a slab overhead is not a ledge
     if (!over(c, x, z, reach)) continue;
     if (!best || c.h < best.h) best = c;
   }
@@ -220,6 +238,11 @@ export function stepJump(
     const prevFeet = s.feetY;
     s.vy -= GRAVITY * dt;
     s.feetY += s.vy * dt;
+    // Head meets a ceiling (upstairs slab, lintel): stop rising there.
+    if (s.vy > 0) {
+      const ceil = ceilingAt(x, z, prevFeet, boxes);
+      if (s.feetY + BODY_H > ceil) { s.feetY = Math.max(prevFeet, ceil - BODY_H); s.vy = 0; }
+    }
     // Landing: anything we passed down through this frame (tested at the HIGHER of
     // the two heights, so a fast fall can't tunnel through a crate top). A top a
     // little ABOVE the feet counts too — that's coming down onto a ledge you only

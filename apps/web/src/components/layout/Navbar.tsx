@@ -31,7 +31,7 @@ const NAV_LINKS = [
   { to: '/battle',      label: 'Fight',   exact: false },
   { to: '/profile',     label: 'Profile', exact: false },
   { to: '/marketplace', label: 'Market',  exact: false },
-  { to: '/leaderboard', label: 'Ranks',   exact: false },
+  { to: '/multiplayer', label: 'Multiplayer', exact: false },
 ]
 
 export default function Navbar() {

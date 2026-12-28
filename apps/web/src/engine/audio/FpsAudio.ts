@@ -1,4 +1,6 @@
 import { spatialize } from './spatial';
+import { STEP_VOICES, stepGain } from './footsteps';
+import type { Surface } from '../fps/surfaces';
 import type { GunShotAudio } from '../combat/GunFeel';
 
 /**
@@ -72,6 +74,9 @@ export interface FpsAudioStats {
   impacts: number;
   reloads: number;
   footsteps: number;
+  remoteSteps: number;
+  /** What the last own footstep landed on. */
+  lastSurface?: Surface;
   unlocked: boolean;
   samples: number; // real gunshot buffers decoded (0 = still on synth fallback)
   zone: string;    // the ambience bed currently loaded
@@ -100,7 +105,7 @@ export class FpsAudio {
   private lz = 0;
   private lyaw = 0;
 
-  private stats_: FpsAudioStats = { shots: 0, impacts: 0, reloads: 0, footsteps: 0, unlocked: false, samples: 0, zone: 'ASHFALL' };
+  private stats_: FpsAudioStats = { shots: 0, impacts: 0, reloads: 0, footsteps: 0, remoteSteps: 0, unlocked: false, samples: 0, zone: 'ASHFALL' };
 
   // Real gunshot samples, decoded into this context's graph.
   private rifle: AudioBuffer[] = [];
@@ -642,23 +647,99 @@ export class FpsAudio {
     });
   }
 
-  /** Own footstep — quiet, centred, low. Scene calls this on a cadence when moving. */
-  footstep(vol = 0.09): void {
+  /**
+   * One boot landing: a low heel thump plus a gritty scuff (grass/gravel crunch)
+   * on top, so it reads as a STEP rather than a muffled tap. Routed through an
+   * optional panner + lowpass for other people's feet.
+   */
+  private step(vol: number, pan: number, lowpass: number, surface: Surface = 'concrete'): void {
     const ctx = this.ctx;
-    if (!ctx) return;
+    if (!ctx || vol <= 0.0005) return;
+    const v = STEP_VOICES[surface] ?? STEP_VOICES.concrete;
     const now = ctx.currentTime;
-    const src = ctx.createBufferSource();
-    src.buffer = this.noise(0.05);
+    const out = ctx.createGain();
+    out.gain.value = vol;
+    const p = ctx.createStereoPanner();
+    p.pan.value = pan;
     const lp = ctx.createBiquadFilter();
     lp.type = 'lowpass';
-    lp.frequency.value = 220 + Math.random() * 90;
-    const g = ctx.createGain();
-    g.gain.setValueAtTime(vol, now);
-    g.gain.exponentialRampToValueAtTime(0.001, now + 0.07);
-    src.connect(lp).connect(g).connect(this.impactBus);
-    src.start(now);
-    src.stop(now + 0.08);
+    lp.frequency.value = lowpass;
+    out.connect(p).connect(lp).connect(this.impactBus);
+
+    // Heel: short low-passed noise burst.
+    const heel = ctx.createBufferSource();
+    heel.buffer = this.noise(v.heel.decay + 0.02);
+    const hl = ctx.createBiquadFilter();
+    hl.type = 'lowpass';
+    hl.frequency.value = v.heel.f * (0.85 + Math.random() * 0.4);
+    const hg = ctx.createGain();
+    hg.gain.setValueAtTime(v.heel.gain, now);
+    hg.gain.exponentialRampToValueAtTime(0.001, now + v.heel.decay + 0.02);
+    heel.connect(hl).connect(hg).connect(out);
+    heel.start(now);
+    heel.stop(now + v.heel.decay + 0.04);
+
+    // Scuff: band-passed noise just after the heel, varied per step.
+    const t = now + 0.012 + Math.random() * 0.012;
+    const burst = (f: number, q: number, gain: number, dur: number, at: number) => {
+      const src = ctx.createBufferSource();
+      src.buffer = this.noise(dur + 0.02);
+      src.playbackRate.value = 0.85 + Math.random() * 0.3;
+      const bp = ctx.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.frequency.value = f;
+      bp.Q.value = q;
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.0001, at);
+      g.gain.exponentialRampToValueAtTime(gain, at + 0.01);
+      g.gain.exponentialRampToValueAtTime(0.001, at + dur);
+      src.connect(bp).connect(g).connect(out);
+      src.start(at);
+      src.stop(at + dur + 0.02);
+    };
+    burst(v.scuff.f * (0.8 + Math.random() * 0.45), v.scuff.q, v.scuff.gain, v.scuff.dur, t);
+    // Gravel: stones shifting under the sole, a beat later.
+    if (v.grit) for (let i = 0; i < 2; i++) burst(3800 + Math.random() * 2400, 2.5, v.grit * (0.6 + Math.random() * 0.4), 0.03, t + 0.025 + i * 0.03 + Math.random() * 0.02);
+    // Ring: boards knock, steel sings, a cobble clacks.
+    if (v.ring) {
+      const detune = 0.94 + Math.random() * 0.12;
+      for (const f of v.ring.f) {
+        const o = ctx.createOscillator();
+        o.type = v.ring.wave;
+        o.frequency.value = f * detune;
+        const g = ctx.createGain();
+        g.gain.setValueAtTime(0.0001, now);
+        g.gain.exponentialRampToValueAtTime(v.ring.gain / v.ring.f.length * 1.6, now + 0.004);
+        g.gain.exponentialRampToValueAtTime(0.0005, now + v.ring.decay);
+        o.connect(g).connect(out);
+        o.start(now);
+        o.stop(now + v.ring.decay + 0.02);
+      }
+    }
+  }
+
+  /** Own footstep: centred and close. Scene calls this on a cadence when moving,
+   *  with what's underfoot (fps/surfaces). */
+  footstep(vol = 0.16, surface: Surface = 'concrete'): void {
+    if (!this.ctx) return;
+    this.step(vol * (0.85 + Math.random() * 0.3), (Math.random() - 0.5) * 0.12, 16000, surface);
     this.stats_.footsteps++;
+    this.stats_.lastSurface = surface;
+  }
+
+  /**
+   * SOMEONE ELSE's footstep at a world point (enemy, teammate, opponent):
+   * panned to their side, quieter and duller with distance and when behind
+   * you, so you hear a runner coming before you see them — and what they're on.
+   */
+  remoteFootstep(x: number, z: number, vol = 0.22, surface: Surface = 'concrete'): void {
+    if (!this.ctx) return;
+    const dist = Math.hypot(x - this.lx, z - this.lz);
+    const g = stepGain(dist);
+    if (g <= 0.004) return;
+    const sp = spatialize(this.lx, this.lz, this.lyaw, x, z);
+    this.step(vol * g * (0.85 + Math.random() * 0.3), sp.pan, Math.min(sp.lowpass, 9000 - dist * 160), surface);
+    this.stats_.remoteSteps++;
   }
 
   /** An ENEMY's shot — the same real rifle crack, but spatialised from their

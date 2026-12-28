@@ -21,6 +21,7 @@ import { Rajdhani } from 'next/font/google';
 import LoadingScreen from '@/components/ui/LoadingScreen';
 import Redirect from '@/components/ui/Redirect';
 import { useFightSupplies } from '@/hooks/useSupplies';
+import { GameLoader } from '@/components/game/GameLoader';
 
 // The tactical HUD face, same as /fight — exposed as a CSS var for the scene.
 const tactical = Rajdhani({
@@ -34,11 +35,8 @@ const ValorScene = dynamic(
   () => retryImport(() => import('@/engine/scene/ValorScene')).then((m) => m.ValorScene),
   {
     ssr: false,
-    loading: () => (
-      <div className="fixed inset-0 bg-black flex items-center justify-center">
-        <div className="text-2xl font-black text-white">LOADING SEASON…</div>
-      </div>
-    ),
+    // The run's GameLoader covers the download and the build.
+    loading: () => <div className="fixed inset-0 bg-black" />,
   }
 );
 
@@ -117,6 +115,13 @@ export default function SeasonalPage() {
 
   // Leaving banks nothing extra: every cleared wave was already saved as it happened,
   // so the board is up to date the moment they walk away.
+  // The loading screen, once per entry into a run (each entry mounts a fresh scene).
+  const [entry, setEntry] = useState(0);
+  useEffect(() => { if (phase === 'run') setEntry((n) => n + 1); }, [phase]);
+  const [readyEntry, setReadyEntry] = useState(0);
+  const [loadedEntry, setLoadedEntry] = useState(0);
+  const onSceneReady = useCallback(() => setReadyEntry(entry), [entry]);
+
   const leave = useCallback(() => { progress.exit(); setPhase('lobby'); void refresh(); }, [refresh, progress]);
 
   // Wait for auth status and playerSynced before redirecting — otherwise a hard
@@ -136,6 +141,7 @@ export default function SeasonalPage() {
       <div className={tactical.variable} style={{ position: 'fixed', inset: 0 }}>
         <ValorScene
           seasonal
+          onReady={onSceneReady}
           endless={{ seed, startWave, onWaveCleared, onDeath }}
           walletAddress={address}
           supplies={fightSupplies.supplies}
@@ -149,6 +155,16 @@ export default function SeasonalPage() {
           fieldKit={fieldKit}
           onExit={leave}
         />
+        {loadedEntry !== entry && (
+          <GameLoader
+            key={entry}
+            mode="seasonal"
+            title={season?.name ?? 'Seasonal Campaign'}
+            subtitle={startWave > 1 ? `Wave ${startWave} · the climb continues` : 'Wave 1 · every wave harder than the last'}
+            ready={readyEntry === entry && entry > 0}
+            onDone={() => setLoadedEntry(entry)}
+          />
+        )}
       </div>
     );
   }

@@ -1,7 +1,7 @@
 'use client';
 
 import dynamic from 'next/dynamic';
-import { Suspense, useCallback, useMemo } from 'react';
+import { Suspense, useCallback, useMemo, useState } from 'react';
 import { useSearchParams, useRouter } from 'next/navigation';
 import { Rajdhani } from 'next/font/google';
 import { useFightRewards } from '@/hooks/useFightRewards';
@@ -9,6 +9,9 @@ import { usePlayerStore } from '@/stores/usePlayerStore';
 import { equippedGunId, equippedSidearmId, equippedAmmoId, equippedAttachments } from '@/lib/guns';
 import { retryImport } from '@/lib/retryImport';
 import { useFightSupplies } from '@/hooks/useSupplies';
+import { GameLoader } from '@/components/game/GameLoader';
+import { CAMPAIGN } from '@/engine/fps/campaign';
+import { zoneShot } from '@/lib/loadingShots';
 
 // The tactical HUD face (see /dev/verb) — exposed as a CSS var for the scene.
 const tactical = Rajdhani({
@@ -25,13 +28,9 @@ const ValorScene = dynamic(
   () => retryImport(() => import('@/engine/scene/ValorScene')).then((m) => m.ValorScene),
   {
     ssr: false,
-    // The game boots into a black scene anyway — keep the transition minimal
-    // (a subtle spinner), not a full branded loading page.
-    loading: () => (
-      <div className="fixed inset-0 bg-black flex items-center justify-center">
-        <div className="w-8 h-8 rounded-full border-2 border-white/15 border-t-cyan-400 animate-spin" />
-      </div>
-    ),
+    // The page's GameLoader covers the download and the build; this is only
+    // what sits under it.
+    loading: () => <div className="fixed inset-0 bg-black" />,
   },
 );
 
@@ -101,9 +100,16 @@ function FightInner() {
     [reportLoss],
   );
 
+  // The loading screen: the op's own zone first, held until the scene has drawn.
+  const [ready, setReady] = useState(false);
+  const [loaderDone, setLoaderDone] = useState(false);
+  const onReady = useCallback(() => setReady(true), []);
+  const op = startMission !== undefined ? CAMPAIGN[startMission] : undefined;
+
   return (
     <div className={tactical.variable} style={{ position: 'fixed', inset: 0 }}>
       <ValorScene
+        onReady={onReady}
         onOpStart={onOpStart}
         onOpCleared={onOpCleared}
         onOpFailed={onOpFailed}
@@ -121,6 +127,16 @@ function FightInner() {
         fieldKit={fieldKit}
         onExit={() => router.push('/battle')}
       />
+      {!loaderDone && (
+        <GameLoader
+          mode="campaign"
+          title={op?.name ?? 'Campaign'}
+          subtitle={op ? `${op.op} · ${op.zone}` : 'Operation briefing'}
+          first={zoneShot(op?.zone)}
+          ready={ready}
+          onDone={() => setLoaderDone(true)}
+        />
+      )}
     </div>
   );
 }

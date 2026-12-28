@@ -1,7 +1,7 @@
 'use client'
 
-import MultiplayerLobbyPage from '@/views/MultiplayerLobbyPage'
+import MultiplayerPage from '@/views/MultiplayerPage'
 
 export default function Page() {
-  return <MultiplayerLobbyPage />
+  return <MultiplayerPage />
 }

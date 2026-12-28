@@ -35,6 +35,8 @@ export const TPP_SHOULDER_ADS = 0.45;
 export const TPP_RAISE = 0.25;
 /** Clearance kept between the camera and any surface. */
 export const TPP_CAM_RADIUS = 0.2;
+/** Indoors the camera comes in by this fraction (2.6 m → ~1.6 m behind you). */
+export const TPP_INDOOR_PULL = 0.38;
 /** Never closer than this (inside the head reads as a glitch). */
 export const TPP_MIN_DIST = 0.45;
 /** How far the aim ray looks for something under the crosshair. */
@@ -71,16 +73,22 @@ function nearestBox(o: Vec3, d: Vec3, boxes: readonly CoverBox[], pad = 0): numb
  */
 export function placeCamera(
   eye: Vec3, fwd: Vec3, right: Vec3, ads: number, boxes: readonly CoverBox[],
+  /** Indoors: `ceiling` caps how high the camera may go (the roof is the limit, so
+   *  it never rises out of the room), and `pull` (0..1) draws it in closer. */
+  room?: { ceiling: number | null; pull: number },
 ): { pos: Vec3; dist: number } {
-  const back = TPP_DIST_HIP + (TPP_DIST_ADS - TPP_DIST_HIP) * ads;
-  const side = TPP_SHOULDER_HIP + (TPP_SHOULDER_ADS - TPP_SHOULDER_HIP) * ads;
+  const closer = 1 - TPP_INDOOR_PULL * (room?.pull ?? 0);
+  const back = (TPP_DIST_HIP + (TPP_DIST_ADS - TPP_DIST_HIP) * ads) * closer;
+  const side = (TPP_SHOULDER_HIP + (TPP_SHOULDER_ADS - TPP_SHOULDER_HIP) * ads) * (1 - 0.3 * (room?.pull ?? 0));
   const want: Vec3 = [
     eye[0] - fwd[0] * back + right[0] * side,
     eye[1] - fwd[1] * back + TPP_RAISE,
     eye[2] - fwd[2] * back + right[2] * side,
   ];
-  // Keep the camera above the floor.
-  want[1] = Math.max(want[1], TPP_CAM_RADIUS + 0.05);
+  // Keep the camera above the floor (the storey's, upstairs) and under the ceiling.
+  const floor = room?.ceiling != null ? Math.max(0, room.ceiling - 2.6) : 0;
+  want[1] = Math.max(want[1], floor + TPP_CAM_RADIUS + 0.05);
+  if (room?.ceiling != null) want[1] = Math.min(want[1], Math.max(eye[1], room.ceiling - TPP_CAM_RADIUS - 0.08));
   const dx = want[0] - eye[0], dy = want[1] - eye[1], dz = want[2] - eye[2];
   const len = Math.hypot(dx, dy, dz) || 1;
   const dir: Vec3 = [dx / len, dy / len, dz / len];

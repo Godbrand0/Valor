@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { FpsSim, FPS_TUNING, type CoverBox, type FpsInput, type Vec3 } from '../FpsSim';
+import { FpsSim, FPS_TUNING, isOverhead, type CoverBox, type FpsInput, type Vec3 } from '../FpsSim';
 import { CAMPAIGN } from '../campaign';
 import { buildChain, entryCap, ROOM_W } from '../endless';
 
@@ -85,10 +85,11 @@ describe('enemies never pass through walls in a live fight', () => {
       const boxes = [...m.walls, ...m.cover];
       const sim = new FpsSim({ gunId: 'sidearm', enemies: m.enemies, cover: boxes, rng: mulberry(3), respawnEnabled: false, bounds: m.bounds });
       sim.setAllActive(true);
-      const { violations, travelled } = runFight(sim, boxes, m.start, 7);
+      // An upstairs floor or a roof is overhead: bodies on the ground walk under it.
+      const { violations, travelled } = runFight(sim, boxes.filter((c) => !isOverhead(c)), m.start, 7);
       expect(violations, violations.join('\n')).toEqual([]);
       expect(travelled, 'enemies must actually move, or this proves nothing').toBeGreaterThan(5);
-    });
+    }, 60_000); // the open-road map checks ~1900 boxes × ~30 enemies × 3000 frames
   }
 
   for (const seed of [1, 42, 9001]) {

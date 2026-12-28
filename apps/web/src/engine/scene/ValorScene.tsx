@@ -28,10 +28,24 @@ import { computeEdgeArrow } from '../verb/threatArrow';
 import { useGunPrototypes, GUN_LENGTH } from './gunModels';
 import { OperatorRig, type OperatorApi } from './OperatorRig';
 import { FieldScenery } from './FieldScenery';
+import { House } from './props/House';
+import { TownScenery } from './TownScenery';
+import { FarmScenery } from './FarmScenery';
+import { PortScenery } from './PortScenery';
+import { PinBeacons } from './PinBeacons';
+import { Minimap, newMapBus, type MapBus, type MapSource } from '../ui/Minimap';
+import { StrideTracker } from '../audio/footsteps';
+import { SurfaceMap } from '../fps/surfaces';
+import { CoverGrid } from '../fps/coverGrid';
+import { ceilingOver, structureFootprint } from '../fps/structures';
+import { GrenadeAimGuide, type GrenadeAimGuideApi } from './GrenadeAimGuide';
+import { ArmorPlateModel, GrenadeModel } from './kitProps';
 import { useShaderWarmup } from './shaderWarmup';
 import { RunStatsCard } from './RunStatsCard';
 import { beaten, loadBests, saveBests, type RunCard } from '../fps/runCard';
 import { FINALE_ID, STORY_OPS } from '../fps/campaign';
+import { FFA_MISSION, FFA_MAX_PLAYERS } from '../fps/ffa';
+import type { FfaEvent, FfaSpawn, FfaWorld } from '@/hooks/useFfaSocket';
 import { CAMPAIGN, CAMPAIGN_KEY, PROGRESS_KEY, ZONE_THEMES, themeForMission, SURVIVAL_MISSION, GAUNTLET_MISSION, ENDLESS_MISSION, SEASONAL_MISSION, survivalWaveCount, survivalWaveHp, gauntletWaveCount, gauntletWaveHp, type Mission } from '../fps/campaign';
 import {
   buildChain, generateRoom, entryCap, spawnPointFor, zForWaveStart, firstRoomOfWave, roomsForWave, ROOM_W,
@@ -45,6 +59,7 @@ import { AIM_DEFAULTS, SENS_MIN, SENS_MAX, SMOOTH_RATE, touchFlickGain, loadAimS
 import { loadSoundSettings, saveSoundSettings, type SoundSettings } from '../audio/soundSettings';
 import { controlStyle, loadControlLayout, saveControlLayout, type ControlLayout } from '../input/controlLayout';
 import { ControlLayoutEditor } from '../ui/ControlLayoutEditor';
+import { DeployCover, useDeployGate } from '../ui/DeployCover';
 import { placeCamera, aimPointInfo, aimDirFromEye, loadCameraView, saveCameraView, type CameraView } from '../camera/thirdPerson';
 import type { MoveDir } from '../animation/AnimationStateMachine';
 import { driveOperatorLocomotion, aimOperatorAlong, localToWorldXZ, worldToLocalFwdRight } from './operatorLocomotion';
@@ -68,7 +83,7 @@ import { HEALTH_BAR_RANGE, HEALTH_BAR_Y, HEALTH_BAR_POOL, healthBarColor, health
  *
  * Controls are KEYBOARD-FIRST (mouse clicks are unreliable for Marvy):
  *   move WASD · look mouse OR arrow keys · FIRE Space · ADS Left-Shift
- *   lean Q/E · crouch C · reload R. Mouse buttons also work as a bonus.
+ *   lean Q/E · crouch C · reload R · sprint double-tap W (hold). Mouse buttons also work.
  */
 
 const EYE_STAND = 1.6;
@@ -77,6 +92,14 @@ const PLAYER_R = 0.35;
 
 const WALK = 3.4;     // m/s base
 const ADS_MOVE = 0.55;
+/** Sprint pace over WALK (3.4 → ~5.4 m/s). Sprinting needs a forward push and drops
+ *  the moment you aim, crouch or shoot, so it's for getting there, not fighting. */
+const SPRINT_MULT = 1.6;
+/** Keyboard sprint: tap W twice inside this window and keep holding it. */
+const SPRINT_DOUBLE_TAP_MS = 300;
+/** Touch auto-run: slide the move finger this far past the stick's top (in stick
+ *  radii from its centre) and the run locks on, hands free. */
+const RUN_LOCK_REACH = 1.75;
 const CROUCH_MOVE = 0.5;
 
 const LOOK_SENS = 0.0010;       // rad per mouse pixel — fine aim (was far too fast)
@@ -580,12 +603,12 @@ const ENDLESS_SHADOW_TEXEL = 44 / 2048;
 /** Where an open field's hills begin: just past its fence (stable per bounds object). */
 // The hills start right at the map's edge, so the ground rising in front of you is the
 // boundary (no fence), and they ring the MAP's centre, which isn't the origin.
-const fieldOutskirtsCache = new WeakMap<object, { inner: number; halfD: number; centerZ: number; halfW: number }>();
-function FIELD_OUTSKIRTS(b: { minX: number; maxX: number; minZ: number; maxZ: number }) {
+const fieldOutskirtsCache = new WeakMap<object, { inner: number; halfD: number; centerZ: number; halfW: number; centerX: number; sea?: 'east' }>();
+function FIELD_OUTSKIRTS(b: { minX: number; maxX: number; minZ: number; maxZ: number }, sea?: 'east') {
   let v = fieldOutskirtsCache.get(b);
   if (!v) {
-    const inner = Math.max(-b.minX, b.maxX) + 1;
-    v = { inner, halfD: (b.maxZ - b.minZ) / 2 + 1, centerZ: (b.minZ + b.maxZ) / 2, halfW: inner + 46 };
+    const inner = (b.maxX - b.minX) / 2 + 1;
+    v = { inner, halfD: (b.maxZ - b.minZ) / 2 + 1, centerZ: (b.minZ + b.maxZ) / 2, halfW: inner + 46, centerX: (b.minX + b.maxX) / 2, sea };
     fieldOutskirtsCache.set(b, v);
   }
   return v;
@@ -698,6 +721,37 @@ export interface CoopOpts {
   /** Host only — fans a wave-clear out to the party over the relay. */
   sendWaveCleared?: (wave: number) => void;
 }
+
+/** Free-for-all (hooks/useFfaSocket): the server is the referee. The scene moves
+ *  your body and reports it, draws everyone else from the server's snapshots,
+ *  turns your rounds into hit claims, and plays out what the server rules. */
+export interface FfaOpts {
+  myId: string;
+  world: React.MutableRefObject<FfaWorld | null>;
+  spawn: React.MutableRefObject<FfaSpawn | null>;
+  names: React.MutableRefObject<Map<string, string>>;
+  drainEvents: () => FfaEvent[];
+  sendState: (s: { x: number; y: number; z: number; dx: number; dy: number; dz: number; crouch: number; feet: number; firing: boolean; slot: number }) => void;
+  sendHit: (h: { target: string; part: string; pellets: number; slot: number }) => void;
+  takeHealth: (id: number) => void;
+  takeWeapon: (id: number, slot: number) => void;
+  applyMedkit: () => void;
+  /** Shared with the page's own HUD: buttons it pressed, and what the scene saw. */
+  ui: React.MutableRefObject<FfaUi>;
+}
+export interface FfaUi {
+  /** Name tags over the other players (the page owns the elements). */
+  tags: (HTMLDivElement | null)[];
+  /** Pressed TAKE (V, or the touch button) / MEDKIT (the touch button; H is read here). */
+  take: boolean;
+  medkit: boolean;
+  /** The gun on the floor within reach, if any: the page prompts for it. */
+  nearWeapon: GunId | null;
+}
+/** Where you face when you land: the middle of the map, where the fight is. */
+const FFA_CENTER: [number, number] = [40, -80];
+/** Bodies drawn for other people: whichever mode needs more. */
+const RIG_POOL = Math.max(4, FFA_MAX_PLAYERS) - 1;
 const REACH_RADIUS = 3.5;
 // A defend hold banks time within a WIDER ring than a reach touch, so you can pull
 // back to adjacent cover to recover and still be "holding the point" — the hold no
@@ -834,9 +888,16 @@ interface Controls {
   swap: boolean;
   /** Touch JUMP button press (edge, consumed each frame). */
   jump: boolean;
+  /** Touch stick pushed to its rim, straight ahead: sprint while held. */
+  sprint: boolean;
+  /** Touch AUTO-RUN: the stick was slid past its top, so the player keeps sprinting
+   *  forward with the thumb off. Touching the stick again ends it. */
+  runLock: boolean;
   /** Touch GRENADE / PLATE button presses (edges, consumed each frame). */
   grenade: boolean;
   plate: boolean;
+  /** Touch GRENADE button held down: aiming the throw (released = thrown). */
+  nadeHold: boolean;
   toggle: Attachment[]; // queued from Settings while paused → toggle each on resume
   // ── Assisted targeting (mobile) ──
   lockCycle: boolean;          // Target button tapped → acquire nearest / cycle to next
@@ -870,7 +931,7 @@ function PerfHud({ hud }: { hud: React.MutableRefObject<Hud> }) {
   return null;
 }
 
-function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, onComplete, carryIn, onDeath, pausedRef, gateRef, accountRank, accountXp, equippedGun, equippedSidearm, onLoadout, equippedAmmo, equippedMods, fieldKit, endlessOpts, coop, supplies, onSupplyUsed }: {
+function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, onComplete, carryIn, onDeath, pausedRef, gateRef, framesRef, accountRank, accountXp, equippedGun, equippedSidearm, onLoadout, equippedAmmo, equippedMods, fieldKit, endlessOpts, coop, ffa, mapBus, supplies, onSupplyUsed }: {
   hud: React.MutableRefObject<Hud>; controls: React.MutableRefObject<Controls>;
   // lowSpec = touch device (drives touch input/aim-assist). lightFx = drop the
   // expensive postprocessing. minimal = the aggressive tier for a struggling
@@ -883,6 +944,8 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
   // (campaign only). Omitted where losses aren't recorded (/dev/verb).
   onDeath?: (stats: { kills: number; headshots: number }) => void;
   pausedRef: React.MutableRefObject<boolean>;
+  /** Bumped every drawn frame (paused or not): the deploy cover lifts off it. */
+  framesRef: React.MutableRefObject<number>;
   // While the server-readiness gate is up (connecting / retry), freeze the sim so the
   // briefing + countdown don't run out behind the overlay and drop you into a live fight.
   gateRef: React.MutableRefObject<boolean>;
@@ -906,11 +969,15 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
   endlessOpts?: EndlessOpts;
   // Co-op Endless (party mode). See `CoopOpts`.
   coop?: CoopOpts;
+  // Free-for-all. See `FfaOpts`.
+  ffa?: FfaOpts;
   supplies?: { plates: number; grenades: number };
   onSupplyUsed?: (kind: 'plate' | 'grenade') => void;
   equippedSidearm?: GunId;
   /** Tells the HUD which weapons this fight carries, for the weapon dock. */
   onLoadout?: (ids: GunId[]) => void;
+  /** The map (ui/Minimap): the frame loop writes where you are; pins come back. */
+  mapBus?: React.MutableRefObject<MapBus>;
 }) {
   const { camera, gl, scene } = useThree();
   // First, so its restore runs before the frame loop below (see shaderWarmup).
@@ -921,7 +988,8 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
   onSupplyUsedRef.current = onSupplyUsed;
   // A co-op teammate's own sim has no real enemies (the host's does), so a grenade
   // or plate there would do nothing and still cost them: host / solo only.
-  const kitEnabled = !coop || coop.isHost;
+  // Free-for-all has no plates or grenades: health packs are the server's.
+  const kitEnabled = (!coop || coop.isHost) && !ffa;
   /** Whether this fight has its bought supplies yet. */
   const suppliesLoaded = useRef(false);
 
@@ -969,9 +1037,26 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
     () => [...mission.walls, ...mission.cover, ...dressingColliders(DRESSING)],
     [mission, DRESSING],
   );
+  // Broadphase over the colliders: per-frame rays and movement test only what's near
+  // (a map with a town in it has ~2000 boxes). See fps/coverGrid.
+  const grid = useMemo(() => new CoverGrid(), []);
+  const near = (x: number, z: number, r: number) => grid.sync(COLLIDERS).rect(x - r, x + r, z - r, z + r);
+  const along = (o: Vec3, d: Vec3, t: number) => grid.sync(COLLIDERS).ray(o, d, t);
   const theme = themeForMission(mission);
   /** An open-country op (no compound): see scene/FieldScenery. */
   const isField = mission.terrain === 'field';
+  // The floor of every building: grass and clutter stay out of it.
+  const clearings = useMemo(() => [
+    ...(mission.structures ?? []).map((st) => structureFootprint(st, 0.3)),
+    ...(mission.town?.clearings ?? []),
+    ...(mission.farm?.clearings ?? []),
+    ...(mission.port?.clearings ?? []),
+  ], [mission]);
+  /** What's underfoot anywhere on the map: footsteps change voice with it. */
+  const surfaceMap = useMemo(() => new SurfaceMap({
+    structures: mission.structures, cover: mission.cover, town: mission.town, farm: mission.farm, port: mission.port,
+    field: mission.terrain === 'field' ? mission.field : undefined,
+  }), [mission]);
   /** The player's ground position, read each frame by the field's grass window. */
   const viewPosOf = useCallback(() => ({ x: pos.current.x, z: pos.current.z }), []); // eslint-disable-line react-hooks/exhaustive-deps
   const outskirtsStyle: OutskirtsStyle = isField ? 'field'
@@ -1082,6 +1167,8 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
       // Out in the open a squad that can see you doesn't wait for the objective.
       alertBySight: mission.terrain === 'field',
       supplies: kitEnabled ? suppliesAtStart.current : undefined,
+      // Kit lying in the level (plates in a house).
+      pickups: kitEnabled ? mission.pickups : undefined,
     });
     // Cleared the last op and deployed straight into this one: you're still
     // wearing your plates. (Was: every op started at 0 armor, which read as a reset.)
@@ -1146,8 +1233,17 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
   const adsCur = useRef(0);
   const leanCur = useRef(0);
   const crouchCur = useRef(0);
+  /** 0..1 eased sprint amount (speed, bob, FOV all scale with it). */
+  const sprintCur = useRef(0);
+  /** Keyboard sprint: W was double-tapped and is still held. */
+  const sprintKey = useRef(false);
+  const lastWDown = useRef(0);
   const bobPhase = useRef(0);
   const footstepAt = useRef(0);
+  const steps = useRef(new StrideTracker());
+  /** 0 outdoors → 1 under a roof, eased: how far the TPP camera has drawn in. */
+  const indoorK = useRef(0);
+  const lastCeiling = useRef(2.8);
   const swayT = useRef(0); // bodycam handheld drift (slice 7)
 
   // ── Slice 7 surfaces: Poly Haven CC0 PBR. The `repeat` passed here no longer
@@ -1335,7 +1431,7 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
    * ENDED (Seasonal submits the score on it) — neither is true of a death you got
    * back up from. Only the final one counts.
    */
-  const REFILLS = survival ? 0 : endless ? 2 : 1;
+  const REFILLS = survival || ffa ? 0 : endless ? 2 : 1;
   const refills = useRef(REFILLS);
   /** Sim-time at which a downed player stands back up; 0 = no revive pending. */
   const reviveAt = useRef(0);
@@ -1350,7 +1446,7 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
   const shoveZ = useRef(0);
   // mission flow (slice 4)
   const objective = useRef(0);
-  const briefingUntil = useRef(3.5);
+  const briefingUntil = useRef(ffa ? 0 : 3.5);
   const completeAt = useRef(-99);
   // varied objectives (A2): defend hold timer + reinforcement cadence
   const holdProgress = useRef(0);       // sim-seconds held on a defend point
@@ -1394,7 +1490,11 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
   const wantSlot = useRef<number | null>(null); // 1/2 keys pick a slot
   const wantSwap = useRef(false);       // the swap key cycles
   const wantJump = useRef(false);       // the jump key (edge, consumed each frame)
-  const wantGrenade = useRef(false);    // G: throw a grenade (edge)
+  const wantGrenade = useRef(false);    // a one-tap throw (desktop dock card, probes) — edge
+  /** Hold-to-throw: G or the touch GRENADE button is down, showing the arc. Letting
+   *  go throws along wherever you are looking by then. */
+  const nadeAiming = useRef(false);
+  const aimGuide = useRef<GrenadeAimGuideApi>(null);
   const wantPlate = useRef(false);      // H: fit an armor plate (edge)
   /** Explosion flash: until when it shows, and where. */
   const boomUntil = useRef(0);
@@ -1484,8 +1584,8 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
   const aimPt = useMemo(() => new THREE.Vector3(), []);
   const aimingAtEnemy = useRef(false); // crosshair reticle turns green while true
   const teammateRigApis = useRef<Array<OperatorApi | null>>([]);
-  const teammateStepDist = useRef<number[]>(Array.from({ length: MAX_PARTY_SIZE - 1 }, () => 0));
-  const teammateStepPos = useRef<[number, number][]>(Array.from({ length: MAX_PARTY_SIZE - 1 }, () => [0, 0]));
+  const teammateStepDist = useRef<number[]>(Array.from({ length: RIG_POOL }, () => 0));
+  const teammateStepPos = useRef<[number, number][]>(Array.from({ length: RIG_POOL }, () => [0, 0]));
   /** Host only — per-teammate remote-fire cooldown, wallet -> sim.time. */
   const teammateNextShotAt = useRef<Map<string, number>>(new Map());
   // Smooth teammate rendering: per-teammate report buffer (keyed by wallet, or
@@ -1551,7 +1651,8 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
   // never preloaded for this session, and the Suspense around FpsWorld has
   // fallback={null} — a blank canvas mid-fight. The sim's own loadout already
   // ignores the change, so the meshes must too.
-  const [CARRIED] = useState(() => Array.from(new Set(LOADOUT)));
+  // Free-for-all: any gun can come off the floor into your hands, so all of them.
+  const [CARRIED] = useState(() => ffa ? Array.from(new Set([...LOADOUT, ...(Object.keys(GUN_CATALOG) as GunId[])])) : Array.from(new Set(LOADOUT)));
   const gunProtos = useGunPrototypes(CARRIED);
   const gunMeshes = useMemo(() => {
     const out: Partial<Record<GunId, THREE.Group>> = {};
@@ -1664,13 +1765,20 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
       if (!onControl && ['Space', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Tab'].includes(e.code)) e.preventDefault();
       if (e.repeat) return;
       keys.current.add(e.code);
+      if (e.code === 'KeyW') {
+        // Double-tap W to sprint (Shift is already aim-down-sights, and Ctrl+W would
+        // close the tab). The sprint lasts as long as W stays held.
+        const now = performance.now();
+        sprintKey.current = now - lastWDown.current < SPRINT_DOUBLE_TAP_MS;
+        lastWDown.current = now;
+      }
       if (e.code === 'KeyR') wantReload.current = true;
       if (e.code === 'KeyB') cycleFireMode.current = true; // toggle semi/burst/auto
       if (e.code === 'Digit1') wantSlot.current = 0;       // primary
       if (e.code === 'Digit2') wantSlot.current = 1;       // sidearm slot
       if (e.code === 'KeyX') wantSwap.current = true;      // swap to the other weapon
       if (e.code === 'KeyZ' && !e.repeat) wantJump.current = true; // jump (Space already fires)
-      if (e.code === 'KeyG' && !e.repeat) wantGrenade.current = true; // throw a grenade
+      // G is held (read each frame): hold to aim the arc, let go to throw.
       if (e.code === 'KeyH' && !e.repeat) wantPlate.current = true;   // fit an armor plate
       if (e.code === 'KeyN') wantToggle.current = 'nvg';   // night vision
       if (e.code === 'KeyF') wantToggle.current = 'light'; // flashlight
@@ -1682,7 +1790,10 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
       // included) without needing a click. Guarded, so headless never throws.
       wantLock();
     };
-    const up = (e: KeyboardEvent) => keys.current.delete(e.code);
+    const up = (e: KeyboardEvent) => {
+      keys.current.delete(e.code);
+      if (e.code === 'KeyW') sprintKey.current = false;
+    };
     const mdown = (e: MouseEvent) => { mouseBtn.current.add(e.button); audio.unlock(); wantLock(); };
     const mup = (e: MouseEvent) => mouseBtn.current.delete(e.button);
     const move = (e: MouseEvent) => {
@@ -1784,7 +1895,8 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
         kills: sim.snapshot().stats.kills,
       };
     };
-    w.__valorWarp = (x: number, z: number) => { pos.current.set(x, EYE_STAND, z); jumpState.current = initialJumpState(); feetVis.current = 0; };
+    w.__valorWarp = (x: number, z: number, feet = 0) => { pos.current.set(x, EYE_STAND, z); jumpState.current = { ...initialJumpState(), feetY: feet }; feetVis.current = feet; }; // feet: a storey's floor height
+    w.__valorLook = (y: number, p = 0) => { yaw.current = y; pitch.current = p; }; // probe: look somewhere
     w.__valorJump = () => { wantJump.current = true; };
     w.__valorGiveKit = (plates: number, grenades: number) => sim.setSupplies(plates, grenades); // headless: stock the pouch
     w.__valorThrow = () => { wantGrenade.current = true; };
@@ -1887,7 +1999,7 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
     };
     return () => {
       delete w.__valorState; delete w.__valorKillAll; delete w.__valorKillRoom; delete w.__valorKillPlayer; delete w.__valorAim; delete w.__valorAudio;
-      delete w.__valorMission; delete w.__valorEndless; delete w.__valorWarp; delete w.__valorSkipBriefing;
+      delete w.__valorMission; delete w.__valorEndless; delete w.__valorWarp; delete w.__valorLook; delete w.__valorSkipBriefing;
       delete w.__valorXp; delete w.__valorSetXp; delete w.__valorStory; delete w.__valorVo; delete w.__valorRig; delete w.__valorBody; delete w.__valorSelfRig; delete w.__valorPlayer; delete w.__valorColliders; delete w.__valorCam; delete w.__valorStagger; delete w.__valorHurtBoss; delete w.__valorWakeRoom; delete w.__valorSwitch; delete w.__valorFire; delete w.__valorToggle;
       delete w.__valorRevive; delete w.__valorResupply; delete w.__valorWaveSkip; delete w.__valorPerf;
     };
@@ -1989,6 +2101,7 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
   }, [supplies, sim, kitEnabled]);
 
   useFrame((frame, rawDt) => {
+    framesRef.current++;
     // Paused for the Operations board, or frozen behind the server-readiness gate:
     // freeze the sim + drop any held input so nothing carries through the menu/overlay.
     if (pausedRef.current || gateRef.current) { keys.current.clear(); mouseBtn.current.clear(); return; }
@@ -2165,7 +2278,7 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
         const dir: Vec3 = [dx / len, dyC / len, dz / len];
         const from: Vec3 = [px, eyeApprox, pz];
         let occluded = false;
-        for (const c of COLLIDERS) {
+        for (const c of along(from, dir, len)) {
           const tc = rayAABB(from, dir, aabbOfCover(c));
           if (tc !== null && tc < len - 0.5) { occluded = true; break; }
         }
@@ -2187,11 +2300,24 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
     pitch.current = Math.max(-PITCH_LIMIT, Math.min(PITCH_LIMIT, pitch.current));
 
     // ── Movement (camera-relative on the ground plane; keyboard + touch stick) ──
-    const mf = Math.max(-1, Math.min(1, (held('KeyW') ? 1 : 0) - (held('KeyS') ? 1 : 0) + ct.moveY));
-    const ms = Math.max(-1, Math.min(1, (held('KeyD') ? 1 : 0) - (held('KeyA') ? 1 : 0) + ct.moveX));
+    // Auto-run ends with the run (death) and never carries into a respawn.
+    if (!sim.playerAlive) { ct.runLock = false; ct.sprint = false; sprintKey.current = false; }
+    // Free-for-all: the dead wait for the drop, they don't walk.
+    const ffaDead = !!ffa && !sim.playerAlive;
+    const mf = ffaDead ? 0 : ct.runLock ? 1 : Math.max(-1, Math.min(1, (held('KeyW') ? 1 : 0) - (held('KeyS') ? 1 : 0) + ct.moveY));
+    const ms = ffaDead ? 0 : Math.max(-1, Math.min(1, (held('KeyD') ? 1 : 0) - (held('KeyA') ? 1 : 0) + ct.moveX));
     const moving = Math.abs(mf) > 0.02 || Math.abs(ms) > 0.02;
+    // Sprint: asked for (double-tap W, stick at its rim, or auto-run), heading mostly
+    // forward, and not doing anything a sprint can't: aiming, crouching or shooting.
+    // Shooting just drops you to a walk; auto-run picks the sprint back up after.
+    const shooting = held('Space') || mouseBtn.current.has(0) || ct.fire;
+    const sprintWant = (sprintKey.current || ct.sprint || ct.runLock)
+      && mf > 0.5 && Math.abs(ms) < mf && adsWant === 0 && crouchWant === 0 && !shooting && !nadeAiming.current ? 1 : 0;
+    // Quick to stop (so a shot is never late), a touch slower to wind up.
+    sprintCur.current += (sprintWant - sprintCur.current) * Math.min(1, dt * (sprintWant ? 6 : 14));
     // The gun's weight sets your pace: a pistol keeps you quick, an LMG slows you.
-    let speed = WALK * gunHandling(sim.gun).moveMult * (1 - 0.45 * adsCur.current) * (1 - (1 - CROUCH_MOVE) * crouchCur.current);
+    let speed = WALK * gunHandling(sim.gun).moveMult * (1 - 0.45 * adsCur.current) * (1 - (1 - CROUCH_MOVE) * crouchCur.current)
+      * (1 + (SPRINT_MULT - 1) * sprintCur.current);
     if (adsCur.current > 0.5) speed = Math.min(speed, WALK * ADS_MOVE);
     const sinY = Math.sin(yaw.current), cosY = Math.cos(yaw.current);
     const [dx, dz] = localToWorldXZ(yaw.current, mf, ms);
@@ -2202,18 +2328,20 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
     let nz = pos.current.z + (climbing ? 0 : dz * speed * dt);
     // Only what stands taller than your feet (plus a step) is a wall: on top of a
     // crate you walk across it and off its edge (see fps/jump).
-    const solid = solidBoxesFor(js.feetY, COLLIDERS);
+    const local = near(pos.current.x, pos.current.z, 3);
+    const solid = solidBoxesFor(js.feetY, local);
     if (!climbing) ({ x: nx, z: nz } = clampAndSlide(pos.current.x, pos.current.z, nx, nz, solid));
     pos.current.x = nx; pos.current.z = nz;
     {
       const jumpPress = (wantJump.current || ct.jump) && sim.playerAlive;
       wantJump.current = false; ct.jump = false;
-      const jr = stepJump(js, dt, nx, nz, COLLIDERS, jumpPress, moving);
+      const jr = stepJump(js, dt, nx, nz, local, jumpPress, moving);
       if (jr.pos) { pos.current.x = jr.pos.x; pos.current.z = jr.pos.z; }
-      if (jr.jumped) audio.footstep();
-      if (jr.mantled) audio.footstep();          // boots scuffing the face as you catch it
+      const under = () => surfaceMap.at(pos.current.x, pos.current.z, js.feetY);
+      if (jr.jumped) audio.footstep(0.16, under());
+      if (jr.mantled) audio.footstep(0.16, under()); // boots scuffing the face as you catch it
       if (jr.landed || jr.climbed) {
-        audio.footstep();
+        audio.footstep(0.16, under());
         // Landing weight: the view dips and nods, harder the faster you came down.
         const hard = jr.climbed ? 0.6 : jr.fallSpeed;
         landDip.current = Math.min(0.14, hard * 0.018);
@@ -2235,9 +2363,10 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
       vmAirY.current += (vmTarget - vmAirY.current) * (1 - Math.exp(-dt * 14));
       airAmt.current = js.grounded || js.mantle ? 0 : 1;
     }
-    if (moving) bobPhase.current += dt * (adsCur.current > 0.5 ? 6 : 9);
-    if (moving && sim.time - footstepAt.current > (adsCur.current > 0.5 ? 0.62 : 0.42)) {
-      audio.footstep();
+    if (moving) bobPhase.current += dt * (adsCur.current > 0.5 ? 6 : 9) * (1 + 0.45 * sprintCur.current);
+    if (moving && sim.time - footstepAt.current > (adsCur.current > 0.5 ? 0.62 : 0.42 - 0.13 * sprintCur.current)) {
+      // Heavier when running, softer creeping in a crouch.
+      audio.footstep((0.15 + 0.07 * sprintCur.current) * (1 - 0.45 * crouchCur.current), surfaceMap.at(pos.current.x, pos.current.z, js.feetY));
       footstepAt.current = sim.time;
       // Your own boot lifting the ash. Behind and below the eye, so it puffs out
       // around your feet at the edge of frame instead of in the middle of your view.
@@ -2293,7 +2422,13 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
       cam.updateMatrixWorld();
       cam.getWorldDirection(fwd);
       const eyeA: Vec3 = [eyeV.x, eyeV.y, eyeV.z];
-      const placed = placeCamera(eyeA, [fwd.x, fwd.y, fwd.z], [cosY, 0, -sinY], adsCur.current, COLLIDERS);
+      // Under a roof the roof is the limit: the camera stays in the room with you and
+      // comes in closer; out in the open it eases back to its full distance.
+      const ceiling = mission.structures ? ceilingOver(mission.structures, eyeV.x, eyeV.z, eyeV.y) : null;
+      indoorK.current += ((ceiling !== null ? 1 : 0) - indoorK.current) * Math.min(1, dt * 5);
+      if (ceiling !== null) lastCeiling.current = ceiling;
+      const room = indoorK.current > 0.01 ? { ceiling: ceiling ?? (indoorK.current > 0.5 ? lastCeiling.current : null), pull: indoorK.current } : undefined;
+      const placed = placeCamera(eyeA, [fwd.x, fwd.y, fwd.z], [cosY, 0, -sinY], adsCur.current, near(eyeV.x, eyeV.z, 4), room);
       const d = camDist.current > placed.dist ? placed.dist : Math.min(placed.dist, camDist.current + dt * 6);
       camDist.current = d;
       const k = placed.dist > 1e-6 ? d / placed.dist : 0;
@@ -2393,7 +2528,7 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
       const gco: Vec3 = [eyeV.x, eyeV.y, eyeV.z];
       const gcd: Vec3 = [fwd.x, fwd.y, fwd.z];
       let wallAhead = Infinity;
-      for (const c of COLLIDERS) {
+      for (const c of along(gco, gcd, 3)) {
         const tc = rayAABB(gco, gcd, aabbOfCover(c));
         if (tc !== null && tc < wallAhead) wallAhead = tc;
       }
@@ -2487,13 +2622,13 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
     {
       const enemies = sim.getEnemies().map((e) => ({ x: e.x, z: e.z, alive: e.alive }));
       if (tpp) {
-        const hit = aimPointInfo([cam.position.x, cam.position.y, cam.position.z], shotDir, [eyeV.x, eyeV.y, eyeV.z], COLLIDERS, enemies);
+        const hit = aimPointInfo([cam.position.x, cam.position.y, cam.position.z], shotDir, [eyeV.x, eyeV.y, eyeV.z], along([cam.position.x, cam.position.y, cam.position.z], shotDir, 85), enemies);
         aimPt.set(hit.point[0], hit.point[1], hit.point[2]);
         shotDir = aimDirFromEye([eyeV.x, eyeV.y, eyeV.z], hit.point, shotDir);
         aimingAtEnemy.current = hit.hitEnemy;
       } else {
         // First person: the crosshair ray starts at the eye, same point the shot fires from.
-        const hit = aimPointInfo([eyeV.x, eyeV.y, eyeV.z], shotDir, [eyeV.x, eyeV.y, eyeV.z], COLLIDERS, enemies);
+        const hit = aimPointInfo([eyeV.x, eyeV.y, eyeV.z], shotDir, [eyeV.x, eyeV.y, eyeV.z], along([eyeV.x, eyeV.y, eyeV.z], shotDir, 85), enemies);
         aimingAtEnemy.current = hit.hitEnemy;
       }
     }
@@ -2512,7 +2647,8 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
     nvgAmt.current += (((sim.hasAttachment('nvg') && !blackout) ? 1 : 0) - nvgAmt.current) * Math.min(1, dt * 8);
     gl.toneMappingExposure = 1.32 + nvgAmt.current * 1.7; // brighter base; NVG lifts further
     // Optic deepens the ADS zoom (narrower FOV); no optic = a gentler aim zoom.
-    const fovTarget = THREE.MathUtils.lerp(55, sim.hasAttachment('optic') ? 30 : 45, adsCur.current);
+    // A sprint widens the view a little, which sells the speed more than the number does.
+    const fovTarget = THREE.MathUtils.lerp(55 + 6 * sprintCur.current, sim.hasAttachment('optic') ? 30 : 45, adsCur.current);
     if (Math.abs(cam.fov - fovTarget) > 0.02) { cam.fov = fovTarget; cam.updateProjectionMatrix(); }
     // Flashlight: a forward cone from the muzzle line.
     flashLight.intensity += ((sim.hasAttachment('light') ? 7 : 0) - flashLight.intensity) * Math.min(1, dt * 10);
@@ -2527,7 +2663,7 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
       let d: Vec3 = [fwd.x, fwd.y, fwd.z];
       if (tpp) { tmp2.copy(aimPt).sub(mp); if (tmp2.lengthSq() > 1e-4) { tmp2.normalize(); d = [tmp2.x, tmp2.y, tmp2.z]; } }
       let t = 50;
-      for (const c of COLLIDERS) { const tc = rayAABB(o, d, aabbOfCover(c)); if (tc !== null && tc < t) t = tc; }
+      for (const c of along(o, d, 50)) { const tc = rayAABB(o, d, aabbOfCover(c)); if (tc !== null && tc < t) t = tc; }
       if (d[1] < -1e-3) { const tf = -mp.y / d[1]; if (tf > 0 && tf < t) t = tf; } // floor
       tmp2.copy(mp).add(tmp.set(d[0], d[1], d[2]).multiplyScalar(t));
       const pa = laserLine.geometry.attributes.position as THREE.BufferAttribute;
@@ -2553,25 +2689,43 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
     if (wantToggle.current) { sim.toggleAttachment(wantToggle.current); wantToggle.current = null; }
     if (ct.toggle.length) { for (const a of ct.toggle) sim.toggleAttachment(a); ct.toggle = []; }
     cam.getWorldDirection(fwd);
+    // ── Grenade: hold to aim, release to throw ──
+    // While G / the GRENADE button is held the arc and the blast ring show where it
+    // will go off, and looking around steers it. Releasing throws; nothing leaves
+    // the hand before that.
+    const nadeHeld = kitEnabled && (held('KeyG') || ct.nadeHold) && sim.playerAlive && sim.grenades > 0 && !jumpState.current.mantle;
+    const nadeRaw: Vec3 = tpp ? shotDir : [fwd.x, fwd.y, fwd.z];
+    const nadeLen = Math.hypot(nadeRaw[0], nadeRaw[1], nadeRaw[2]) || 1;
+    const nadeDir: Vec3 = [nadeRaw[0] / nadeLen, nadeRaw[1] / nadeLen, nadeRaw[2] / nadeLen];
+    const nadeEye: Vec3 = [eyeV.x, eyeV.y, eyeV.z];
+    if (nadeHeld) aimGuide.current?.show(nadeEye, nadeDir, sim.getCover());
+    else if (nadeAiming.current) aimGuide.current?.hide();
+    const nadeRelease = nadeAiming.current && !nadeHeld;
+    nadeAiming.current = nadeHeld;
     const input: FpsInput = {
       // Hands on a ledge can't fire.
-      firing: (held('Space') || mouseBtn.current.has(0) || ct.fire) && !jumpState.current.mantle,
+      firing: (held('Space') || mouseBtn.current.has(0) || ct.fire) && !jumpState.current.mantle && !ffaDead,
       wantReload: wantReload.current,
       // Always from the EYE. In first person that IS the camera; in third person
       // the camera is behind you, and firing from it would let you shoot from a
       // spot your soldier cannot see from.
       origin: [eyeV.x, eyeV.y, eyeV.z] as Vec3,
-      dir: tpp ? shotDir : [fwd.x, fwd.y, fwd.z] as Vec3,
+      // A grenade leaves along the same line its arc was drawn from.
+      dir: nadeRelease ? nadeDir : tpp ? shotDir : [fwd.x, fwd.y, fwd.z] as Vec3,
       adsFactor: adsCur.current,
       moving,
       crouched: crouchCur.current > 0.5,
       airborne: !jumpState.current.grounded,
-      wantGrenade: kitEnabled && (wantGrenade.current || ct.grenade) && !jumpState.current.mantle,
+      wantGrenade: kitEnabled && (nadeRelease || wantGrenade.current || ct.grenade) && !jumpState.current.mantle,
       wantPlate: kitEnabled && (wantPlate.current || ct.plate),
     };
+    // Free-for-all: the plate key (H) uses a medkit instead.
+    const ffaMedkit = !!ffa && (wantPlate.current || ct.plate);
     wantReload.current = false;
     wantGrenade.current = false; ct.grenade = false;
     wantPlate.current = false; ct.plate = false;
+
+    if (ffa) ffaBeforeStep(input, ffaMedkit);
 
     // ── Co-op Endless (party mode) ──
     if (coop?.isHost) {
@@ -2661,6 +2815,16 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
         } else if (ev.kind === 'wall') {
           audio.impact('wall', ev.point);
         }
+      } else if (ev.kind === 'rivalHit') {
+        // Free-for-all: your round found another player. Show it now; the server
+        // decides what it did (and says so with a `hit_ok`).
+        muzzleRef.current.getWorldPosition(tmp2);
+        spawnBeam(tmp2, ev.point, false);
+        spawnFleshImpact(ev.point, tmp2);
+        audio.impact('flesh', ev.point);
+        audio.hitmarker(false);
+        flashHitmarker(false, ev.part === 'head');
+        ffa?.sendHit({ target: ev.id, part: ev.part, pellets: ev.pellets, slot: ev.slot });
       } else if (ev.kind === 'attachment') {
         audio.reloadEnd();          // a soft toggle click
       } else if (ev.kind === 'weaponSwitch') {
@@ -2842,6 +3006,13 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
       ? (coop.latestHostSnapshot?.current?.enemies ?? [])
       : snap.enemies;
 
+    // Other people's footsteps, spatialised: every moving enemy (and, below, every
+    // co-op teammate) patters from where they are, faint far off, loud up close.
+    steps.current.begin();
+    for (const e of liveEnemies) {
+      if (e.alive && steps.current.feed(`e${e.id}`, e.x, e.z)) audio.remoteFootstep(e.x, e.z, 0.22, surfaceMap.at(e.x, e.z));
+    }
+
     // Co-op non-host: this client's own playerHp/playerAlive is a LIE —
     // nothing ever damages an enemy-less local sim, so the real truth lives
     // in the host's broadcast combatants entry instead. `effectiveSnap` is
@@ -2881,26 +3052,39 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
     // broadcast, which covers the host itself (hostPos, since the host is
     // never a combatant of its own sim) plus every OTHER non-host teammate
     // (combatants, with this client's own wallet excluded). ──
-    if (coop) {
+    if (coop || ffa) {
       // Who to draw, keyed so each keeps its own smoothing buffer: on the host,
       // every teammate from their input reports; elsewhere, the host plus every
       // other teammate from the host's broadcast. Each report object is new per
       // message, so a changed identity = a fresh sample to buffer.
       const nowS = performance.now() / 1000;
       const seen: Array<{ id: string; src: unknown; x: number; z: number; pose: CoopPose; alive: boolean }> = [];
-      if (coop.isHost) {
-        for (const [wallet, peer] of coop.latestPeerInputs?.current ?? []) {
+      if (ffa) {
+        // Free-for-all: everyone else, from the server's snapshot, in a stable
+        // order so each keeps the same body from frame to frame.
+        const w = ffa.world.current;
+        if (w) {
+          for (const b of w.players) {
+            if (b.id === ffa.myId) continue;
+            seen.push({ id: b.id, src: w, x: b.x, z: b.z, alive: b.al,
+              pose: { dirX: b.dx, dirY: b.dy, dirZ: b.dz, firing: b.fi, crouch: b.c, feet: b.f } });
+          }
+          seen.sort((a, b) => (a.id < b.id ? -1 : 1));
+        }
+        for (const id of ffaDrawn.current.keys()) if (!seen.some((m) => m.id === id)) ffaDrawn.current.delete(id);
+      } else if (coop!.isHost) {
+        for (const [wallet, peer] of coop!.latestPeerInputs?.current ?? []) {
           const c = sim.getCombatant(wallet);
           seen.push({ id: wallet, src: peer, x: peer.x, z: peer.z, alive: c?.alive ?? true,
             pose: { dirX: peer.dirX, dirY: peer.dirY, dirZ: peer.dirZ, firing: !!peer.firing, crouch: peer.crouch ?? 0, feet: feetFromEye(peer.y, peer.crouch ?? 0) } });
         }
       } else {
-        const hostSnap = coop.latestHostSnapshot?.current;
+        const hostSnap = coop!.latestHostSnapshot?.current;
         if (hostSnap) {
           const noPose: CoopPose = { dirX: 0, dirY: 0, dirZ: -1, firing: false, crouch: 0 };
           seen.push({ id: 'host', src: hostSnap, x: hostSnap.hostPos.x, z: hostSnap.hostPos.z, alive: hostSnap.playerAlive, pose: hostSnap.hostPose ?? noPose });
           for (const [wallet, c] of Object.entries(hostSnap.combatants)) {
-            if (wallet === coop.myWallet) continue;
+            if (wallet === coop!.myWallet) continue;
             seen.push({ id: wallet, src: hostSnap, x: c.x, z: c.z, alive: c.alive, pose: hostSnap.poses?.[wallet] ?? noPose });
           }
         }
@@ -2910,7 +3094,7 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
         const g = teammateRefs.current[i];
         if (!g) continue;
         const mate = seen[i];
-        if (!mate) { g.visible = false; continue; }
+        if (!mate) { g.visible = false; if (ffa) placeFfaTag(i, null, 0, 0, 0, false, frame.camera, frame.size); continue; }
         g.visible = true;
 
         // Buffer a new report.
@@ -2918,6 +3102,10 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
         if (!buf) { buf = []; mateBuf.current.set(mate.id, buf); }
         if (mateLast.current.get(mate.id) !== mate.src) {
           mateLast.current.set(mate.id, mate.src);
+          // A jump across the map is a respawn, not a sprint: start over there
+          // instead of sliding through the scenery to get to it.
+          const last = buf[buf.length - 1];
+          if (last && Math.hypot(mate.x - last.x, mate.z - last.z) > 8) buf.length = 0;
           buf.push({ t: nowS, x: mate.x, z: mate.z, pose: mate.pose, alive: mate.alive });
           if (buf.length > 24) buf.shift();
         }
@@ -2937,6 +3125,10 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
         // Jumps and crate-tops travel with them, blended like their position.
         const rf = (a.pose.feet ?? 0) + ((b.pose.feet ?? 0) - (a.pose.feet ?? 0)) * f;
         g.position.set(rx, rf, rz);
+        if (ffa) {
+          ffaDrawn.current.set(mate.id, { x: rx, z: rz, feet: rf, crouch: pose.crouch, alive: b.alive });
+          placeFfaTag(i, mate.id, rx, rf, rz, b.alive, frame.camera, frame.size);
+        }
 
         // Facing = where they aim (the rig faces +Z at rotation 0).
         const flat = Math.hypot(pose.dirX, pose.dirZ);
@@ -2953,6 +3145,7 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
           v.z += ((rz - v.pz) / dt - v.z) * k;
         }
         v.px = rx; v.pz = rz;
+        if (b.alive && steps.current.feed(`m${mate.id}`, rx, rz)) audio.remoteFootstep(rx, rz, 0.22, surfaceMap.at(rx, rz));
         const speed = Math.hypot(v.x, v.z);
 
         const rig = teammateRigApis.current[i];
@@ -2998,12 +3191,13 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
           const dir: Vec3 = [pose.dirX / dirLen, pose.dirY / dirLen, pose.dirZ / dirLen];
           const origin: Vec3 = [rx + dir[0] * 0.6, eyeY - 0.15, rz + dir[2] * 0.6];
           const targets = liveEnemies.map((e) => ({ x: e.x, z: e.z, alive: e.alive }));
-          const hit = aimPointInfo(origin, dir, origin, sim.getCover(), targets);
+          const hit = aimPointInfo(origin, dir, origin, along(origin, dir, 85), targets);
           spawnBeam(tmp2.set(origin[0], origin[1], origin[2]), hit.point, false);
           audio.enemyShot([rx, eyeY, rz]);
         }
       }
     }
+    steps.current.end();
     // Endless maps a live, changing enemy list onto a fixed rig pool, so any slot past
     // the current count is parked out of sight — otherwise a pruned room's bodies stay
     // frozen on screen as ghosts.
@@ -3107,7 +3301,12 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
 
     // ── dropped plates / grenades on the floor, grenades in flight, the blast ──
     {
-      const drops = snap.drops;
+      // A town full of placed plates outnumbers the pool: draw the nearest ones.
+      let drops = snap.drops;
+      if (drops.length > DROP_POOL) {
+        const px = pos.current.x, pz = pos.current.z;
+        drops = [...drops].sort((a, b) => ((a.x - px) ** 2 + (a.z - pz) ** 2) - ((b.x - px) ** 2 + (b.z - pz) ** 2));
+      }
       for (let i = 0; i < DROP_POOL; i++) {
         const g = dropRefs.current[i];
         if (!g) continue;
@@ -3115,7 +3314,7 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
         if (!d) { g.visible = false; continue; }
         g.visible = true;
         // Bob and turn, so a drop catches the eye on a busy floor.
-        g.position.set(d.x, 0.22 + Math.sin(now * 3 + d.id) * 0.05, d.z);
+        g.position.set(d.x, (d.y ?? 0) + 0.22 + Math.sin(now * 3 + d.id) * 0.05, d.z);
         g.rotation.set(0, now * 1.6 + d.id, 0);
         if (g.children[0]) g.children[0].visible = d.kind === 'plate';
         if (g.children[1]) g.children[1].visible = d.kind === 'grenade';
@@ -3153,7 +3352,6 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
       const bars = hud.current.barRoot;
       const barDt = Math.min(0.1, Math.max(0, now - barTickAt.current));
       barTickAt.current = now;
-      const cover = sim.getCover();
       const cx = cam.position.x, cy = cam.position.y, cz = cam.position.z;
       const picks = barPicks.current;
       picks.length = 0;
@@ -3179,7 +3377,7 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
         const hl = Math.hypot(hx, hy, hz) || 1;
         const o: Vec3 = [cx, cy, cz], d: Vec3 = [hx / hl, hy / hl, hz / hl];
         let blocked = false;
-        for (const c of cover) {
+        for (const c of along(o, d, hl)) {
           const t = rayAABB(o, d, aabbOfCover(c));
           if (t !== null && t < hl - 0.35) { blocked = true; break; }
         }
@@ -3247,6 +3445,29 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
           else el.style.opacity = '0';
         } else el.style.opacity = '0';
       }
+    }
+
+    // The map: where you are, where to go, what's near (ui/Minimap reads it).
+    if (mapBus) {
+      const mb = mapBus.current, px = pos.current.x, pz = pos.current.z;
+      mb.x = px; mb.z = pz; mb.yaw = yaw.current;
+      const oc = OBJECTIVES[objective.current];
+      mb.objective = oc && completeAt.current < 0 ? oc.pos : null;
+      // Every few frames is plenty for the dots.
+      if ((framesRef.current & 3) === 0) {
+        mb.enemies = snap.enemies.filter((e) => e.alive && e.active && Math.hypot(e.x - px, e.z - pz) < 45).map((e) => ({ x: e.x, z: e.z }));
+        // Free-for-all: the health packs near you take the plates' place.
+        mb.plates = ffa
+          ? (ffa.world.current?.health ?? []).filter((h) => Math.hypot(h.x - px, h.z - pz) < 60).map((h) => ({ x: h.x, z: h.z }))
+          : snap.drops.filter((d) => d.kind === 'plate' && Math.hypot(d.x - px, d.z - pz) < 40).map((d) => ({ x: d.x, z: d.z }));
+      }
+    }
+
+    // ── Free-for-all: no objectives and no waves; the round is the server's ──
+    if (ffa) {
+      if (waypointRef.current) waypointRef.current.visible = false;
+      updateHud(snap);
+      return;
     }
 
     // ── Survival flow: escalating waves from a fixed pool ──
@@ -3729,6 +3950,151 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
   /** You went down: the weapon leaves your hands, tumbles, and lands on the deck
    *  where it stays until the op restarts. Thrown roughly the way you were facing,
    *  because a rifle dropped by a falling body carries their momentum. */
+  // ── Free-for-all ──
+  /** The drop this body last landed from (the server's spawn sequence). */
+  const ffaSeq = useRef(0);
+  /** performance.now() of the last position report. */
+  const ffaSentAt = useRef(0);
+  /** Health packs already asked for, so walking over one doesn't spam the server. */
+  const ffaAsked = useRef<Map<number, number>>(new Map());
+  /** Since when the server's health and ours have disagreed (0 = they agree). */
+  const ffaHpOffSince = useRef(0);
+  /** Where each other player was drawn last frame: what your rounds are tested against. */
+  const ffaDrawn = useRef<Map<string, { x: number; z: number; feet: number; crouch: number; alive: boolean }>>(new Map());
+
+  /**
+   * Free-for-all, before the sim steps: land a fresh drop, apply what the server
+   * ruled (hits on you, medkits, a gun picked up), keep health in line with its
+   * snapshot, take pickups, and report where you are.
+   */
+  function ffaBeforeStep(input: FpsInput, medkitPress: boolean) {
+    if (!ffa) return;
+    const wall = performance.now() / 1000;
+
+    // Dropped in: first landing, or back after a death.
+    const sp = ffa.spawn.current;
+    if (sp && sp.seq !== ffaSeq.current) {
+      ffaSeq.current = sp.seq;
+      pos.current.set(sp.x, EYE_STAND, sp.z);
+      jumpState.current = initialJumpState(); feetVis.current = 0;
+      // Land facing the middle of the map (yaw 0 looks down -Z).
+      yaw.current = Math.atan2(-(FFA_CENTER[0] - sp.x), -(FFA_CENTER[1] - sp.z));
+      pitch.current = 0;
+      sim.serverRespawn(sp.guns);
+      onLoadout?.(sim.loadout.slice());
+      holsterWeapon();
+      if (hud.current.down) hud.current.down.style.opacity = '0';
+      vignetteHit.current = 0; staggerP.current = 0; staggerY.current = 0; shake.current = 0;
+      shoveX.current = 0; shoveZ.current = 0;
+      ffaHpOffSince.current = 0;
+      rigCell.current = { x: NaN, z: NaN, sunZ: NaN };
+    }
+
+    // What the server ruled since last frame.
+    for (const ev of ffa.drainEvents()) {
+      if (ev.type === 'hurt') {
+        sim.applyServerHit(ev.hp, ev.part, [ev.from[0], 1.4, ev.from[1]]);
+      } else if (ev.type === 'healed') {
+        sim.setServerHp(ev.hp);
+        audio.reward();
+        flashPickup(`+ HEALTH · ${Math.round(ev.hp)}`);
+      } else if (ev.type === 'took_health') {
+        audio.reward();
+        flashPickup(`+ MEDKIT · ${ev.medkits} CARRIED`);
+      } else if (ev.type === 'took_weapon') {
+        sim.replaceGun(ev.slot, ev.gun);
+        onLoadout?.(sim.loadout.slice());
+        flashPickup(`+ ${GUN_CATALOG[ev.gun]?.name.toUpperCase() ?? 'WEAPON'}`);
+      } else if (ev.type === 'hit_ok') {
+        // Your hitmarker already played on the shot; a kill gets the confirm.
+        if (ev.killed) { audio.hitmarker(true); flashHitmarker(true, ev.head); }
+      } else if (ev.type === 'kill' && ev.victim === ffa.myId) {
+        sim.serverDown();
+      }
+    }
+
+    // The snapshot is the truth; a message lost on the way never leaves us wrong long.
+    const w = ffa.world.current;
+    if (w && w.me.seq === ffaSeq.current) {
+      if (!w.me.al) sim.serverDown();
+      else if (sim.playerAlive && Math.abs(w.me.hp - sim.playerHp) > 0.5) {
+        if (!ffaHpOffSince.current) ffaHpOffSince.current = wall;
+        else if (wall - ffaHpOffSince.current > 0.3) { sim.setServerHp(w.me.hp); ffaHpOffSince.current = 0; }
+      } else ffaHpOffSince.current = 0;
+    }
+
+    // Other players as targets for your rounds, where you can SEE them.
+    for (const id of sim.rivalIds()) if (!ffaDrawn.current.has(id)) sim.removeRival(id);
+    for (const [id, d] of ffaDrawn.current) sim.setRival(id, d.x, d.z, d.feet, d.crouch, d.alive);
+
+    // Pickups: health on touch, a gun when you ask for it.
+    const ui = ffa.ui.current;
+    let nearGun: { id: number; g: GunId } | null = null;
+    if (w && sim.playerAlive) {
+      const px = pos.current.x, pz = pos.current.z, fy = feetVis.current;
+      for (const h of w.health) {
+        if (fy < 1.2 && Math.hypot(h.x - px, h.z - pz) < 1.7 && (ffaAsked.current.get(h.id) ?? 0) < wall) {
+          ffaAsked.current.set(h.id, wall + 1);
+          ffa.takeHealth(h.id);
+        }
+      }
+      let best = 2.4;
+      for (const d of w.weapons) {
+        const dd = Math.hypot(d.x - px, d.z - pz);
+        if (dd < best && Math.abs(d.y - fy) < 2) { best = dd; nearGun = d; }
+      }
+    }
+    ui.nearWeapon = nearGun?.g ?? null;
+    if (ui.take && nearGun) ffa.takeWeapon(nearGun.id, sim.activeSlot);
+    ui.take = false;
+    if (medkitPress || ui.medkit) ffa.applyMedkit();
+    ui.medkit = false;
+
+    // Where you are, ~20 times a second.
+    if (wall - ffaSentAt.current >= 0.05) {
+      ffaSentAt.current = wall;
+      ffa.sendState({
+        x: input.origin[0], y: input.origin[1], z: input.origin[2],
+        dx: input.dir[0], dy: input.dir[1], dz: input.dir[2],
+        crouch: crouchCur.current, feet: feetVis.current,
+        firing: input.firing && sim.playerAlive, slot: sim.activeSlot,
+      });
+    }
+  }
+
+  const tagV = useMemo(() => new THREE.Vector3(), []);
+  /** A name tag over another player: only within 45 m and only if you can see
+   *  their head (no tags through walls), with their health under the name. */
+  function placeFfaTag(i: number, id: string | null, x: number, feet: number, z: number, alive: boolean, cam: THREE.Camera, size: { width: number; height: number }) {
+    const el = ffa?.ui.current.tags[i];
+    if (!el) return;
+    const hide = () => { el.style.opacity = '0'; };
+    if (!id || !alive) return hide();
+    const d = Math.hypot(x - pos.current.x, z - pos.current.z);
+    if (d > 45) return hide();
+    const o: Vec3 = [eyeV.x, eyeV.y, eyeV.z];
+    const hx = x - o[0], hy = feet + 1.7 - o[1], hz = z - o[2];
+    const hd = Math.hypot(hx, hy, hz) || 1;
+    const dir: Vec3 = [hx / hd, hy / hd, hz / hd];
+    for (const c of along(o, dir, hd)) {
+      const t = rayAABB(o, dir, aabbOfCover(c));
+      if (t !== null && t < hd - 0.4) return hide();
+    }
+    tagV.set(x, feet + 2.1, z).project(cam);
+    if (tagV.z > 1) return hide();
+    const sx = (tagV.x * 0.5 + 0.5) * size.width, sy = (-tagV.y * 0.5 + 0.5) * size.height;
+    el.style.transform = `translate(${sx.toFixed(1)}px, ${sy.toFixed(1)}px) translate(-50%, -100%)`;
+    el.style.opacity = String(d < 30 ? 1 : Math.max(0, 1 - (d - 30) / 15));
+    if (el.dataset.id !== id) {
+      el.dataset.id = id;
+      const name = el.firstElementChild as HTMLElement | null;
+      if (name) name.textContent = ffa?.names.current.get(id) ?? 'Operator';
+    }
+    const body = ffa?.world.current?.players.find((p) => p.id === id);
+    const fill = el.lastElementChild?.firstElementChild as HTMLElement | null;
+    if (fill && body) fill.style.width = `${Math.max(0, Math.min(100, body.hp))}%`;
+  }
+
   function dropWeapon(cam: THREE.Camera) {
     const id = sim.gun.id;
     if (!dropMeshes[id]) return;
@@ -4274,29 +4640,26 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
       {/* the land past the walls: hills rising above them, tree lines, houses, and
           grass on the floor. Scenery only — nothing in it collides (see Outskirts). */}
       <Outskirts style={outskirtsStyle} endless={endless} minimal={minimal} viewZ={viewZOf}
-        field={isField && mission.bounds ? FIELD_OUTSKIRTS(mission.bounds) : undefined} />
+        field={isField && mission.bounds ? FIELD_OUTSKIRTS(mission.bounds, mission.field?.sea) : undefined} />
       {/* open country: grass, path, road, rocks, trees, cars, the fence (cover boxes
           are still the colliders — these meshes are built to sit on them) */}
       {isField && mission.bounds && (
         <FieldScenery cover={mission.cover} bounds={mission.bounds} path={mission.field?.path ?? []}
-          road={mission.field?.road} minimal={minimal} lightFx={lightFx} viewPos={viewPosOf} />
+          road={mission.field?.road} sea={mission.field?.sea} minimal={minimal} lightFx={lightFx} viewPos={viewPosOf} clearings={clearings} />
       )}
+      {/* walk-in buildings (their walls are already in the colliders: structureCover) */}
+      {mission.structures?.map((st, i) => <House key={i} spec={st} viewPos={viewPosOf} />)}
+      {mission.town && <TownScenery town={mission.town} viewPos={viewPosOf} />}
+      {mission.farm && <FarmScenery farm={mission.farm} viewPos={viewPosOf} lightFx={lightFx} />}
+      {mission.port && <PortScenery port={mission.port} viewPos={viewPosOf} lightFx={lightFx} />}
+      {mapBus && <PinBeacons bus={mapBus} />}
 
       {/* armor plates / grenades dropped by the dead (placed per frame) */}
       {Array.from({ length: DROP_POOL }, (_, i) => (
         <group key={`drop${i}`} ref={(g) => { dropRefs.current[i] = g; }} visible={false}>
-          <group>
-            <mesh geometry={UNIT_BOX} scale={[0.36, 0.06, 0.28]}>
-              <meshStandardMaterial color="#3a4350" metalness={0.6} roughness={0.45} emissive="#3fb8ff" emissiveIntensity={0.35} />
-            </mesh>
-            <mesh geometry={UNIT_BOX} position={[0, 0.035, 0]} scale={[0.3, 0.012, 0.22]}>
-              <meshBasicMaterial color="#7fd6ff" />
-            </mesh>
-          </group>
-          <mesh>
-            <sphereGeometry args={[0.09, 12, 10]} />
-            <meshStandardMaterial color="#4d5a34" roughness={0.6} emissive="#ffb347" emissiveIntensity={0.25} />
-          </mesh>
+          {/* child 0 = plate, child 1 = grenade (the frame loop shows one) */}
+          <ArmorPlateModel />
+          <GrenadeModel pickup scale={1.2} />
         </group>
       ))}
       {/* spent cases */}
@@ -4308,11 +4671,10 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
       ))}
       {/* grenades in flight */}
       {Array.from({ length: NADE_POOL }, (_, i) => (
-        <mesh key={`nade${i}`} ref={(m) => { nadeRefs.current[i] = m; }} visible={false} castShadow>
-          <sphereGeometry args={[0.075, 10, 8]} />
-          <meshStandardMaterial color="#3f4a2c" roughness={0.55} metalness={0.2} />
-        </mesh>
+        <GrenadeModel key={`nade${i}`} ref={(m) => { nadeRefs.current[i] = m; }} visible={false} castShadow />
       ))}
+      {/* hold-to-throw arc + blast ring */}
+      <GrenadeAimGuide ref={aimGuide} />
       {/* the blast: one hot, fast-growing flash ball */}
       <mesh ref={boomRef} visible={false}>
         <sphereGeometry args={[0.5, 16, 12]} />
@@ -4411,7 +4773,7 @@ function FpsWorld({ hud, controls, audio, lowSpec, lightFx, minimal, mission, on
       {/* co-op teammates: same rig, no weapon tint — never a target, never
           hostile. Hidden by default; the frame loop's coop section decides
           each frame who (if anyone) occupies which slot. */}
-      {!!coop && Array.from({ length: MAX_PARTY_SIZE - 1 }).map((_, i) => (
+      {(!!coop || !!ffa) && Array.from({ length: ffa ? FFA_MAX_PLAYERS - 1 : MAX_PARTY_SIZE - 1 }).map((_, i) => (
         <group key={`coop-${i}`} ref={(g) => { teammateRefs.current[i] = g; }} visible={false}>
           <OperatorRig ref={(a) => { teammateRigApis.current[i] = a; }} modelPath={OPERATOR_GLB} />
         </group>
@@ -4558,6 +4920,7 @@ function MissionSelect({ current, progress, onPick, onSurvival, onGauntlet, gaun
 
   return (
     <div
+      className="valor-menu"
       style={{ position: 'absolute', inset: 0, zIndex: 40, background: 'rgba(3,6,10,.985)', color: '#e9edf2', fontFamily: UI_FONT, cursor: 'auto', pointerEvents: 'auto', overflowY: 'auto', padding: '30px 24px 40px' }}
       onClick={onClose}
     >
@@ -4709,7 +5072,7 @@ function MissionDebrief({ mode, cleared, next, reward, card, onDeploy, onRetry, 
     </div>
   );
   return (
-    <div style={{ position: 'absolute', inset: 0, zIndex: 40, background: 'rgba(3,6,10,.97)', color: '#e9edf2', fontFamily: UI_FONT, cursor: 'auto', pointerEvents: 'auto', display: 'flex', overflowY: 'auto', padding: '14px 16px' }}>
+    <div className="valor-menu" style={{ position: 'absolute', inset: 0, zIndex: 40, background: 'rgba(3,6,10,.97)', color: '#e9edf2', fontFamily: UI_FONT, cursor: 'auto', pointerEvents: 'auto', display: 'flex', overflowY: 'auto', padding: '14px 16px' }}>
       <div style={{ maxWidth: 620, textAlign: 'center', margin: 'auto', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 12 }}>
         {mode === 'finale' ? (
           <>
@@ -4962,7 +5325,10 @@ function GauntletRunController({ walletAddress }: { walletAddress: string }) {
   return null;
 }
 
-export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, resumeLevel, walletAddress, accountRank, accountXp, equippedGun, equippedSidearm, equippedAmmo, equippedMods, fieldKit, onExit, endless, seasonal, coop, supplies, onSupplyUsed }: {
+export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, resumeLevel, walletAddress, accountRank, accountXp, equippedGun, equippedSidearm, equippedAmmo, equippedMods, fieldKit, onExit, onReady, endless, seasonal, coop, ffa, supplies, onSupplyUsed }: {
+  /** Fires once, the first time the world has been built and drawn its first
+   *  frames (the deploy cover lifting). Pages hold their loading screen until then. */
+  onReady?: () => void;
   /** The pistol the player swaps to (an equipped bought pistol, else the service
    *  sidearm). Replaces the default sidearm swap; an op's authored secondary
    *  (an SMG, a rifle) still wins. */
@@ -4980,6 +5346,9 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
   /** Co-op Endless (party mode) — present only when `endless` is also present
    *  AND the run is a party, not solo. See `CoopOpts`. */
   coop?: CoopOpts;
+  /** Boot straight into a FREE-FOR-ALL round on the open map (see `FfaOpts`).
+   *  The page owns the connection, the lobby and the round's HUD. */
+  ffa?: FfaOpts;
   /** Label the run as the Seasonal Campaign rather than Campaign Endless. Cosmetic
    *  only — the rules difference lives in what the page passes as `endless`
    *  (seasonal always starts at wave 1 and never resumes). */
@@ -5054,7 +5423,7 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
 
   // Mobile is a first-class target (Marvy's note): a left move-stick, a right
   // look-pad, and fire/ADS/reload buttons write into this, read by FpsWorld.
-  const controls = useRef<Controls>({ moveX: 0, moveY: 0, lookX: 0, lookY: 0, aim: loadAimSettings(), view: loadCameraView(), fire: false, ads: false, crouch: false, reload: false, fireMode: false, swap: false, jump: false, grenade: false, plate: false, toggle: [], lockCycle: false, slotTap: null, tapAimX: null, tapAimY: null });
+  const controls = useRef<Controls>({ moveX: 0, moveY: 0, lookX: 0, lookY: 0, aim: loadAimSettings(), view: loadCameraView(), fire: false, ads: false, crouch: false, reload: false, fireMode: false, swap: false, jump: false, sprint: false, runLock: false, grenade: false, plate: false, nadeHold: false, toggle: [], lockCycle: false, slotTap: null, tapAimX: null, tapAimY: null });
   const audio = useMemo(() => new FpsAudio(), []);
   useEffect(() => () => audio.dispose(), [audio]);
 
@@ -5080,12 +5449,15 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
   const [runNonce, setRunNonce] = useState(0); // bump to remount = restart the op
   const [selectOpen, setSelectOpen] = useState(false);
   const [paused, setPaused] = useState(false); // C4: deliberate pause menu (Esc / ⏸)
+  // The map (ui/Minimap): minimap in the corner, full map on Tab. Open, it pauses.
+  const mapBus = useRef<MapBus>(newMapBus());
+  const [mapOpen, setMapOpen] = useState(false);
   const menuOpenRef = useRef(false); // read by FpsWorld's frame loop to pause
   const setSelect = (v: boolean) => {
     menuOpenRef.current = v; setSelectOpen(v);
     if (v) { try { document.exitPointerLock?.(); } catch { /* ignore */ } }
   };
-  const [mode, setMode] = useState<'campaign' | 'survival' | 'gauntlet' | 'endless'>(endless ? 'endless' : 'campaign');
+  const [mode, setMode] = useState<'campaign' | 'survival' | 'gauntlet' | 'endless' | 'ffa'>(ffa ? 'ffa' : endless ? 'endless' : 'campaign');
   const [debrief, setDebrief] = useState<null | 'next' | 'finale' | 'end'>(null);
   const [lastReward, setLastReward] = useState<OpReward | null>(null); // real server reward for the debrief
   const missionStartWall = useRef(performance.now()); // for the op's clear time
@@ -5136,10 +5508,20 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
   // A co-op teammate (not the host) gets no grenade / plate buttons: their own sim
   // has no real enemies, so the kit would do nothing (see FpsWorld's kitEnabled).
   const coopNonHost = !!coop && !coop.isHost;
-  const mission = mode === 'endless' ? (seasonal ? SEASONAL_MISSION : ENDLESS_MISSION)
+  // No plates or grenades: a co-op teammate's sim has no enemies, and a free-for-all
+  // has health packs instead.
+  const noKit = coopNonHost || mode === 'ffa';
+  const mission = mode === 'ffa' ? FFA_MISSION
+    : mode === 'endless' ? (seasonal ? SEASONAL_MISSION : ENDLESS_MISSION)
     : mode === 'gauntlet' ? GAUNTLET_MISSION
     : mode === 'survival' ? SURVIVAL_MISSION
     : CAMPAIGN[Math.min(missionIndex, CAMPAIGN.length - 1)];
+  // Only open country has a map worth drawing (a compound is two rooms).
+  const mapSource = useMemo<MapSource | null>(() => (mission.terrain === 'field' && mission.bounds
+    ? { bounds: mission.bounds, field: mission.field, structures: mission.structures, cover: mission.cover, town: mission.town, farm: mission.farm, port: mission.port }
+    : null), [mission]);
+  // A new op starts with no pins and the map shut.
+  useEffect(() => { mapBus.current.pins = []; setMapOpen(false); }, [mission]);
   // The Gauntlet is a prestige tier — earned by finishing the campaign.
   const gauntletUnlocked = progress >= STORY_OPS; // the server's gate: pve_level 15
 
@@ -5253,11 +5635,16 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
   // unlocked. Depends on the overlay states so it always sees the current one.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.code === 'KeyM') { e.preventDefault(); setSelect(!menuOpenRef.current); }
+      if (e.code === 'Tab' && mapSource && (mapOpen || !menuOpenRef.current)) {
+        e.preventDefault();
+        if (!e.repeat) { setMapOpen(!mapOpen); if (!mapOpen) { try { document.exitPointerLock?.(); } catch { /* ignore */ } } }
+      }
+      else if (e.code === 'KeyM' && mode !== 'ffa') { e.preventDefault(); setSelect(!menuOpenRef.current); }
       else if (e.code === 'KeyV' && !e.repeat && !menuOpenRef.current) { e.preventDefault(); toggleView(); } // first / third person
       else if (e.code === 'Escape') {
         e.preventDefault();
-        if (selectOpen) setSelect(false);
+        if (mapOpen) setMapOpen(false);
+        else if (selectOpen) setSelect(false);
         else if (paused) resume();
         else if (!debrief) openPause();
       }
@@ -5265,7 +5652,7 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectOpen, paused, debrief]);
+  }, [selectOpen, paused, debrief, mapOpen, mapSource, mode]);
   const [isTouch] = useState(detectTouchDevice);
   // Graphics quality. 'auto' = detect (default), 'high' = force full effects,
   // 'low' = force the minimal tier. Persisted so a weak machine stays fixed.
@@ -5443,14 +5830,39 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
       window.visualViewport?.removeEventListener('resize', check);
     };
   }, [isTouch]);
+  // Loading cover: up while the world builds on entry and again right after the
+  // phone turns to landscape (the canvas resizes and the first frames at the new
+  // size are the slow ones). It lifts once the world has really drawn, never sooner
+  // than DEPLOY_MIN_MS, so the player sees a deliberate beat instead of a blank or
+  // half-drawn screen.
+  const framesDrawn = useRef(0);
+  const { deploying, deploy } = useDeployGate(framesDrawn);
+  const readyFired = useRef(false);
+  useEffect(() => {
+    if (deploying || readyFired.current) return;
+    readyFired.current = true;
+    onReady?.();
+  }, [deploying, onReady]);
+  useEffect(() => { deploy(); }, [deploy]);
+  const wasPortrait = useRef(portrait);
+  useEffect(() => {
+    if (wasPortrait.current && !portrait) deploy();
+    wasPortrait.current = portrait;
+  }, [portrait, deploy]);
   // Single source of truth for the pause flag: any full-screen overlay freezes play.
-  useEffect(() => { menuOpenRef.current = portrait || selectOpen || debrief !== null || paused; }, [portrait, selectOpen, debrief, paused]);
+  // (In a free-for-all the map is just an overlay: the round doesn't stop for it.)
+  useEffect(() => { menuOpenRef.current = portrait || deploying || selectOpen || debrief !== null || paused || (mapOpen && mode !== 'ffa'); }, [portrait, deploying, selectOpen, debrief, paused, mapOpen, mode]);
 
   // C4 · deliberate pause menu. Non-destructive: opening it just freezes the game,
   // so an accidental open is a one-tap RESUME away (unlike the old exit-to-OPS button).
   const openPause = () => {
     setEquipOn([...hud.current.activeAttachments]);
     setPauseCard(hud.current.runCard?.() ?? null);
+    // A pause hands the run back: resuming never starts you sprinting into a room.
+    controls.current.runLock = false; controls.current.sprint = false;
+    if (joyKnob.current) joyKnob.current.style.transform = 'translate(0,0)';
+    if (joyRun.current) joyRun.current.style.opacity = '0';
+    paintJoyArrow(joyU.current, 0);
     setPauseView('main'); setPaused(true); try { document.exitPointerLock?.(); } catch { /* ignore */ }
   };
   const resume = () => setPaused(false);
@@ -5482,13 +5894,32 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
   const lookStartPos = useRef({ x: 0, y: 0, t: 0 });
   const lookMoved = useRef(false);
 
+  const joyRun = useRef<HTMLDivElement>(null);
+  /** The AUTO-RUN chip over the stick: a faint "slide up" hint while sprinting, lit when locked. */
+  const paintRunChip = () => {
+    const el = joyRun.current, ct = controls.current;
+    if (!el) return;
+    el.style.opacity = ct.runLock ? '1' : ct.sprint ? '0.55' : '0';
+    el.style.borderColor = ct.runLock ? '#eab308' : 'rgba(234,179,8,.45)';
+    el.style.background = ct.runLock ? 'rgba(234,179,8,.28)' : 'rgba(6,10,16,.55)';
+  };
   const updateJoy = (x: number, y: number) => {
     let dx = x - joyCenter.current.x, dy = y - joyCenter.current.y;
+    const rawX = dx, rawY = dy;
     const len = Math.hypot(dx, dy) || 1;
     if (len > JOY_R) { dx = (dx / len) * JOY_R; dy = (dy / len) * JOY_R; }
     const nx = dx / JOY_R, ny = -dy / JOY_R; // screen-down = backward
-    controls.current.moveX = nx;
-    controls.current.moveY = ny;
+    const ct = controls.current;
+    ct.moveX = nx;
+    ct.moveY = ny;
+    // Stick at its rim, pointing ahead: sprint. Keep sliding up past the stick and the
+    // run locks on (auto-run), so the thumb can come off and help aim.
+    ct.sprint = len >= JOY_R * 0.92 && ny > 0.85;
+    if (!ct.runLock && -rawY > JOY_R * RUN_LOCK_REACH && Math.abs(rawX) < JOY_R) {
+      ct.runLock = true;
+      try { navigator.vibrate?.(18); } catch { /* not supported */ }
+    }
+    paintRunChip();
     if (joyKnob.current) joyKnob.current.style.transform = `translate(${dx}px, ${dy}px)`;
     paintJoyArrow(joyU.current, ny);
     paintJoyArrow(joyD.current, -ny);
@@ -5499,6 +5930,8 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
     audio.unlock();
     const t = e.changedTouches[0];
     joyId.current = t.identifier;
+    // Touching the stick again takes the run back by hand.
+    controls.current.runLock = false;
     const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
     joyCenter.current = { x: r.left + r.width / 2, y: r.top + r.height / 2 };
     updateJoy(t.clientX, t.clientY);
@@ -5509,10 +5942,13 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
   const joyEnd = (e: React.TouchEvent) => {
     for (const t of Array.from(e.changedTouches)) if (t.identifier === joyId.current) {
       joyId.current = null;
-      controls.current.moveX = 0; controls.current.moveY = 0;
-      if (joyKnob.current) joyKnob.current.style.transform = 'translate(0,0)';
-      paintJoyArrow(joyU.current, 0); paintJoyArrow(joyD.current, 0);
+      const ct = controls.current;
+      ct.moveX = 0; ct.moveY = 0; ct.sprint = false;
+      // Auto-run keeps going with the thumb off: the knob stays pinned forward to show it.
+      if (joyKnob.current) joyKnob.current.style.transform = ct.runLock ? `translate(0, ${-JOY_R}px)` : 'translate(0,0)';
+      paintJoyArrow(joyU.current, ct.runLock ? 1 : 0); paintJoyArrow(joyD.current, 0);
       paintJoyArrow(joyL.current, 0); paintJoyArrow(joyR.current, 0);
+      paintRunChip();
     }
   };
   const lookStart = (e: React.TouchEvent) => {
@@ -5636,6 +6072,34 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
       pressFx(e.currentTarget as HTMLElement, false, '#ff6a4d');
     }
   };
+  // GRENADE: hold to aim (the arc shows), slide to steer like the fire pad, let go
+  // to throw. A mouse click on it (desktop on a touch layout) still throws at once.
+  const nadeId = useRef<number | null>(null);
+  const nadeLast = useRef({ x: 0, y: 0 });
+  const nadeStart = (e: React.TouchEvent) => {
+    e.stopPropagation();
+    audio.unlock();
+    const t = e.changedTouches[0];
+    nadeId.current = t.identifier;
+    nadeLast.current = { x: t.clientX, y: t.clientY };
+    controls.current.nadeHold = true;
+    pressFx(e.currentTarget as HTMLElement, true, '#ffb347');
+  };
+  const nadeMove = (e: React.TouchEvent) => {
+    for (const t of Array.from(e.changedTouches)) if (t.identifier === nadeId.current) {
+      const f = controls.current.aim.firing;
+      controls.current.lookX += (t.clientX - nadeLast.current.x) * f;
+      controls.current.lookY += (t.clientY - nadeLast.current.y) * f;
+      nadeLast.current = { x: t.clientX, y: t.clientY };
+    }
+  };
+  const nadeEnd = (e: React.TouchEvent) => {
+    for (const t of Array.from(e.changedTouches)) if (t.identifier === nadeId.current) {
+      nadeId.current = null;
+      controls.current.nadeHold = false;
+      pressFx(e.currentTarget as HTMLElement, false, '#ffb347');
+    }
+  };
   // Quick press reaction for the momentary action buttons.
   // Pointer events, not touch — one code path fires for finger, mouse and pen, so
   // every HUD button responds to a tap AND a desktop click.
@@ -5718,7 +6182,7 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
         <AdaptiveDpr />
         {perfOn && <PerfHud hud={hud} />}
         <Suspense fallback={null}>
-          <FpsWorld key={`${mode}-${missionIndex}-${runNonce}`} hud={hud} controls={controls} audio={audio} lowSpec={isTouch} lightFx={lightFx} minimal={minimal} mission={mission} onComplete={handleComplete} carryIn={kitCarryIn} onDeath={handleDeath} pausedRef={menuOpenRef} gateRef={gateRef} accountRank={accountRank} accountXp={accountXp} equippedGun={equippedGun} equippedSidearm={equippedSidearm} equippedAmmo={equippedAmmo} equippedMods={equippedMods} fieldKit={fieldKit} endlessOpts={mode === 'endless' ? endless : undefined} coop={mode === 'endless' ? coop : undefined} supplies={supplies} onSupplyUsed={onSupplyUsed} onLoadout={setDockGuns} />
+          <FpsWorld key={`${mode}-${missionIndex}-${runNonce}`} hud={hud} controls={controls} audio={audio} lowSpec={isTouch} lightFx={lightFx} minimal={minimal} mission={mission} onComplete={handleComplete} carryIn={kitCarryIn} onDeath={handleDeath} pausedRef={menuOpenRef} gateRef={gateRef} framesRef={framesDrawn} accountRank={accountRank} accountXp={accountXp} equippedGun={equippedGun} equippedSidearm={equippedSidearm} equippedAmmo={equippedAmmo} equippedMods={equippedMods} fieldKit={fieldKit} endlessOpts={mode === 'endless' ? endless : undefined} coop={mode === 'endless' ? coop : undefined} ffa={mode === 'ffa' ? ffa : undefined} supplies={supplies} onSupplyUsed={onSupplyUsed} onLoadout={setDockGuns} mapBus={mapSource ? mapBus : undefined} />
         </Suspense>
       </Canvas>
 
@@ -5750,7 +6214,7 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
 
         {/* top-right status: rank / XP, kills, and the attachment toggles (keyboard
             chips on desktop; the touch chips render with the touch controls). */}
-        <div style={{ position: 'absolute', right: isTouch ? 14 : 22, top: isTouch ? 10 : 16, display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: 6, pointerEvents: 'none' }}>
+        <div style={{ position: 'absolute', right: isTouch ? 14 : 22, top: isTouch ? 10 : 16, display: mode === 'ffa' ? 'none' : 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: 6, pointerEvents: 'none' }}>
           <div style={{ width: isTouch ? 130 : 170 }}>
             <div ref={(r) => { hud.current.rankText = r; }} style={{ fontSize: 11, letterSpacing: 1.5, fontWeight: 700, color: '#cd7f32', textAlign: 'right', textShadow: '0 0 4px #000' }}>BRONZE · 0 / 1000 XP</div>
             <div style={{ width: '100%', height: 3, background: '#2b3138', marginTop: 4, borderRadius: 2 }}>
@@ -5824,7 +6288,7 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
                   </div>
                 </div>
               ))}
-              {!coopNonHost && (
+              {!noKit && (
                 <div ref={(r) => { hud.current.dockPlate = r; }} role="button" aria-label="Fit an armor plate"
                   onMouseDown={(e) => e.stopPropagation()}
                   data-dock="plate"
@@ -5841,7 +6305,7 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
                 </div>
               )}
               {/* Desktop keeps a grenade card here (G); on touch it's a right-side button. */}
-              {!isTouch && !coopNonHost && (
+              {!isTouch && !noKit && (
                 <div ref={(r) => { hud.current.dockNade = r; }} role="button" aria-label="Throw a grenade"
                   onMouseDown={(e) => e.stopPropagation()}
                   data-dock="nade"
@@ -5902,6 +6366,7 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
           <div
             onPointerDown={(e) => { e.stopPropagation(); hud.current.deathSkip = true; }}
             onTouchStart={(e) => { e.stopPropagation(); hud.current.deathSkip = true; }}
+            className="valor-menu"
             style={{ position: 'absolute', inset: 0, zIndex: 40, pointerEvents: 'auto', cursor: 'pointer', display: 'flex', overflowY: 'auto', background: 'radial-gradient(ellipse at 50% 40%, rgba(40,4,4,.82), rgba(6,2,3,.94))', fontFamily: UI_FONT, color: '#e9edf2', animation: 'valorFadeIn .35s ease-out' }}>
             <style>{'@keyframes valorFadeIn{from{opacity:0}to{opacity:1}}@keyframes valorDrain{from{transform:scaleX(1)}to{transform:scaleX(0)}}'}</style>
             <div style={{ margin: 'auto', padding: '16px', width: '100%', display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
@@ -5987,7 +6452,7 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
         {paused && !selectOpen && !debrief && !editingLayout && (<>
           {/* Scrolls on a short landscape phone; the inner margin:auto keeps it centred
               when it fits (justify-content:center would clip the top instead). */}
-          <div style={{ position: 'absolute', inset: 0, zIndex: 46, background: 'rgba(3,6,10,.9)', display: 'flex', overflowY: 'auto', fontFamily: UI_FONT, color: '#e9edf2', pointerEvents: 'auto', cursor: 'auto', touchAction: 'pan-y' }}>
+          <div className="valor-menu" style={{ position: 'absolute', inset: 0, zIndex: 46, background: 'rgba(3,6,10,.9)', display: 'flex', overflowY: 'auto', fontFamily: UI_FONT, color: '#e9edf2', pointerEvents: 'auto', cursor: 'auto', touchAction: 'pan-y' }}>
           <div style={{ margin: 'auto', padding: '18px 16px', display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
           {pauseView === 'settings' ? (
             <SettingsPanel
@@ -6013,8 +6478,8 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
             {pauseCard && <div className="vrs-pgap" style={{ marginTop: 18, width: '100%', display: 'flex', justifyContent: 'center' }}><RunStatsCard card={pauseCard} /></div>}
             <div className="vrs-pgap" style={{ display: 'flex', gap: 12, marginTop: pauseCard ? 20 : 26, flexWrap: 'wrap', justifyContent: 'center' }}>
               <button onClick={resume} style={{ ...btnC4('#37d0e0'), background: 'rgba(55,208,224,.12)', fontWeight: 700 }}>{iconRow('play', 'RESUME', 13)}</button>
-              <button onClick={restartFromPause} style={btnC4('#9fb4c8')}>{iconRow('refresh', 'RESTART', 14)}</button>
-              <button onClick={exitToOps} style={btnC4('#6f7d8c')}>{iconRow('menu', 'OPERATIONS', 14)}</button>
+              {mode !== 'ffa' && <button onClick={restartFromPause} style={btnC4('#9fb4c8')}>{iconRow('refresh', 'RESTART', 14)}</button>}
+              {mode !== 'ffa' && <button onClick={exitToOps} style={btnC4('#6f7d8c')}>{iconRow('menu', 'OPERATIONS', 14)}</button>}
               {onExit && (
                 <button onClick={onExit} style={{ ...btnC4('#e0796f'), background: 'rgba(224,121,111,.10)' }}>
                   <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
@@ -6023,7 +6488,7 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
                 </button>
               )}
             </div>
-            <div className="vrs-hide-short" style={{ fontSize: 11, color: '#4a5763', letterSpacing: 1, marginTop: 18 }}>{isTouch ? 'tap RESUME to return to the fight' : 'ESC resumes · this pause is safe, nothing is lost'}</div>
+            <div className="vrs-hide-short" style={{ fontSize: 11, color: '#4a5763', letterSpacing: 1, marginTop: 18 }}>{mode === 'ffa' ? 'the round keeps going while you are paused, and you can still be shot' : isTouch ? 'tap RESUME to return to the fight' : 'ESC resumes · this pause is safe, nothing is lost'}</div>
           </>)}
           </div>
           </div>
@@ -6091,6 +6556,15 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
         </div>
       )}
 
+      {/* The map: minimap top-left (beside pause), full map on Tab / tap. Editable
+          (✎: move, resize, zoom, north-up). Open country only. */}
+      {mapSource && (
+        <Minimap source={mapSource} bus={mapBus} isTouch={isTouch}
+          visible={!selectOpen && !portrait && !paused && !debrief && !deploying}
+          open={mapOpen}
+          setOpen={(v) => { setMapOpen(v); if (v) { try { document.exitPointerLock?.(); } catch { /* ignore */ } } }} />
+      )}
+
       {/* ── Mobile touch controls — glassy, tucked to the corners ── */}
       {isTouch && !selectOpen && !portrait && !paused && (
         <>
@@ -6117,6 +6591,8 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
             <div ref={joyD} style={{ position: 'absolute', left: '50%', bottom: 6, marginLeft: -8, opacity: 0.3, color: '#eab308' }}><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3" strokeLinecap="round"><path d="M6 9l6 6 6-6" /></svg></div>
             <div ref={joyL} style={{ position: 'absolute', left: 6, top: '50%', marginTop: -8, opacity: 0.3, color: '#eab308' }}><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3" strokeLinecap="round"><path d="M15 6l-6 6 6 6" /></svg></div>
             <div ref={joyR} style={{ position: 'absolute', right: 6, top: '50%', marginTop: -8, opacity: 0.3, color: '#eab308' }}><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="3" strokeLinecap="round"><path d="M9 6l6 6-6 6" /></svg></div>
+            {/* AUTO-RUN: shows faintly while sprinting ("keep sliding up"), lit once locked. */}
+            <div ref={joyRun} style={{ position: 'absolute', left: '50%', bottom: '100%', marginBottom: 10, transform: 'translateX(-50%)', opacity: 0, pointerEvents: 'none', whiteSpace: 'nowrap', padding: '3px 8px', borderRadius: 6, border: '1px solid rgba(234,179,8,.45)', background: 'rgba(6,10,16,.55)', color: '#f5d061', fontSize: 10, fontWeight: 700, letterSpacing: 1.5, transition: 'opacity .15s' }}>▲ AUTO-RUN</div>
             <div ref={joyKnob} style={{ position: 'absolute', left: '50%', top: '50%', width: 44, height: 44, marginLeft: -22, marginTop: -22, borderRadius: '50%', background: 'radial-gradient(circle at 40% 35%, rgba(234,179,8,.9), rgba(180,120,8,.7))', border: '1px solid rgba(255,255,255,.35)', boxShadow: '0 0 12px rgba(234,179,8,.45), 0 3px 8px rgba(0,0,0,.5)' }} />
           </div>
 
@@ -6160,9 +6636,11 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
             style={{ ...touchBtn('#ffb454', 44), ...controlStyle('reload', layout) }}><Icon name="refresh" size={19} /></div>
           <div {...tap('#8fb8d0', () => { controls.current.fireMode = true; })}
             style={{ ...touchBtn('#8fb8d0', 42), ...controlStyle('fireMode', layout) }}><Icon name="firemode" size={17} /></div>
-          {!coopNonHost && (
-            <div ref={(r) => { hud.current.nadeBtn = r; }} {...tap('#ffb347', () => { controls.current.grenade = true; })}
-              aria-label="Throw a grenade"
+          {!noKit && (
+            <div ref={(r) => { hud.current.nadeBtn = r; }}
+              onTouchStart={nadeStart} onTouchMove={nadeMove} onTouchEnd={nadeEnd} onTouchCancel={nadeEnd}
+              onPointerDown={(e) => { if (e.pointerType !== 'mouse') return; e.preventDefault(); controls.current.grenade = true; }}
+              aria-label="Hold to aim a grenade, release to throw"
               style={{ ...touchBtn('#ffb347', 46), ...controlStyle('grenade', layout), flexDirection: 'column', gap: 0, fontSize: 11, fontWeight: 800 }}>
               <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#ffb347" strokeWidth="2"><circle cx="12" cy="14" r="6" /><path d="M12 8V5h3M15 5l2-2" /></svg>
               <span ref={(r) => { hud.current.dockNadeCount = r; }} style={{ lineHeight: 1 }}>0</span>
@@ -6171,6 +6649,8 @@ export function ValorScene({ onOpStart, onOpCleared, onOpFailed, startMission, r
 
         </>
       )}
+
+      <DeployCover visible={deploying && !portrait} title={mission.name} subtitle={mission.zone} fontFamily={UI_FONT} />
 
       {/* ── Landscape gate: a phone held upright can't play VALOR ── */}
       {isTouch && portrait && (

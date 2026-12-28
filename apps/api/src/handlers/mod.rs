@@ -15,6 +15,7 @@ pub mod rewards;
 pub mod ws;
 pub mod arena_ws;
 pub mod coop_ws;
+pub mod ffa_ws;
 pub mod chat;
 pub mod chat_ws;
 pub mod endless;
@@ -86,6 +87,9 @@ pub fn configure_routes(cfg: &mut web::ServiceConfig) {
         .route("/ws/battle", web::get().to(ws::battle_ws))
         .route("/ws/arena", web::get().to(arena_ws::arena_ws))
         .route("/ws/coop", web::get().to(coop_ws::coop_ws))
+        // Free-for-all: the drop-in deathmatch, and its public lobby card.
+        .route("/ws/ffa", web::get().to(ffa_ws::ffa_ws))
+        .route("/ffa/status", web::get().to(ffa_ws::status))
         .route("/ws/chat", web::get().to(chat_ws::chat_ws))
         // Public lobby snapshot: online players, live Face-Offs, open co-op parties.
         .route("/multiplayer/live", web::get().to(multiplayer::live))

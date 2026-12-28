@@ -126,7 +126,7 @@ export default function BattlePage() {
         </div>
       </motion.button>
 
-      {/* Multiplayer lobby — the ONLY way into the multiplayer modes (Face-Off,
+      {/* Multiplayer — the free-for-all, and the way into the other multiplayer modes (Face-Off,
           Duels, Co-op) from here. They used to have their own cards on this page;
           they now live in the lobby, alongside live matches, open parties and
           who's online, so the Fight page stays about solo play. */}
@@ -148,13 +148,13 @@ export default function BattlePage() {
           </div>
           <div className="flex-1 min-w-0">
             <div className="flex items-center gap-2">
-              <p className="font-display font-black text-white text-xl group-hover:text-amber-400 transition-colors">Multiplayer Lobby</p>
+              <p className="font-display font-black text-white text-xl group-hover:text-amber-400 transition-colors">Multiplayer</p>
               <span className="px-1.5 py-0.5 rounded text-[10px] font-bold uppercase tracking-wider"
                 style={{ background: 'rgba(16,185,129,0.15)', color: '#10b981' }}>
                 Live
               </span>
             </div>
-            <p className="text-slate-500 text-sm mt-0.5">See who’s online · watch live matches · join open parties</p>
+            <p className="text-slate-500 text-sm mt-0.5">Free-for-all on the open map · drop in solo</p>
           </div>
           <ChevronRight size={16} className="shrink-0 text-slate-700 group-hover:text-white transition-colors" />
         </div>

@@ -17,7 +17,8 @@
  * that ray. So a shot goes exactly where the muzzle points, plus a little cone.
  */
 
-import { GRENADE, throwVelocity, stepGrenade, blastDamage, type LiveGrenade } from './grenade';
+import { CoverGrid } from './coverGrid';
+import { GRENADE, throwOrigin, throwVelocity, stepGrenade, blastDamage, blastFraction, type LiveGrenade } from './grenade';
 import { getGun, type GunId, type GunStats , gunHandling } from '../combat/GunStats';
 import {
   AMMO_CATALOG,
@@ -109,9 +110,17 @@ export interface CoverBox {
   z: number;
   w: number; // full extent on X
   d: number; // full extent on Z
-  h: number; // height (from y=0)
+  h: number; // TOP of the box (from y=0)
+  /** Bottom of the box, when it floats: an upstairs floor slab, a lintel over a
+   *  doorway. Default 0 (sits on the ground). Bodies walk UNDER a box whose
+   *  bottom clears their head; bullets, grenades and the camera see it as solid. */
+  y0?: number;
+  /** Quarter turns the scenery model faces (vehicles). Visual only. */
+  rot?: number;
   /** What it LOOKS like (scenery only — the sim treats every box the same). */
-  kind?: 'crate' | 'rock' | 'tree' | 'log' | 'car' | 'truck' | 'barrier' | 'cabin';
+  kind?: 'crate' | 'rock' | 'tree' | 'log' | 'car' | 'truck' | 'barrier' | 'cabin' | 'house' | 'planter' | 'street'
+    // the farm (fps/farm.ts) and the port (fps/port.ts): drawn by their own scenery
+    | 'silo' | 'tractor' | 'bale' | 'fence' | 'trough' | 'container' | 'stair' | 'pallet' | 'crane' | 'bollard' | 'forklift' | 'booth';
 }
 
 export interface FpsInput {
@@ -159,7 +168,14 @@ export interface RunStats {
 }
 
 /** Something a killed enemy dropped, lying on the floor until you walk over it. */
-export interface Drop { id: number; kind: 'plate' | 'grenade'; x: number; z: number; until: number }
+export interface Drop {
+  id: number; kind: 'plate' | 'grenade'; x: number; z: number; until: number;
+  /** Floor height it lies on (an upstairs room); 0 / absent = the ground. */
+  y?: number;
+  /** Placed in the level (a plate on a house floor), not dropped by a kill: never
+   *  expires, doesn't count toward MAX_ON_FLOOR, and is put back on a restart. */
+  placed?: boolean;
+}
 
 export type FpsEvent =
   | { kind: 'fire'; ammo: number; spread: number }
@@ -169,6 +185,10 @@ export type FpsEvent =
   // `resolveRemoteShot` (co-op only) is what landed the hit.
   | { kind: 'hit'; enemyId: number; part: HitPart; damage: number; point: Vec3; killed: boolean; crit: boolean; shooterId?: string }
   | { kind: 'kill'; enemyId: number; shooterId?: string }
+  // Free-for-all: your round struck another PLAYER. Nothing is applied here (their
+  // health lives on the server); the scene reports the claim and shows the hit.
+  // `pellets` = how many of a shotgun's pellets found them; `slot` = the gun used.
+  | { kind: 'rivalHit'; id: string; part: HitPart; point: Vec3; pellets: number; slot: number }
   // ── Armor & grenades ──
   /** A hit the armor soaked up (some or all of it). `broke` = the armor is now gone. */
   | { kind: 'armorHit'; absorbed: number; armor: number; broke: boolean }
@@ -215,6 +235,8 @@ export type Attachment = 'laser' | 'optic' | 'nvg' | 'light';
 
 export type FireMode = 'semi' | 'burst' | 'auto';
 const BURST_COUNT = 3;
+/** Which body part counts for more when several pellets land on one player. */
+const PART_RANK: Record<HitPart, number> = { head: 3, torso: 2, arm: 1, leg: 0 };
 /** Which fire modes each weapon offers, first = default. A marksman is not full-auto. */
 export const GUN_FIRE_MODES: Record<GunId, FireMode[]> = {
   sidearm: ['semi'],
@@ -274,6 +296,9 @@ export interface FpsSimOptions {
   supplies?: { plates: number; grenades: number };
   /** Killed enemies drop plates/grenades (default true). */
   drops?: boolean;
+  /** Kit lying in the level from the start (e.g. plates inside a house). Walk over
+   *  one to take it; a fresh attempt puts them all back. */
+  pickups?: { kind: 'plate' | 'grenade'; pos: [number, number]; y?: number }[];
 }
 
 /** A rescue op's hostage: a non-combatant who waits, then trails the player out. */
@@ -566,6 +591,9 @@ export class FpsSim {
   /** Per-combatant mercy window, mirroring `mercyUntil` but keyed — a burst
    *  landing on one teammate must not grant another a free window. */
   private combatantMercyUntil: Map<string, number> = new Map();
+  /** Free-for-all only: the other players, where the scene is DRAWING them, as
+   *  targets for your own rounds. Empty in every other mode. */
+  private rivals: Map<string, { x: number; z: number; feet: number; eyeY: number; alive: boolean }> = new Map();
   // ── Armor & grenades ──
   /** Armor points, 0..ARMOR.MAX, soaked up before health. */
   armor = 0;
@@ -579,7 +607,16 @@ export class FpsSim {
   plateDoneAt = 0;
   private nextThrowAt = 0;
   private dropsEnabled = true;
+  private placedPickups: { kind: 'plate' | 'grenade'; pos: [number, number]; y?: number }[] = [];
   drops: Drop[] = [];
+
+  /** Lay the level's placed kit out (again): every placed pickup not already there. */
+  private placePickups(): void {
+    for (const p of this.placedPickups) {
+      if (this.drops.some((d) => d.placed && d.x === p.pos[0] && d.z === p.pos[1])) continue;
+      this.drops.push({ id: this.nextItemId++, kind: p.kind, x: p.pos[0], z: p.pos[1], y: p.y, until: Infinity, placed: true });
+    }
+  }
   liveGrenades: LiveGrenade[] = [];
   private nextItemId = 1;
   /** Where the player actually is, refreshed every step. Only the sim's own
@@ -612,6 +649,8 @@ export class FpsSim {
     if (opts.hostage) this.hostage = { x: opts.hostage[0], z: opts.hostage[1], spawn: [opts.hostage[0], opts.hostage[1]], rescued: false };
     for (const e of opts.enemies) this.addEnemy(e);
     this.dropsEnabled = opts.drops ?? true;
+    this.placedPickups = opts.pickups ?? [];
+    this.placePickups();
     if (opts.supplies) this.setSupplies(opts.supplies.plates, opts.supplies.grenades);
   }
 
@@ -671,6 +710,8 @@ export class FpsSim {
       this.drops = this.drops.filter((d) => {
         if (this.time >= d.until) return false;
         if (!this.playerAlive || Math.hypot(d.x - px, d.z - pz) > A.PICKUP_R) return true;
+        // Same floor only: a plate upstairs isn't picked up walking under it.
+        if (Math.abs((d.y ?? 0) - (input.origin[1] - 1.3)) > 1.4) return true;
         if (d.kind === 'plate') {
           // Straight on if there's room for it, else into the pouch if there's room.
           if (this.armor < A.MAX) {
@@ -720,8 +761,7 @@ export class FpsSim {
       if (fromStock) this.grenadesStock--;
       this.nextThrowAt = this.time + GRENADE.COOLDOWN;
       const d = normalize(input.dir);
-      // Leave the hand a little ahead of the eye so it doesn't start inside you.
-      const pos: Vec3 = [input.origin[0] + d[0] * 0.4, input.origin[1] - 0.15 + d[1] * 0.4, input.origin[2] + d[2] * 0.4];
+      const pos = throwOrigin(input.origin, d);
       this.liveGrenades.push({ id: this.nextItemId++, pos, vel: throwVelocity(d), explodeAt: this.time + GRENADE.FUSE, fromStock });
       this.push(out, { kind: 'grenadeThrow', fromStock });
     }
@@ -730,7 +770,7 @@ export class FpsSim {
     if (this.liveGrenades.length) {
       const still: LiveGrenade[] = [];
       for (const g of this.liveGrenades) {
-        stepGrenade(g, dt, this.cover);
+        stepGrenade(g, dt, this.coverIn(g.pos[0], g.pos[2], 2 + Math.hypot(g.vel[0], g.vel[2]) * dt));
         if (this.time >= g.explodeAt) this.explode(g.pos, input, out);
         else still.push(g);
       }
@@ -745,7 +785,7 @@ export class FpsSim {
       const d: Vec3 = [to[0] - from[0], to[1] - from[1], to[2] - from[2]];
       const len = Math.hypot(d[0], d[1], d[2]) || 1;
       const nd: Vec3 = [d[0] / len, d[1] / len, d[2] / len];
-      for (const c of this.cover) {
+      for (const c of this.coverAlong(from[0], from[2], to[0], to[2])) {
         const t = rayAABB(from, nd, aabbOfCover(c));
         if (t !== null && t < len - 0.1) return true;
       }
@@ -756,7 +796,12 @@ export class FpsSim {
       if (!e.alive) continue;
       const chest: Vec3 = [e.x, 1.0, e.z];
       const dist = Math.hypot(chest[0] - from[0], chest[1] - from[1], chest[2] - from[2]);
-      const dmg = blastDamage(dist);
+      // A share of the body's health (a frag tears through anyone in close), never
+      // less than the flat blast, and only a slice of a boss's bar.
+      const frac = blastFraction(dist);
+      const dmg = e.boss
+        ? Math.round(frac * e.maxHp * GRENADE.BOSS_MULT)
+        : Math.round(Math.max(blastDamage(dist), frac * e.maxHp));
       if (dmg <= 0 || shielded(chest)) continue;
       this.damageDealt += Math.min(dmg, e.hp);
       e.hp -= dmg;
@@ -774,7 +819,7 @@ export class FpsSim {
     if (this.playerAlive) {
       const me: Vec3 = [input.origin[0], input.origin[1] - 0.6, input.origin[2]];
       const dist = Math.hypot(me[0] - from[0], me[1] - from[1], me[2] - from[2]);
-      const dmg = Math.round(blastDamage(dist) * GRENADE.SELF_MULT);
+      const dmg = Math.round(blastFraction(dist) * FPS_TUNING.PLAYER_HP * GRENADE.SELF_MULT);
       if (dmg > 0 && !shielded(me)) {
         const wound = this.damagePlayer(dmg, out);
         const fromDir = normalize([from[0] - me[0], 0, from[2] - me[2]]);
@@ -832,7 +877,7 @@ export class FpsSim {
     if (!this.dropsEnabled) return;
     const A = FPS_TUNING.ARMOR;
     const spawn = (kind: Drop['kind'], ox: number) => {
-      if (this.drops.length >= A.MAX_ON_FLOOR) return;
+      if (this.drops.filter((d) => !d.placed).length >= A.MAX_ON_FLOOR) return;
       const d: Drop = { id: this.nextItemId++, kind, x: e.x + ox, z: e.z, until: this.time + A.DROP_LIFE };
       this.drops.push(d);
       this.push(out, { kind: 'dropSpawn', drop: d });
@@ -910,6 +955,18 @@ export class FpsSim {
 
   getEnemies(): readonly FpsEnemy[] {
     return this.enemies;
+  }
+  private grid = new CoverGrid();
+  /** The cover boxes that could matter along a segment / in a rect (a superset:
+   *  exact tests run on the result). See fps/coverGrid. */
+  private coverAlong(x0: number, z0: number, x1: number, z1: number, keep?: (c: CoverBox) => boolean): CoverBox[] {
+    return this.grid.sync(this.cover).segment(x0, z0, x1, z1, keep);
+  }
+  private coverIn(x: number, z: number, r: number, keep?: (c: CoverBox) => boolean): CoverBox[] {
+    return this.grid.sync(this.cover).rect(x - r, x + r, z - r, z + r, keep);
+  }
+  private coverOnRay(o: Vec3, dir: Vec3, maxT: number): CoverBox[] {
+    return this.grid.sync(this.cover).ray(o, dir, maxT);
   }
   getCover(): readonly CoverBox[] {
     return this.cover;
@@ -1252,12 +1309,24 @@ export class FpsSim {
     const pellets = this.gun.pellets ?? 1;
     const cone = pellets > 1 ? spread + (this.gun.pelletSpread ?? 0) : spread;
     let hit = false, headshot = false;
+    let struck: Map<string, { part: HitPart; point: Vec3; pellets: number }> | null = null;
     for (let i = 0; i < pellets; i++) {
       const r = this.traceAndApply(origin, dir, cone, out);
       if (r.hit) hit = true;
       if (r.headshot) headshot = true;
       if (r.killed) this.creditKill('shot', r.dist, r.headshot);
+      if (r.rival) {
+        struck ??= new Map();
+        const prev = struck.get(r.rival.id);
+        if (!prev) struck.set(r.rival.id, { part: r.rival.part, point: r.rival.point, pellets: 1 });
+        else {
+          prev.pellets++;
+          if (PART_RANK[r.rival.part] > PART_RANK[prev.part]) prev.part = r.rival.part;
+        }
+      }
     }
+    // One claim per player struck by this shot (a shotgun's pellets count together).
+    if (struck) for (const [id, h] of struck) this.push(out, { kind: 'rivalHit', id, part: h.part, point: h.point, pellets: h.pellets, slot: this.activeSlot });
     if (hit) this.hits++;
     if (headshot) this.headshots++;
   }
@@ -1285,7 +1354,7 @@ export class FpsSim {
    *  hits. Shared by `resolveShot` (local) and `resolveRemoteShot` (a
    *  teammate's, co-op only) — never touches personal session stats, see
    *  both callers above for why. */
-  private traceAndApply(origin: Vec3, dir: Vec3, spread: number, out: FpsEvent[], shooterId?: string): { hit: boolean; headshot: boolean; killed: boolean; dist: number } {
+  private traceAndApply(origin: Vec3, dir: Vec3, spread: number, out: FpsEvent[], shooterId?: string): { hit: boolean; headshot: boolean; killed: boolean; dist: number; rival?: { id: string; part: HitPart; point: Vec3 } } {
     const ray = jitter(normalize(dir), spread, this.rng);
 
     let bestT: number = FPS_TUNING.MAX_RAY;
@@ -1296,7 +1365,7 @@ export class FpsSim {
     let hitGround = false;
 
     // Cover first — a crate closer than an enemy eats the round.
-    for (const c of this.cover) {
+    for (const c of this.coverOnRay(origin, ray, FPS_TUNING.MAX_RAY)) {
       const box = aabbOfCover(c);
       const t = rayAABB(origin, ray, box);
       if (t !== null && t < bestT) {
@@ -1340,8 +1409,28 @@ export class FpsSim {
       }
     }
 
+    // Other players (free-for-all), only for your own rounds.
+    let hitRival: string | null = null;
+    if (!shooterId) {
+      for (const [id, r] of this.rivals) {
+        if (!r.alive) continue;
+        for (const z of playerHitZones(r.x, r.z, r.eyeY)) {
+          const t = z.sphere
+            ? raySphere(origin, ray, z.sphere.c, z.sphere.r)
+            // Legs start at their feet, which may be on a crate rather than the ground.
+            : rayAABB(origin, ray, [z.part === 'leg' ? [z.min![0], r.feet + 0.02, z.min![2]] : z.min!, z.max!]);
+          if (t !== null && t < bestT) {
+            bestT = t; hitRival = id; hitEnemy = null; hitPart = z.part; hitBox = null; hitGround = false;
+          }
+        }
+      }
+    }
+
     const point: Vec3 = [origin[0] + ray[0] * bestT, origin[1] + ray[1] * bestT, origin[2] + ray[2] * bestT];
 
+    if (hitRival) {
+      return { hit: true, headshot: hitPart === 'head', killed: false, dist: bestT, rival: { id: hitRival, part: hitPart, point } };
+    }
     if (hitEnemy) {
       // Crit roll: the gun's critChance (already folded with the equipped ammo's
       // critChanceMod by resolveGun — armor piercing bumps it) for a critMult
@@ -1668,7 +1757,7 @@ export class FpsSim {
   private pathBlocked(x0: number, z0: number, x1: number, z1: number): boolean {
     const R = FPS_TUNING.ENEMY.BODY_R * 0.9;
     const dx = x1 - x0, dz = z1 - z0;
-    for (const c of this.cover) if (sweepBox(x0, z0, dx, dz, c, R)) return true;
+    for (const c of this.coverAlong(x0, z0, x1, z1, notOverhead)) if (sweepBox(x0, z0, dx, dz, c, R)) return true;
     return false;
   }
 
@@ -1680,8 +1769,8 @@ export class FpsSim {
     const reach = Math.min(FPS_TUNING.ENEMY.PROTECT_R, len - 0.3);
     const dir: Vec3 = [dx / len, 0, dz / len];
     const o: Vec3 = [x, 0.7, z];
-    for (const c of this.cover) {
-      if (c.h < 0.9) continue;
+    for (const c of this.coverAlong(x, z, x + dir[0] * reach, z + dir[2] * reach)) {
+      if (c.h < 0.9 || isOverhead(c)) continue;
       const t = rayAABB(o, dir, aabbOfCover(c));
       if (t !== null && t < reach) return true;
     }
@@ -1693,8 +1782,8 @@ export class FpsSim {
   private spotsBehindCover(e: FpsEnemy, r: number): [number, number][] {
     const out: [number, number][] = [];
     const pad = FPS_TUNING.ENEMY.BODY_R + 0.25;
-    for (const c of this.cover) {
-      if (c.h < 0.9) continue;
+    for (const c of this.coverIn(e.x, e.z, r)) {
+      if (c.h < 0.9 || isOverhead(c)) continue;
       const dx = Math.max(Math.abs(e.x - c.x) - c.w / 2, 0), dz = Math.max(Math.abs(e.z - c.z) - c.d / 2, 0);
       if (dx * dx + dz * dz > r * r) continue;
       const ax = c.x - e.seenX, az = c.z - e.seenZ, al = Math.hypot(ax, az) || 1;
@@ -1709,8 +1798,8 @@ export class FpsSim {
 
   /** Is there anything tall enough to hide behind within r of (x,z)? */
   private coverWithin(x: number, z: number, r: number): boolean {
-    for (const c of this.cover) {
-      if (c.h < 0.9) continue;
+    for (const c of this.coverIn(x, z, r)) {
+      if (c.h < 0.9 || isOverhead(c)) continue;
       const dx = Math.max(Math.abs(x - c.x) - c.w / 2, 0), dz = Math.max(Math.abs(z - c.z) - c.d / 2, 0);
       if (dx * dx + dz * dz <= r * r) return true;
     }
@@ -1720,8 +1809,8 @@ export class FpsSim {
   /** True if (x,z) is right up against a box tall enough to duck behind. */
   private nearCover(x: number, z: number): boolean {
     const R = FPS_TUNING.ENEMY.BODY_R + 0.9;
-    for (const c of this.cover) {
-      if (c.h < 0.9) continue;
+    for (const c of this.coverIn(x, z, R)) {
+      if (c.h < 0.9 || isOverhead(c)) continue;
       if (Math.abs(x - c.x) < c.w / 2 + R && Math.abs(z - c.z) < c.d / 2 + R) return true;
     }
     return false;
@@ -1787,7 +1876,7 @@ export class FpsSim {
 
   /** Move a body by (dx,dz) without ever entering geometry or leaving the bounds. */
   private shove(e: FpsEnemy, dx: number, dz: number): void {
-    const [nx, nz] = slideMove(e.x, e.z, e.x + dx, e.z + dz, FPS_TUNING.ENEMY.BODY_R, this.cover);
+    const [nx, nz] = slideMove(e.x, e.z, e.x + dx, e.z + dz, FPS_TUNING.ENEMY.BODY_R, this.coverAlong(e.x, e.z, e.x + dx, e.z + dz, notOverhead));
     const b = this.bounds;
     e.x = Math.max(b.minX, Math.min(b.maxX, nx));
     e.z = Math.max(b.minZ, Math.min(b.maxZ, nz));
@@ -1843,7 +1932,7 @@ export class FpsSim {
     let part: HitPart | null = null;
     let hitBox: [Vec3, Vec3] | null = null;
     let hitGround = false;
-    for (const c of this.cover) {
+    for (const c of this.coverOnRay(from, dir, FPS_TUNING.MAX_RAY)) {
       const box = aabbOfCover(c);
       const tc = rayAABB(from, dir, box);
       if (tc !== null && tc < bestT) { bestT = tc; part = null; hitBox = box; hitGround = false; }
@@ -1906,7 +1995,7 @@ export class FpsSim {
     const d: Vec3 = [playerEye[0] - from[0], playerEye[1] - from[1], playerEye[2] - from[2]];
     const dist = Math.hypot(d[0], d[1], d[2]) || 1;
     const nd: Vec3 = [d[0] / dist, d[1] / dist, d[2] / dist];
-    for (const c of this.cover) {
+    for (const c of this.coverAlong(from[0], from[2], playerEye[0], playerEye[2])) {
       const t = rayAABB(from, nd, aabbOfCover(c));
       if (t !== null && t < dist - 0.4) return false;
     }
@@ -1919,7 +2008,7 @@ export class FpsSim {
     const R = FPS_TUNING.ENEMY.BODY_R;
     let nx = x, nz = z;
     for (let pass = 0; pass < 2; pass++) {
-      for (const c of this.cover) {
+      for (const c of this.coverIn(nx, nz, R + 0.5, notOverhead)) {
         const hx = c.w / 2 + R, hz = c.d / 2 + R;
         const dx = nx - c.x, dz = nz - c.z;
         if (Math.abs(dx) < hx && Math.abs(dz) < hz) {
@@ -1934,7 +2023,7 @@ export class FpsSim {
   /** True if a body of radius BODY_R at (x,z) would be inside geometry. */
   private inCover(x: number, z: number): boolean {
     const R = FPS_TUNING.ENEMY.BODY_R;
-    for (const c of this.cover) {
+    for (const c of this.coverIn(x, z, R, notOverhead)) {
       if (Math.abs(x - c.x) < c.w / 2 + R && Math.abs(z - c.z) < c.d / 2 + R) return true;
     }
     return false;
@@ -1976,7 +2065,7 @@ export class FpsSim {
     const step = Math.min(E.MOVE_SPEED * speedMult * dt, len);
     // Slide toward the target instead of "step then eject": walls become solid, and an
     // enemy pressing into one now hugs it rather than popping through to the far side.
-    const [nx, nz] = slideMove(e.x, e.z, e.x + ux * step, e.z + uz * step, R, this.cover);
+    const [nx, nz] = slideMove(e.x, e.z, e.x + ux * step, e.z + uz * step, R, this.coverAlong(e.x, e.z, e.x + ux * step, e.z + uz * step, notOverhead));
     const b = this.bounds;
     const fx = Math.max(b.minX, Math.min(b.maxX, nx));
     const fz = Math.max(b.minZ, Math.min(b.maxZ, nz));
@@ -2022,6 +2111,7 @@ export class FpsSim {
     // used are still in your pouch.
     this.armor = 0; this.plateDoneAt = 0;
     this.drops = []; this.liveGrenades = [];
+    this.placePickups();
     // Back to the primary, both weapons topped up.
     this.activeSlot = 0;
     this.ammoBySlot = this.loadout.map((id) => this.resolveGun(id).magazine);
@@ -2172,6 +2262,86 @@ export class FpsSim {
     return c ? { hp: c.hp, alive: c.alive } : null;
   }
 
+  // ── Free-for-all (the server is the referee) ──
+
+  /** Where another player is being DRAWN, so your rounds can hit them. `feet` is
+   *  their feet height (a crate top, a container), `crouch` 0..1. */
+  setRival(id: string, x: number, z: number, feet: number, crouch: number, alive: boolean): void {
+    const eyeY = feet + lerp(1.6, 1.02, clamp01(crouch));
+    const r = this.rivals.get(id);
+    if (r) { r.x = x; r.z = z; r.feet = feet; r.eyeY = eyeY; r.alive = alive; return; }
+    this.rivals.set(id, { x, z, feet, eyeY, alive });
+  }
+
+  removeRival(id: string): void { this.rivals.delete(id); }
+
+  rivalIds(): string[] { return [...this.rivals.keys()]; }
+
+  /** The server says a round hit you and you now have `hp`. Plays it like any hit
+   *  (the `playerHit` event drives the flinch, the red edge and the direction
+   *  arrow), and puts you down at zero. */
+  applyServerHit(hp: number, part: HitPart, from: Vec3): void {
+    if (!this.playerAlive) return;
+    const dmg = Math.max(0, this.playerHp - hp);
+    this.playerHp = Math.max(0, hp);
+    this.damageTaken += dmg;
+    this.lastHitPart = part;
+    this.hitParts[part]++;
+    const me = this.playerPos;
+    const fromDir = normalize([from[0] - me[0], 0, from[2] - me[2]]);
+    if (dmg > 0) this.push([], { kind: 'playerHit', damage: dmg, part, from, fromDir, hp: this.playerHp });
+    if (this.playerHp <= 0) {
+      this.playerAlive = false;
+      this.push([], { kind: 'playerDown' });
+    }
+  }
+
+  /** The server's word on your health (a medkit, or a correction). No flinch. */
+  setServerHp(hp: number): void {
+    if (this.playerAlive) this.playerHp = Math.max(0, Math.min(FPS_TUNING.PLAYER_HP, hp));
+  }
+
+  /** The server says you're dead (a missed hit message, a reconnect). */
+  serverDown(): void {
+    if (!this.playerAlive) return;
+    this.playerHp = 0;
+    this.playerAlive = false;
+    this.push([], { kind: 'playerDown' });
+  }
+
+  /** Back in, dropped with this loadout: full health, full magazines, slot 0. */
+  serverRespawn(loadout: GunId[]): void {
+    this.playerAlive = true;
+    this.playerHp = FPS_TUNING.PLAYER_HP;
+    this.armor = 0;
+    this.plateDoneAt = 0;
+    this.startLife();
+    loadout.slice(0, this.loadout.length).forEach((id, i) => {
+      if (this.loadout[i] !== id) this.replaceGun(i, id);
+    });
+    this.ammoBySlot = this.loadout.map((id) => this.resolveGun(id).magazine);
+    this.reloading = false;
+    if (this.activeSlot !== 0) this.switchGun(0);
+  }
+
+  /** Put a different gun in loadout slot `slot` (a gun picked up off the floor),
+   *  full magazine. If it's the one in your hands you raise the new one. */
+  replaceGun(slot: number, id: GunId): void {
+    if (slot < 0 || slot >= this.loadout.length) return;
+    this.loadout[slot] = id;
+    const g = this.resolveGun(id);
+    this.ammoBySlot[slot] = g.magazine;
+    this.slotMags[slot] = g.magazine;
+    if (slot === this.activeSlot) {
+      this.gun = g;
+      this.fireMode = (GUN_FIRE_MODES[g.id] ?? ['auto'])[0];
+      this.reloading = false;
+      this.burstLeft = 0;
+      this.nextShotAt = this.time + gunHandling(g).swapTime;
+    }
+    this.events.push({ kind: 'weaponSwitch', gunId: this.gun.id, slot: this.activeSlot, name: this.gun.name });
+  }
+
   /** Survival re-arm · REVIVE: bring the player back from death at full health
    *  with a longer mercy window, and clear the swarm that downed them so the
    *  restart is fair. The scene resumes the wave loop from here. No-op if alive.
@@ -2274,7 +2444,7 @@ export class FpsSim {
       grenades: this.grenades,
       /** 0..1 progress fitting a plate, or -1 when not fitting one. */
       plateProgress: this.plateDoneAt > 0 ? 1 - (this.plateDoneAt - this.time) / FPS_TUNING.ARMOR.APPLY_S : -1,
-      drops: this.drops.map((d) => ({ id: d.id, kind: d.kind, x: d.x, z: d.z })),
+      drops: this.drops.map((d) => ({ id: d.id, kind: d.kind, x: d.x, z: d.z, y: d.y })),
       liveGrenades: this.liveGrenades.map((g) => ({ id: g.id, x: g.pos[0], y: g.pos[1], z: g.pos[2] })),
       playerAlive: this.playerAlive,
       enemies: this.enemies.map((e) => ({
@@ -2426,9 +2596,16 @@ export function slideMove(
   return ejectEmbedded(px, pz, r, boxes, ox, oz);
 }
 
+/** A box hanging above head height (a floor slab, a lintel): ground-level bodies
+ *  pass under it, so enemy steering and cover-seeking ignore it. */
+export function isOverhead(c: CoverBox): boolean {
+  return (c.y0 ?? 0) > 1.2;
+}
+const notOverhead = (c: CoverBox) => !isOverhead(c);
+
 export function aabbOfCover(c: CoverBox): [Vec3, Vec3] {
   return [
-    [c.x - c.w / 2, 0, c.z - c.d / 2],
+    [c.x - c.w / 2, c.y0 ?? 0, c.z - c.d / 2],
     [c.x + c.w / 2, c.h, c.z + c.d / 2],
   ];
 }

@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { FpsSim, FPS_TUNING, type FpsInput, type Vec3, type CoverBox, type FpsEvent } from '../FpsSim';
-import { GRENADE, stepGrenade, throwVelocity, blastDamage, type LiveGrenade } from '../grenade';
+import { GRENADE, stepGrenade, throwVelocity, blastDamage, blastFraction, predictThrow, type LiveGrenade } from '../grenade';
 import { mulberry32 } from '../endless';
 
 const A = FPS_TUNING.ARMOR;
@@ -147,4 +147,63 @@ describe('grenades', () => {
     expect(sim.armor).toBeLessThan(A.PLATE);
     expect(sim.playerAlive).toBe(true); // half damage to yourself: it hurts, it shouldn't one-shot you
   });
+
+  it('the aim arc ends exactly where the thrown grenade goes off', () => {
+    const wall: CoverBox = { x: 0, z: -7, w: 6, d: 0.6, h: 3 };
+    const eye: Vec3 = [0, 1.6, 0];
+    const dir: Vec3 = [0.2, 0.1, -0.97];
+    const n = Math.hypot(...dir); const d: Vec3 = [dir[0] / n, dir[1] / n, dir[2] / n];
+    const { end, points } = predictThrow(eye, d, [wall], 1 / 60);
+    expect(points.length).toBeGreaterThan(10);
+    const sim = new FpsSim({ enemies: [], cover: [wall], supplies: { plates: 0, grenades: 1 } });
+    run(sim, 1 / 60, input({ wantGrenade: true, origin: eye, dir: d }));
+    let last: Vec3 = [0, 0, 0];
+    for (let i = 0; i < 300; i++) {
+      const live = sim.liveGrenades[0];
+      if (live) last = [live.pos[0], live.pos[1], live.pos[2]];
+      const evs = sim.step(1 / 60, input());
+      if (evs.some((e) => e.kind === 'grenadeExplode')) break;
+    }
+    // Same flight, same bounces off the wall: the ring is where the bang lands.
+    expect(Math.hypot(end[0] - last[0], end[2] - last[2])).toBeLessThan(0.35);
+    expect(end[2]).toBeGreaterThan(-7); // bounced back off the wall, not through it
+  });
+
+  it('takes more than half of anyone\'s health inside ~4 m, and kills up close', () => {
+    expect(blastFraction(1)).toBe(1);
+    expect(blastFraction(3)).toBeGreaterThan(0.5);
+    expect(blastFraction(4.2)).toBeGreaterThan(0.5);
+    expect(blastFraction(GRENADE.RADIUS)).toBe(0);
+    // Tough campaign enemies (scaled health) are hit just as hard, as a share.
+    const sim = new FpsSim({ enemies: [{ pos: [0, -3], hp: 260 }], respawnEnabled: false, rng: mulberry32(2) });
+    sim.setAllActive(false);
+    const e = sim.getEnemies()[0];
+    const before = e.hp;
+    dropLiveGrenade(sim, [1.5, GRENADE.R, -3]); // 1.5 m away, about to go off
+    run(sim, 0.2, input({ origin: [0, 1.6, 30] }));  // you, well clear
+    expect(before - Math.max(0, e.hp)).toBeGreaterThan(before / 2);
+  });
+
+  it('your own grenade at your feet takes more than half your health', () => {
+    const sim = new FpsSim({ enemies: [], supplies: { plates: 0, grenades: 1 } });
+    run(sim, 0.05, input({ wantGrenade: true, dir: [0, -1, 0] as Vec3 }));
+    run(sim, GRENADE.FUSE + 0.2);
+    expect(sim.playerHp).toBeLessThan(FPS_TUNING.PLAYER_HP / 2);
+  });
+
+  it('a boss loses only a slice of its bar to one grenade', () => {
+    const sim = new FpsSim({ enemies: [{ pos: [0, -3], hp: 600, boss: true }], respawnEnabled: false, rng: mulberry32(2) });
+    sim.setAllActive(false);
+    const b = sim.getEnemies()[0];
+    dropLiveGrenade(sim, [0.5, GRENADE.R, -3]);
+    run(sim, 0.2, input({ origin: [0, 1.6, 30] }));
+    expect(b.alive).toBe(true);
+    expect(b.hp).toBeGreaterThanOrEqual(600 * (1 - GRENADE.BOSS_MULT) - 1);
+    expect(b.hp).toBeLessThan(600);
+  });
 });
+
+/** A grenade already resting at `pos` with its fuse nearly out (no throw, no wake-up from standing close). */
+function dropLiveGrenade(sim: FpsSim, pos: Vec3): void {
+  sim.liveGrenades.push({ id: 9999, pos: [...pos] as Vec3, vel: [0, 0, 0], explodeAt: sim.time + 0.05, fromStock: false });
+}

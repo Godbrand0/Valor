@@ -30,6 +30,7 @@ pub struct AppState {
     pub game_server:       services::game_server::GameServerHandle,
     pub arena_server:      services::arena_server::ArenaServerHandle,
     pub coop_server:       services::coop_server::CoopServerHandle,
+    pub ffa_server:        services::ffa_server::FfaServerHandle,
     pub live_fight_sessions: std::sync::Arc<DashMap<Uuid, services::battle::LiveFightSession>>,
     pub endless_sessions: std::sync::Arc<DashMap<Uuid, services::battle::EndlessSession>>,
     pub reconcile_running: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -130,6 +131,8 @@ async fn main() -> anyhow::Result<()> {
     // party never settles a payout, so it never needs to reach back into
     // AppState at all. See coop_server.rs's module doc.
     let coop_server = services::coop_server::CoopServerHandle::spawn();
+    // Free-for-all rounds: in-memory like co-op, nothing to settle afterwards.
+    let ffa_server = services::ffa_server::FfaServerHandle::spawn();
 
     // Guards /battles/bounties/reconcile against pile-up: the GitHub Actions cron
     // fires it every 15 minutes regardless of whether the previous run finished, and
@@ -181,6 +184,7 @@ async fn main() -> anyhow::Result<()> {
         game_server:    game_server.clone(),
         arena_server:   arena_server.clone(),
         coop_server:    coop_server.clone(),
+        ffa_server:     ffa_server.clone(),
         live_fight_sessions: live_fight_sessions.clone(),
         endless_sessions: endless_sessions.clone(),
         reconcile_running: reconcile_running.clone(),

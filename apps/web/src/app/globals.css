@@ -52,6 +52,19 @@ html {
   scroll-behavior: smooth;
 }
 
+/* Phones: a smaller root size. Every Tailwind rem size (text-sm, p-4, gap-3…)
+   follows it, so labels fit their buttons on one line instead of wrapping and
+   swelling the box. */
+@media (max-width: 430px) { html { font-size: 14px; } }
+@media (max-width: 360px) { html { font-size: 13px; } }
+@media (orientation: landscape) and (max-height: 500px) { html { font-size: 14px; } }
+
+/* The game's menus (pause, settings, operations, debrief, death card) are sized in
+   px for a laptop; on a short phone screen draw them smaller as a whole. The touch
+   controls are not inside these, so their drag maths is untouched. */
+@media (pointer: coarse) and (max-height: 500px) { .valor-menu { zoom: 0.8; } }
+@media (pointer: coarse) and (max-height: 340px) { .valor-menu { zoom: 0.72; } }
+
 body {
   background-color: var(--color-valor-dark);
   color: #e2e8f0;

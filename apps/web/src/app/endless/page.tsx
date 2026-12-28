@@ -16,6 +16,7 @@ import IdentityVerification from '@/components/onboarding/IdentityVerification';
 import WaveBoard from '@/components/battle/WaveBoard';
 import LoadingScreen from '@/components/ui/LoadingScreen';
 import { useFightSupplies } from '@/hooks/useSupplies';
+import { GameLoader } from '@/components/game/GameLoader';
 
 const tactical = Rajdhani({
   subsets: ['latin'],
@@ -28,11 +29,8 @@ const ValorScene = dynamic(
   () => retryImport(() => import('@/engine/scene/ValorScene')).then((m) => m.ValorScene),
   {
     ssr: false,
-    loading: () => (
-      <div className="fixed inset-0 bg-black flex items-center justify-center">
-        <div className="text-2xl font-black text-white">LOADING ENDLESS…</div>
-      </div>
-    ),
+    // The run's GameLoader covers the download and the build.
+    loading: () => <div className="fixed inset-0 bg-black" />,
   }
 );
 
@@ -95,6 +93,13 @@ export default function EndlessPage() {
   const onWaveCleared = useCallback(() => { void progress.clearWave(); }, [progress]);
   const onDeath = useCallback((wave: number) => { void progress.reportDeath(wave); }, [progress]);
 
+  // The loading screen, once per entry into a run (each entry mounts a fresh scene).
+  const [entry, setEntry] = useState(0);
+  useEffect(() => { if (playing) setEntry((n) => n + 1); }, [playing]);
+  const [readyEntry, setReadyEntry] = useState(0);
+  const [loadedEntry, setLoadedEntry] = useState(0);
+  const onSceneReady = useCallback(() => setReadyEntry(entry), [entry]);
+
   // Redirect in an effect, never during render. `router.replace` reaches for
   // `location`, which does not exist on the server, so calling it in the render
   // body threw `ReferenceError: location is not defined` out of an uncaught
@@ -125,6 +130,7 @@ export default function EndlessPage() {
     return (
       <div className={tactical.variable} style={{ position: 'fixed', inset: 0 }}>
         <ValorScene
+          onReady={onSceneReady}
           endless={{ seed, startWave, onWaveCleared, onDeath }}
           walletAddress={address}
           supplies={fightSupplies.supplies}
@@ -138,6 +144,16 @@ export default function EndlessPage() {
           fieldKit={fieldKit}
           onExit={() => { progress.exit(); setPlaying(false) }}
         />
+        {loadedEntry !== entry && (
+          <GameLoader
+            key={entry}
+            mode="endless"
+            title="No Exit"
+            subtitle={startWave > 1 ? `Wave ${startWave} · picking up where you fell` : 'Wave 1 · each room hits harder'}
+            ready={readyEntry === entry && entry > 0}
+            onDone={() => setLoadedEntry(entry)}
+          />
+        )}
       </div>
     );
   }

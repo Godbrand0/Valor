@@ -16,7 +16,7 @@ import { useFrame } from '@react-three/fiber';
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import {
-  TILE, halfWOf, hillHeight, treesForTile, housesForTile, grassForTile, tilesAround,
+  TILE, halfWOf, cXOf, hillHeight, treesForTile, housesForTile, grassForTile, tilesAround,
   COMPOUND_HALF_D, type OutskirtsStyle, type OutskirtsOpts, type TreeSpec,
 } from './outskirtsLayout';
 
@@ -74,8 +74,9 @@ const PALETTES: Record<OutskirtsStyle, Palette> = {
 
 /** One terrain tile: a segmented plane with heights and vertex colours baked in. */
 function terrainGeometry(z0: number, opts: OutskirtsOpts, pal: Palette): THREE.BufferGeometry {
-  const g = new THREE.PlaneGeometry(halfWOf(opts) * 2, TILE, 56, 16);
+  const g = new THREE.PlaneGeometry(halfWOf(opts) * 2, TILE, opts.sea ? 112 : 56, 16);
   g.rotateX(-Math.PI / 2);
+  g.translate(cXOf(opts), 0, 0);
   const pos = g.attributes.position as THREE.BufferAttribute;
   const colors = new Float32Array(pos.count * 3);
   const low = new THREE.Color(pal.low), mid = new THREE.Color(pal.mid), high = new THREE.Color(pal.high);
@@ -87,7 +88,8 @@ function terrainGeometry(z0: number, opts: OutskirtsOpts, pal: Palette): THREE.B
     // Valley floor → grassy slope → darker crest, with a little noise so slopes
     // don't band.
     const t = Math.min(1, Math.max(0, h / 9 + Math.sin(x * 0.7 + z * 0.43) * 0.06));
-    if (t < 0.4) c.copy(low).lerp(mid, t / 0.4); else c.copy(mid).lerp(high, (t - 0.4) / 0.6);
+    if (h < -0.5) c.set('#6d6a58');                 // seabed: sand under the water
+    else if (t < 0.4) c.copy(low).lerp(mid, t / 0.4); else c.copy(mid).lerp(high, (t - 0.4) / 0.6);
     colors[i * 3] = c.r; colors[i * 3 + 1] = c.g; colors[i * 3 + 2] = c.b;
   }
   g.setAttribute('color', new THREE.BufferAttribute(colors, 3));
@@ -154,7 +156,7 @@ export function Outskirts({ style, endless, minimal, viewZ, field }: {
   style: OutskirtsStyle;
   /** Open-country op: hills start past the field's edge, no houses, no floor grass
    *  (FieldScenery grows its own). */
-  field?: { inner: number; halfD: number; centerZ: number; halfW: number };
+  field?: { inner: number; halfD: number; centerZ: number; halfW: number; centerX?: number; sea?: 'east' };
   endless: boolean;
   /** Lowest quality tier: no grass, half the trees. */
   minimal: boolean;
@@ -162,8 +164,8 @@ export function Outskirts({ style, endless, minimal, viewZ, field }: {
   viewZ: () => number;
 }) {
   const opts = useMemo<OutskirtsOpts>(
-    () => (field ? { ends: true, inner: field.inner, halfD: field.halfD, centerZ: field.centerZ, halfW: field.halfW, houses: false } : { ends: !endless }),
-    [endless, field?.inner, field?.halfD, field?.centerZ, field?.halfW], // eslint-disable-line react-hooks/exhaustive-deps
+    () => (field ? { ends: true, inner: field.inner, halfD: field.halfD, centerZ: field.centerZ, halfW: field.halfW, centerX: field.centerX, sea: field.sea, houses: false } : { ends: !endless }),
+    [endless, field?.inner, field?.halfD, field?.centerZ, field?.halfW, field?.centerX, field?.sea], // eslint-disable-line react-hooks/exhaustive-deps
   );
   const pal = PALETTES[style];
   const treesPerTile = minimal ? 22 : 46;

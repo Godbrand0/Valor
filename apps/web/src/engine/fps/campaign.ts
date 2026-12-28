@@ -11,6 +11,10 @@
  */
 
 import type { CoverBox, EnemySpec, Attachment } from './index';
+import { structureCover, structureFootprint, structurePickups, type StructureSpec } from './structures';
+import { buildTown, carBoxes, truckBoxes, type TownLayout } from './town';
+import { buildFarm, type FarmLayout } from './farm';
+import { buildPort, type PortLayout } from './port';
 import type { GunId } from '../combat/GunStats';
 
 export interface Objective {
@@ -52,7 +56,24 @@ export interface Mission {
    *  edge of the map, drawn as a fence. */
   terrain?: 'field';
   /** Open-country scenery: the dirt path (a polyline) and the road (along X). */
-  field?: { path: [number, number][]; road?: { z: number; width: number } };
+  field?: {
+    path: [number, number][];
+    /** The road along X; it stops at `toX` when it runs into something (the port gate). */
+    road?: { z: number; width: number; toX?: number };
+    /** Which side of the map is coast instead of hills (the sea past the edge). */
+    sea?: 'east';
+  };
+  /** Buildings standing in the map (fps/structures.ts). Their walls must also be in
+   *  `cover` (structureCover) — the sim only knows boxes; the scene draws these. */
+  structures?: StructureSpec[];
+  /** A town in the map (fps/town.ts): its buildings are in `structures`, its boxes in
+   *  `cover`; the scene draws its streets and furniture from this. */
+  town?: TownLayout;
+  /** A farm (fps/farm.ts) and a container port (fps/port.ts), the same way. */
+  farm?: FarmLayout;
+  port?: PortLayout;
+  /** Kit lying in the level from the start (plates in a house…). */
+  pickups?: { kind: 'plate' | 'grenade'; pos: [number, number]; y?: number }[];
   /** Where the player (and the enemies' safety box) may go. Defaults to the
    *  authored compound's box (x ±9.4, z −17.6..17.4). */
   bounds?: { minX: number; maxX: number; minZ: number; maxZ: number };
@@ -230,43 +251,41 @@ const C_OBJ = { breach: [0, 4.5] as [number, number], push: [0, -5.5] as [number
 //    truck abandoned on it), then on into a treeline. Cover is what the land has:
 //    rocks, tree trunks, fallen logs and the vehicles. Fewer trees than grass. +z is
 //    south (the start), the push runs toward −z. ──
-// The map runs well past the original route in every direction: x ±62, z −98..64.
-// No fence: its edge is the foot of the hills (Outskirts rings exactly this box).
-const F_BOUNDS = { minX: -62, maxX: 62, minZ: -98, maxZ: 64 };
+// The map runs far past the original route in every direction: x ±92, z −140..96
+// (about 2.2× the first cut). No fence: its edge is the foot of the hills (Outskirts
+// rings exactly this box). Everything below derives from it, so growing it again is
+// a change to this line plus, if you want them, more squads.
+// East of x 92 is the coast: a strip of country then the port, its quay the edge.
+const F_BOUNDS = { minX: -92, maxX: 184, minZ: -256, maxZ: 96 };
+/** Run north far enough and the country gives way to a town (fps/town.ts). */
+const F_TOWN: TownLayout = buildTown(-146, 84);
+/** Between the road's woods and the town, east of the trail: a farm. */
+const F_FARM: FarmLayout = buildFarm(22, -64);
+/** The coast: the road runs east to the port gate, the quay is the map's east edge. */
+const F_PORT: PortLayout = buildPort(100, F_BOUNDS.maxX, 40, -80, -20);
+/** The built-up places and a little margin round them: no field scatter in here. */
+const F_ZONES = [F_TOWN.area, F_FARM.area, ...F_FARM.tracks, F_PORT.area];
+const inTown = (x: number, z: number, m = 0) => F_ZONES.some((a) => z < a.maxZ + m && z > a.minZ - m && x > a.minX - m && x < a.maxX + m);
 const F_START: [number, number] = [0, 39];
 /** The map's edge: four invisible walls where the hills begin (the climb is the
  *  boundary you see; these just keep bodies on the flat). */
-const F_WALLS: CoverBox[] = [
-  { x: -62.6, z: -17, w: 0.6, d: 164, h: WALL_H }, { x: 62.6, z: -17, w: 0.6, d: 164, h: WALL_H },
-  { x: 0, z: 64.6, w: 125.8, d: 0.6, h: WALL_H }, { x: 0, z: -98.6, w: 125.8, d: 0.6, h: WALL_H },
-];
+const F_WALLS: CoverBox[] = (() => {
+  const b = F_BOUNDS, cx = (b.minX + b.maxX) / 2, cz = (b.minZ + b.maxZ) / 2;
+  const w = b.maxX - b.minX + 1.8, d = b.maxZ - b.minZ + 1.8;
+  return [
+    { x: b.minX - 0.6, z: cz, w: 0.6, d, h: WALL_H }, { x: b.maxX + 0.6, z: cz, w: 0.6, d, h: WALL_H },
+    { x: cx, z: b.maxZ + 0.6, w, d: 0.6, h: WALL_H }, { x: cx, z: b.minZ - 0.6, w, d: 0.6, h: WALL_H },
+  ];
+})();
 /** The road: centre line z, full width (both lanes). Scenery reads it too. */
-export const F_ROAD = { z: -20, width: 7 };
+export const F_ROAD = { z: -20, width: 7, toX: F_PORT.area.minX + 1 };
 /** The dirt path the level is walked along, as a polyline (scenery paints it). */
 export const F_PATH: [number, number][] = [
-  [0, 64], [0.5, 52], [0, 42], [0, 34], [-3, 26], [-2.5, 17], [1.5, 7], [1, -4], [-1, -14], [-1, -24], [2.5, -32], [4, -45],
-  [8, -62], [6, -80], [9, -98],
+  [-4, 96], [-2, 84], [1, 74], [0, 64], [0.5, 52], [0, 42], [0, 34], [-3, 26], [-2.5, 17], [1.5, 7], [1, -4], [-1, -14], [-1, -24], [2.5, -32], [4, -45],
+  [8, -62], [6, -80], [9, -98], [5, -112], [10, -126], [4, -138], [0, -146],
 ];
-/**
- * A car parked along X, as TWO boxes: the body (sill to bonnet, full length) and the
- * cabin on top. One 1.45 m box over the whole car stopped every round aimed over the
- * bonnet in mid-air. FieldScenery draws the car from the 'car' box's footprint.
- */
-function car(x: number, z: number): CoverBox[] {
-  return [
-    { x, z, w: 4.4, d: 1.9, h: 1.0, kind: 'car' },
-    { x, z, w: 2.2, d: 1.6, h: 1.45, kind: 'cabin' },
-  ];
-}
-/** A box truck along X: the lower body, then the cargo box and the cab above it. */
-function truck(x: number, z: number): CoverBox[] {
-  const L = 6.2, W = 2.4;
-  return [
-    { x, z, w: L, d: W, h: 1.6, kind: 'truck' },
-    { x: x - L * 0.16, z, w: L * 0.68, d: W, h: 2.6, kind: 'cabin' },
-    { x: x + L * 0.37, z, w: L * 0.2, d: W * 0.86, h: 1.85, kind: 'cabin' },
-  ];
-}
+const car = (x: number, z: number) => carBoxes(x, z);
+const truck = (x: number, z: number) => truckBoxes(x, z);
 const F_COVER: CoverBox[] = [
   // rocks: low enough to crouch behind, a few boulders you can stand behind
   { x: -8, z: 30, w: 2.4, d: 1.8, h: 1.2, kind: 'rock' }, { x: 7.5, z: 26, w: 3.2, d: 2.4, h: 1.8, kind: 'rock' },
@@ -294,7 +313,7 @@ const F_COVER: CoverBox[] = [
   ...car(-50, -21.4), ...car(-37, -18.4), ...truck(36, -21.2), ...car(52, -18.3), ...car(44, -25.8),
   { x: 0.5, z: -22.8, w: 2.6, d: 0.6, h: 0.9, kind: 'barrier' },
 ];
-// ── Squads all over the wider map (rooms 4-8): optional, posted in pairs behind
+// ── Squads all over the wider map (rooms 4-12): optional, posted in pairs behind
 //    their own rocks. Out here they wake on sight or sound, then hunt. ──
 const F_SQUAD_ROCKS: CoverBox[] = [
   { x: -46, z: 24, w: 2.4, d: 1.8, h: 1.4, kind: 'rock' }, { x: -41, z: 19, w: 2.0, d: 1.6, h: 1.3, kind: 'rock' },   // west meadow
@@ -302,6 +321,11 @@ const F_SQUAD_ROCKS: CoverBox[] = [
   { x: -44, z: -36, w: 2.4, d: 2.0, h: 1.5, kind: 'rock' }, { x: -50, z: -42, w: 2.0, d: 1.6, h: 1.2, kind: 'rock' }, // west, over the road
   { x: 42, z: -48, w: 2.6, d: 2.0, h: 1.6, kind: 'rock' }, { x: 47, z: -55, w: 2.2, d: 1.8, h: 1.4, kind: 'rock' },   // east, over the road
   { x: -4, z: -76, w: 2.6, d: 2.0, h: 1.5, kind: 'rock' }, { x: 4, z: -80, w: 2.4, d: 1.8, h: 1.4, kind: 'rock' },    // north woods
+  // the wider country (rooms 9-12)
+  { x: -76, z: 4, w: 2.6, d: 2.0, h: 1.5, kind: 'rock' }, { x: -70, z: -3, w: 2.2, d: 1.8, h: 1.3, kind: 'rock' },     // far west
+  { x: 76, z: 2, w: 2.6, d: 2.0, h: 1.6, kind: 'rock' }, { x: 71, z: 9, w: 2.0, d: 1.8, h: 1.3, kind: 'rock' },        // far east
+  { x: -24, z: -118, w: 2.6, d: 2.2, h: 1.6, kind: 'rock' }, { x: -16, z: -124, w: 2.2, d: 1.8, h: 1.4, kind: 'rock' }, // deep woods
+  { x: 30, z: 76, w: 2.4, d: 2.0, h: 1.5, kind: 'rock' }, { x: 37, z: 81, w: 2.0, d: 1.6, h: 1.3, kind: 'rock' },      // the south hill
 ];
 const F_SQUADS: EnemySpec[] = [
   { pos: [-48, 24], room: 4 }, { pos: [-42.8, 19], room: 4 },
@@ -309,6 +333,20 @@ const F_SQUADS: EnemySpec[] = [
   { pos: [-44, -37.8], room: 6 }, { pos: [-50, -43.6], room: 6 },
   { pos: [42, -49.8], room: 7 }, { pos: [47, -56.7], room: 7 },
   { pos: [-4, -77.8], room: 8 }, { pos: [4, -81.7], room: 8 },
+  { pos: [-78, 4], room: 9 }, { pos: [-71.8, -3], room: 9 },
+  { pos: [78.1, 2], room: 10 }, { pos: [72.8, 9], room: 10 },
+  { pos: [-24, -120], room: 11 }, { pos: [-16, -125.7], room: 11 },
+  { pos: [30, 78], room: 12 }, { pos: [37, 82.6], room: 12 },
+  // the town (rooms 13-15): on the streets, among the parked cars
+  { pos: [-40, -174.5], room: 13 }, { pos: [-34, -176], room: 13 }, { pos: [-48, -175.5], room: 13 },
+  { pos: [38, -219.5], room: 14 }, { pos: [44, -221], room: 14 }, { pos: [31, -220.5], room: 14 },
+  { pos: [1.2, -198], room: 15 }, { pos: [-1.4, -204], room: 15 },
+  // the farm (room 16): in the yard between the tractor and the bales
+  { pos: [52, -99.4], room: 16 }, { pos: [47.5, -99.5], room: 16 }, { pos: [49.5, -102.5], room: 16 },
+  // the port (rooms 17-19): a lane in the container yard, the harbour office, the quay
+  { pos: [138, -61.3], room: 17 }, { pos: [144, -61.3], room: 17 }, { pos: [152.2, -58], room: 17 },
+  { pos: [119.5, -27], room: 18 }, { pos: [124, -25], room: 18 }, { pos: [121, -31.5], room: 18 },
+  { pos: [172, -22], room: 19 }, { pos: [175, -26.5], room: 19 },
 ];
 
 /** Distance from (x,z) to a polyline. */
@@ -341,7 +379,32 @@ function fieldScatter(fixed: readonly CoverBox[], posts: readonly [number, numbe
   const r1 = (v: number) => Math.round(v * 10) / 10;
   const clear = (c: CoverBox, gap: number) => [...fixed, ...out].every((o) =>
     Math.abs(c.x - o.x) > (c.w + o.w) / 2 + gap || Math.abs(c.z - o.z) > (c.d + o.d) / 2 + gap);
-  for (let tries = 0; tries < 3000 && out.length < 80; tries++) {
+  // About one prop per 190 m² of open land, however big the map grows.
+  const fieldArea = (F_BOUNDS.maxX - F_BOUNDS.minX) * (F_BOUNDS.maxZ - F_BOUNDS.minZ)
+    - [F_TOWN.area, F_FARM.area, F_PORT.area].reduce((a, r) => a + (r.maxX - r.minX) * (r.maxZ - r.minZ), 0);
+  // Abandoned cars out on the grass, not just on the road: singles and pairs, parked
+  // any which way, now and then a truck. Placed first so they get room.
+  const wrecks = Math.round(fieldArea / 1500);
+  for (let tries = 0, n = 0; tries < wrecks * 30 && n < wrecks; tries++) {
+    const x = F_BOUNDS.minX + 8 + r() * (F_BOUNDS.maxX - F_BOUNDS.minX - 16);
+    const z = F_BOUNDS.minZ + 8 + r() * (F_BOUNDS.maxZ - F_BOUNDS.minZ - 16);
+    if (Math.abs(x) < 31 && z > -47 && z < 44) continue;
+    if (Math.abs(z - F_ROAD.z) < F_ROAD.width / 2 + 3) continue;
+    if (distToPolyline(x, z, F_PATH) < 5 || Math.hypot(x - F_START[0], z - F_START[1]) < 14 || inTown(x, z, 10)) continue;
+    if (posts.some(([px, pz]) => Math.hypot(x - px, z - pz) < 5)) continue;
+    const rot = Math.floor(r() * 4) as 0 | 1 | 2 | 3;
+    const group = r() < 0.12 ? truckBoxes(r1(x), r1(z), rot) : carBoxes(r1(x), r1(z), rot);
+    if (!group.every((c) => clear(c, 3))) continue;
+    out.push(...group); n++;
+    // A second car nosed up beside it, sometimes.
+    if (r() < 0.35) {
+      const odd = rot % 2 === 1, off = 2.8;
+      const pair = carBoxes(r1(x + (odd ? off : 0)), r1(z + (odd ? 0 : off)), ((rot + (r() < 0.5 ? 0 : 2)) % 4) as 0 | 1 | 2 | 3);
+      if (pair.every((c) => clear(c, 1.2))) out.push(...pair);
+    }
+  }
+  const want = Math.round(fieldArea / 190);
+  for (let tries = 0; tries < want * 40 && out.length < want; tries++) {
     const x = F_BOUNDS.minX + 4 + r() * (F_BOUNDS.maxX - F_BOUNDS.minX - 8);
     const z = F_BOUNDS.minZ + 4 + r() * (F_BOUNDS.maxZ - F_BOUNDS.minZ - 8);
     if (Math.abs(x) < 31 && z > -47 && z < 44) continue;                    // the authored route
@@ -349,16 +412,28 @@ function fieldScatter(fixed: readonly CoverBox[], posts: readonly [number, numbe
     if (distToPolyline(x, z, F_PATH) < 3) continue;                          // the path
     if (Math.hypot(x - F_START[0], z - F_START[1]) < 10) continue;          // the start
     if (posts.some(([px, pz]) => Math.hypot(x - px, z - pz) < 3.5)) continue; // enemy posts
+    if (inTown(x, z, 6)) continue;                                           // the town
     const roll = r();
     let c: CoverBox;
-    if (roll < 0.58) c = { x: r1(x), z: r1(z), w: r1(1.6 + r() * 1.8), d: r1(1.4 + r() * 1.4), h: r1(0.9 + r() * 1.0), kind: 'rock' };
-    else if (roll < 0.8) c = { x: r1(x), z: r1(z), w: 0.5, d: 0.5, h: 6, kind: 'tree' };
+    if (roll < 0.46) c = { x: r1(x), z: r1(z), w: r1(1.6 + r() * 1.8), d: r1(1.4 + r() * 1.4), h: r1(0.9 + r() * 1.0), kind: 'rock' };
+    else if (roll < 0.84) c = { x: r1(x), z: r1(z), w: 0.5, d: 0.5, h: 6, kind: 'tree' };
     else {
       const along = r() < 0.5, len = r1(3 + r() * 1.2);
       c = { x: r1(x), z: r1(z), w: along ? len : 0.7, d: along ? 0.7 : len, h: 0.6, kind: 'log' };
     }
     if (!clear(c, 3.5)) continue;
     out.push(c);
+    // Trees grow in groves: a couple more close by, where there's room.
+    if (c.kind === 'tree') for (let g = 0; g < 2 && out.length < want; g++) {
+      const a = r() * Math.PI * 2, d = 4 + r() * 3;
+      const t: CoverBox = { x: r1(c.x + Math.cos(a) * d), z: r1(c.z + Math.sin(a) * d), w: 0.5, d: 0.5, h: 6, kind: 'tree' };
+      if (Math.abs(t.z - F_ROAD.z) < F_ROAD.width / 2 + 2.5 || distToPolyline(t.x, t.z, F_PATH) < 3) continue;
+      if (t.x < F_BOUNDS.minX + 3 || t.x > F_BOUNDS.maxX - 3 || t.z < F_BOUNDS.minZ + 3 || t.z > F_BOUNDS.maxZ - 3) continue;
+      if (Math.abs(t.x) < 31 && t.z > -47 && t.z < 44) continue;
+      if (posts.some(([px, pz]) => Math.hypot(t.x - px, t.z - pz) < 3.5)) continue;
+      if (inTown(t.x, t.z, 6)) continue;
+      if (clear(t, 2.5)) out.push(t);
+    }
   }
   return out;
 }
@@ -372,8 +447,18 @@ const F_ENEMIES: EnemySpec[] = [
   { pos: [-10, -33.4], room: 3 }, { pos: [9, -36], room: 3 }, { pos: [15, -42.2], room: 3 }, { pos: [6, -40.2], room: 3 },
   ...F_SQUADS,
 ];
-const F_ALL_COVER: CoverBox[] = [...F_COVER, ...F_SQUAD_ROCKS];
-const F_FULL_COVER: CoverBox[] = [...F_ALL_COVER, ...fieldScatter([...F_WALLS, ...F_ALL_COVER], F_ENEMIES.map((e) => e.pos))];
+// ── A house off the west side of the trail: walk in through the open doorway, watch
+//    the field from its windows, pick up the plates inside. Door faces east (+x). ──
+const F_STRUCTURES: StructureSpec[] = [{ type: 'house', x: -42, z: 5, rot: 1 }];
+const F_HOUSE_COVER: CoverBox[] = F_STRUCTURES.flatMap(structureCover);
+/** Keeps the scatter (rocks, trees, logs) off the house and its front yard. */
+const F_HOUSE_CLEAR: CoverBox[] = F_STRUCTURES.map((st) => {
+  const f = structureFootprint(st, 2.5);
+  return { x: (f.minX + f.maxX) / 2, z: (f.minZ + f.maxZ) / 2, w: f.maxX - f.minX, d: f.maxZ - f.minZ, h: 0 };
+});
+const F_ALL_COVER: CoverBox[] = [...F_COVER, ...F_SQUAD_ROCKS, ...F_HOUSE_COVER, ...F_TOWN.cover, ...F_FARM.cover, ...F_PORT.cover];
+// (The town's, farm's and port's own boxes needn't be checked: the scatter keeps out of them entirely.)
+const F_FULL_COVER: CoverBox[] = [...F_ALL_COVER, ...fieldScatter([...F_WALLS, ...F_COVER, ...F_SQUAD_ROCKS, ...F_HOUSE_COVER, ...F_HOUSE_CLEAR], F_ENEMIES.map((e) => e.pos))];
 const F_OBJECTIVES: Objective[] = [
   { text: 'MOVE UP THE TRAIL', kind: 'reach', pos: [-2.5, 22], activateRoom: 1 },
   { text: 'CLEAR THE OUTCROP', kind: 'clear', room: 1, pos: [0, 8] },
@@ -574,8 +659,11 @@ export const CAMPAIGN: Mission[] = [
     id: 'road-1', zone: 'THE OPEN ROAD', op: 'OPERATION OPEN ROAD', name: 'COUNTRY MILE', gun: DMR, secondary: AR,
     story: "Valor is gone, but his crew isn't. What's left of them ran for the highway north. No walls out here, no doors to kick — just grass, rock and a long road. Use the land.",
     brief: 'up the trail · clear the outcrop · break the roadblock · take the treeline',
-    terrain: 'field', bounds: F_BOUNDS, field: { path: F_PATH, road: F_ROAD },
+    terrain: 'field', bounds: F_BOUNDS, field: { path: F_PATH, road: F_ROAD, sea: 'east' },
     start: F_START, walls: F_WALLS, cover: F_FULL_COVER,
+    structures: [...F_STRUCTURES, ...F_TOWN.structures, ...F_FARM.structures, ...F_PORT.structures],
+    town: F_TOWN, farm: F_FARM, port: F_PORT,
+    pickups: [...F_STRUCTURES.flatMap(structurePickups), ...F_TOWN.pickups, ...F_FARM.pickups, ...F_PORT.pickups],
     enemies: F_ENEMIES,
     objectives: F_OBJECTIVES,
   },
